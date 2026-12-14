@@ -2,7 +2,7 @@
 # front of a loopback-only atvloadly. The upstream image is pinned by its
 # multi-architecture index digest and its binary is not modified.
 # .github/workflows/upstream.yml proposes updates to this line.
-FROM ghcr.io/bitxeno/atvloadly:v0.8.9@sha256:9e3e6cc4c1c16d15f40bb25eafbc76d1e2ac1627a99085c93e33ed825efb68d1
+FROM ghcr.io/bitxeno/atvloadly:v0.9.0@sha256:b85f8a9be2a1a4e381cda7adf99697534f6819d06908322fb61feb1d3b9b207b
 
 # BUILD_VERSION and BUILD_ARCH are passed by the Home Assistant Supervisor for
 # local builds and by .github/workflows for published images.
