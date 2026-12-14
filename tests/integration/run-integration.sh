@@ -37,7 +37,9 @@ cleanup() {
   fi
   docker rm -f "$APP" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
-  rm -rf "$DATA"
+  # The app runs as root and locks down /data, so hand it back before removing.
+  docker run --rm -v "$DATA:/data" --entrypoint chown "$IMAGE" -R "$(id -u):$(id -g)" /data >/dev/null 2>&1 || true
+  rm -rf "$DATA" 2>/dev/null || true
 }
 trap cleanup EXIT
 
