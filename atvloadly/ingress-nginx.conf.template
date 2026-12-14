@@ -44,14 +44,14 @@ http {
             proxy_send_timeout 3600s;
             proxy_request_buffering off;
             proxy_buffering off;
-            # ---- Build-specific rewrites (atvloadly v0.8.9) -------------------
+            # ---- Build-specific rewrites (atvloadly v0.9.0) -------------------
             # Every pattern in this block is checked against the pinned binary
             # by the Dockerfile; a missing pattern fails the image build.
             #
             # Vite preloader base. It is concatenated with assets/*, so the
             # generic "/assets/ rewrites cannot catch it. The minified variable
             # names change between upstream builds (v0.7.1 Nd, v0.8.7 Bd).
-            sub_filter 'Ir={},Mu="/",Ae=function' 'Ir={},Mu="$http_x_ingress_path/",Ae=function';
+            sub_filter 'Ir={},Md="/",Ae=function' 'Ir={},Md="$http_x_ingress_path/",Ae=function';
             # The scanner builds its WebSocket URL as
             #   `${n}//${window.location.host}/ws/tools/scan`
             # Unlike plain "/ws/" string literals, this interpolated host form
