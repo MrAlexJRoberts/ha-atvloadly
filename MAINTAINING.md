@@ -2,7 +2,7 @@
 
 ## How an upstream release reaches Home Assistant
 
-1. **Upstream workflow** (daily, or run it by hand with a tag): finds the latest atvloadly release and checks that its image has amd64 and arm64. If it differs from the pinned digest, it pushes `upstream/atvloadly-<tag>` with the new pin, a patch version bump and a changelog entry, opens a pull request, and starts CI on that branch.
+1. **Upstream workflow** (daily, or run it by hand with a tag): finds the latest atvloadly release and checks that its image has amd64 and arm64. If it differs from the pinned digest, it pushes `upstream/atvloadly-<tag>` with the new pin, a patch version bump and a changelog entry, opens a pull request, and starts CI on that branch. It also copies the binary out of the new image and updates the Vite preloader rewrite, whose minified names change with almost every upstream frontend build (`repo_tool.py refresh-rewrites`). The pull request description says what changed and whether every build-specific rewrite string is present in the new binary.
 2. **CI** on the pull request:
    - unit tests and workflow lint;
    - an image build for each architecture. The Dockerfile's signature check fails the build if the new frontend no longer contains the strings the Ingress rewrites need;
@@ -15,7 +15,7 @@ Home Assistant reads the version from `main`, so for a few minutes after a merge
 
 ## When an upstream update fails CI
 
-- **"Ingress rewrite signature(s) not found"** (image build) or **"root-absolute URL"** / **"location.host"** (integration test): upstream changed its compiled frontend. Read the failing string, then update the build-specific block in `atvloadly/ingress-nginx.conf.template`. The integration test output names the file and shows the context.
+- **"Ingress rewrite signature(s) not found"** (image build) or **"root-absolute URL"** / **"location.host"** (integration test): upstream changed its compiled frontend in a way the automatic preloader refresh doesn't cover. Read the failing string, then update the build-specific block in `atvloadly/ingress-nginx.conf.template`. The integration test output names the file and shows the context.
   - Once upstream uses relative URLs (proposed upstream patch 4), the build-specific rules have nothing to match. Remove them. When the integration test passes without the generic rules too, those can go as well.
 - **Entrypoint check** ("expected exactly one '/usr/bin/atvloadly server … -c /data/config.yaml' line"): upstream changed how its container starts. Look at the new `/entrypoint.sh` (`docker run --rm --entrypoint cat ghcr.io/bitxeno/atvloadly:<tag> /entrypoint.sh`), extend `atvloadly/patch-upstream-entrypoint.sh` and add the new form to `tests/fixtures/`.
 - **Startup or health failures**: the integration test prints the last 200 lines of the app log.
@@ -37,6 +37,7 @@ Push fixes to the same `upstream/atvloadly-<tag>` branch; CI runs on every push 
 python3 scripts/repo_tool.py current-upstream                   # pinned tag and digest
 python3 scripts/repo_tool.py bump-upstream --tag vX.Y.Z --digest sha256:<64 hex>
 python3 scripts/repo_tool.py bump-version patch                 # for wrapper-only changes; add a changelog entry too
+python3 scripts/repo_tool.py refresh-rewrites --binary ./atvloadly --tag vX.Y.Z   # preloader rewrite from an upstream binary
 sudo bash tests/unit/run-tests.sh                               # offline tests (Linux, needs nginx and shellcheck)
 docker build -t atv:test atvloadly && bash tests/integration/run-integration.sh atv:test
 scripts/package-local.sh                                        # tarball for /addons/local

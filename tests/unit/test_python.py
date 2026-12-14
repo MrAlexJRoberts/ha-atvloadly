@@ -128,6 +128,40 @@ class TestRepoTool(RepoCopy):
         self.assertIn('repo_tool:', err.getvalue())
 
 
+class TestRefreshRewrites(RepoCopy):
+    TEMPLATE = 'atvloadly/ingress-nginx.conf.template'
+
+    def binary(self, *chunks):
+        path = self.tmp / f'atvloadly-{len(list(self.tmp.glob("atvloadly-*")))}'
+        path.write_bytes(b'\x00\x7fELF '.join(chunk.encode() for chunk in chunks))
+        return path
+
+    def test_points_the_preloader_rule_at_the_new_names(self):
+        binary = self.binary('var', 'Ab={},Cd="/",Ef=function(e,t){', 'end')
+        old, new = repo_tool.refresh_rewrites([binary], 'v9.9.9', root=self.tmp)
+        self.assertNotEqual(old, new)
+        self.assertEqual(new, 'Ab={},Cd="/",Ef=function')
+        text = self.text(self.TEMPLATE)
+        self.assertIn("""sub_filter 'Ab={},Cd="/",Ef=function' 'Ab={},Cd="$http_x_ingress_path/",Ef=function';""", text)
+        self.assertNotIn(f"sub_filter '{old}'", text)
+        self.assertIn('# ---- Build-specific rewrites (atvloadly v9.9.9) ', text)
+        self.assertEqual(repo_tool.refresh_rewrites([binary], 'v9.9.9', root=self.tmp), (new, new))
+
+    def test_refuses_no_match_several_matches_or_disagreeing_binaries(self):
+        before = self.text(self.TEMPLATE)
+        cases = (
+            [self.binary('no preloader here')],
+            [self.binary('Ab={},Cd="/",Ef=function', 'Gh={},Ij="/",Kl=function')],
+            [self.binary('Ab={},Cd="/",Ef=function'), self.binary('Gh={},Ij="/",Kl=function')],
+        )
+        for binaries in cases:
+            with self.assertRaises(repo_tool.ToolError):
+                repo_tool.refresh_rewrites(binaries, root=self.tmp)
+        with self.assertRaises(repo_tool.ToolError):
+            repo_tool.refresh_rewrites([self.binary('Ab={},Cd="/",Ef=function')], 'v9.9', root=self.tmp)
+        self.assertEqual(self.text(self.TEMPLATE), before)
+
+
 class TestRenderRuntimeConfig(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
