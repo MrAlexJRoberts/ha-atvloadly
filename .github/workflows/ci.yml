@@ -19,7 +19,7 @@ jobs:
     name: Lint and unit tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install test tools
         run: |
@@ -57,7 +57,7 @@ jobs:
     env:
       NATIVE: ${{ matrix.arch == 'amd64' || vars.ARM64_RUNNER != '' }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: App version
         id: meta

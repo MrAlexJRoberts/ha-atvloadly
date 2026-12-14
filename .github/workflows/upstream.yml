@@ -36,7 +36,7 @@ jobs:
       UPSTREAM_REPO: bitxeno/atvloadly
       UPSTREAM_IMAGE: ghcr.io/bitxeno/atvloadly
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Find the upstream release
         id: upstream
