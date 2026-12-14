@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: Lint and unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nginx shellcheck python3-yaml curl
+          # The tests start their own nginx; the packaged service is not needed.
+          sudo systemctl stop nginx || true
+
+      - name: Lint workflows (actionlint)
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+        run: |
+          bash <(curl -fsSL "https://raw.githubusercontent.com/rhysd/actionlint/v${ACTIONLINT_VERSION}/scripts/download-actionlint.bash") "${ACTIONLINT_VERSION}"
+          ./actionlint -color
+
+      - name: Unit tests
+        run: sudo bash tests/unit/run-tests.sh
+
+  image:
+    name: Image (${{ matrix.arch }})
+    needs: unit
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+          - arch: aarch64
+            platform: linux/arm64
+    # aarch64 builds under QEMU on an x86 runner unless the repository
+    # variable ARM64_RUNNER names a native arm64 runner (for example
+    # ubuntu-24.04-arm, free for public repositories). The integration test
+    # runs wherever the image is native.
+    runs-on: ${{ matrix.arch == 'aarch64' && vars.ARM64_RUNNER || 'ubuntu-latest' }}
+    env:
+      NATIVE: ${{ matrix.arch == 'amd64' || vars.ARM64_RUNNER != '' }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: App version
+        id: meta
+        run: echo "version=$(python3 -I scripts/repo_tool.py version)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v4
+        if: env.NATIVE != 'true'
+
+      - uses: docker/setup-buildx-action@v4
+
+      # The Dockerfile's signature check fails this step if the pinned upstream
+      # frontend no longer matches the Ingress rewrites.
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: atvloadly
+          platforms: ${{ matrix.platform }}
+          push: false
+          load: ${{ env.NATIVE == 'true' }}
+          provenance: false
+          sbom: false
+          tags: atv-ci:${{ matrix.arch }}
+          build-args: |
+            BUILD_VERSION=${{ steps.meta.outputs.version }}
+            BUILD_ARCH=${{ matrix.arch }}
+            SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+
+      - name: Integration test
+        if: env.NATIVE == 'true'
+        run: bash tests/integration/run-integration.sh "atv-ci:${{ matrix.arch }}"

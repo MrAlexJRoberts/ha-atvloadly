@@ -1,0 +1,9 @@
+version: 2
+updates:
+  # Keeps the actions used by the workflows current. The upstream atvloadly
+  # image is handled by .github/workflows/upstream.yml instead, because its
+  # pin needs the app version and changelog bumped with it.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

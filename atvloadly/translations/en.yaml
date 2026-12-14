@@ -1,0 +1,28 @@
+configuration:
+  network_interface:
+    name: "Apple TV discovery interface"
+    description: "LAN interface used for Apple TV discovery. auto (the default) uses the interface that carries the default route; enter a name such as enp1s0 or end0 to choose one."
+  service_port:
+    name: "Internal atvloadly port"
+    description: "Backend port on the HAOS host loopback (default 5533). Not reachable from the LAN, but Home Assistant and other host-network apps on this machine can reach it without signing in. The web UI uses authenticated Ingress on TCP 18099."
+  avahi_ipv4:
+    name: "Enable IPv4 discovery"
+    description: "Use IPv4 mDNS on the selected LAN interface."
+  avahi_ipv6:
+    name: "Enable IPv6 discovery"
+    description: "Use IPv6 mDNS on the selected LAN interface."
+  avahi_publish_addresses:
+    name: "Advertise mDNS addresses"
+    description: "Let Avahi publish this host's addresses. Not needed: atvloadly only browses for Apple TVs, and publishing can clash with the HAOS hostname. Leave off."
+  avahi_debug:
+    name: "Detailed Avahi diagnostics"
+    description: "Enable extra discovery diagnostics."
+  suppress_avahi_invalid_interface_logs:
+    name: "Hide invalid-interface warning spam"
+    description: "Suppress only the exact repetitive Avahi warning."
+  avahi_startup_wait_seconds:
+    name: "Avahi startup timeout (seconds)"
+    description: "Maximum time (1–15 seconds) to wait for Avahi to create its socket. Startup continues as soon as it appears."
+  mcp_enabled:
+    name: "Allow AI agent (MCP) access"
+    description: "Lets atvloadly serve its MCP endpoint, whose tools can install and refresh apps, on this machine's loopback. It is never reachable through Ingress. Takes effect with atvloadly releases that support mcp.enabled. Leave off unless an agent on this host needs it."

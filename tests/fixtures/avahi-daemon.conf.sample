@@ -1,0 +1,23 @@
+# Sample in the shape of Ubuntu's stock avahi-daemon.conf (trimmed).
+[server]
+#host-name=foo
+#domain-name=local
+use-ipv4=yes
+use-ipv6=yes
+#allow-interfaces=eth0
+ratelimit-interval-usec=1000000
+ratelimit-burst=1000
+
+[wide-area]
+enable-wide-area=yes
+
+[publish]
+#disable-publishing=no
+#disable-user-service-publishing=no
+#publish-addresses=yes
+publish-hinfo=no
+publish-workstation=no
+
+[reflector]
+
+[rlimits]

@@ -1,0 +1,142 @@
+# Changelog
+
+## 0.6.0 — 2026-12-14
+
+Distribution as a Home Assistant app repository with prebuilt images. Upstream: atvloadly v0.8.9 (pinned by digest).
+
+- Published as prebuilt images for **amd64 and aarch64** (Home Assistant Green, Yellow, Raspberry Pi 4/5) from GitHub Actions, so installing or updating pulls an image instead of building on the device.
+- `network_interface` now defaults to `auto` (the interface that carries the default route). Installs with saved options keep their value.
+- New option `mcp_enabled` (default off): sets `mcp.enabled` in atvloadly's runtime config. atvloadly releases that support it stop serving MCP on loopback; older releases ignore it. `/mcp` stays blocked through Ingress either way.
+- The upstream entrypoint is patched by `patch-upstream-entrypoint.sh`, which accepts the current entrypoint and one that already `exec`s the server, and still fails the build on any other change.
+- The runtime config is rendered by `render-runtime-config.py` (unchanged behaviour: loopback listener, persisted config untouched).
+- The image version comes from the build (`BUILD_VERSION`), so it is no longer hard-coded in the scripts.
+- Docs updated for multi-architecture installs, first-run pairing, free-account limits, refresh timing and licensing.
+- CI: offline unit tests, image builds for both architectures (including the Ingress signature check), and an integration test that runs the image behind a simulated Supervisor and fails if any web UI URL would leave the Ingress path. A scheduled workflow proposes upstream atvloadly updates as pull requests.
+
+**Validation:** offline tests pass locally (ShellCheck, nginx, stub-backend Ingress tests, entrypoint and config rendering, bump scripts). The image build and integration test run in GitHub Actions; they have not run in a real Docker environment yet. Apple TV pairing and installs need checking on hardware after the first published release.
+
+## 0.5.14 — 2026-12-14
+
+- Fix app icons, custom-icon previews and per-app task logs under Ingress. atvloadly v0.8.9 builds these as `` `/apps/${id}/…` `` template literals, which no rule rewrote; they now stay inside the Ingress path.
+- Header logo rule no longer depends on the minifier's variable name (`qe=`); it matches the anchor's attributes only.
+- Remove the v0.7.1 (`Nd="/"`) and v0.8.7 (`Bd="/"`) preloader rules. Neither string occurs in the pinned v0.8.9 binary.
+- New build-time check (`ingress-signature-check.py`): the image build fails if the pinned binary lacks any string in the template's build-specific rewrite block. Patterns are read from the template, so new rules are covered automatically.
+- The upstream entrypoint now `exec`s atvloadly, so the watchdog and shutdown path signal the server itself rather than upstream's `/bin/sh` wrapper. The build asserts the rewrite and that no `-c /data/config.yaml` remains.
+- Ingress proxy listens on the hassio bridge address (normally `172.30.32.1`) instead of all interfaces, so TCP/18099 is no longer reachable from the LAN. If the address cannot be read, it falls back to the previous listener with a warning; the Supervisor-only ACL is unchanged.
+- Avahi publishing is off by default (`disable-publishing=yes`, `publish-addresses=no`). atvloadly only browses `_apple-mobdev2`, `_remotepairing` and `_remotepairing-manual-pairing`. Installs with saved options keep their current value of `avahi_publish_addresses`.
+- `avahi_startup_wait_seconds` is now a maximum: startup continues as soon as the Avahi socket appears. Nginx readiness is polled for up to 5 s instead of a fixed 1 s sleep.
+- `network_interface: auto` follows the IPv4 default-route interface.
+- The health check uses the backend port and Ingress address this instance applied at startup, not `options.json`.
+- README, DOCS and option descriptions rewritten for v0.5.14 / atvloadly v0.8.9, including the shared host-loopback limitation. Changelog de-duplicated and reordered.
+
+**Validation:** String counts from the live v0.8.9 container (`/apps/` 3, brand anchor 1, `qe=` brand 1, preloader 1, scanner WebSocket 1, `Bd`/`Nd` 0) informed the rule changes. Offline suite (`tests/run-tests.sh`) passes: ShellCheck, `nginx -t`, stub-backend rewrite/MCP/JSON/HTML checks, listener binding, signature check pass/fail cases, entrypoint rewrite against an entrypoint rebuilt from upstream's v0.8.9 Dockerfile, Avahi config edit (idempotent), bridge-address detection, health check. Not yet built or run on HAOS; Ingress through Home Assistant, Apple TV discovery, pairing, installs and refresh need checking after update.
+
+## 0.5.13 — 2026-12-11
+
+- Fix v0.8.9 Vite asset preloader using the exact observed Ir/Mu/Ae signature.
+- Retain the prior dynamic API template-literal fix and pinned upstream image.
+- No changes to ingress ACLs, backend binding, persistent data or discovery.
+- Browser and signing validation pending on HAOS.
+
+
+## 0.5.12 — 2026-12-11
+
+- Upgrade upstream to atvloadly v0.8.9; immutable GHCR digest resolved at staging.
+- Permanently retain the tested backtick API Ingress rewrite from v0.5.11.
+- Retain existing security, branding, discovery and persistent data configuration.
+- Upstream frontend compatibility and App Group signing require on-device validation.
+
+
+## 0.5.11 — Ingress logo navigation
+
+- Fix the upstream v0.8.7 `href:"/"` header brand anchor escaping the authenticated Home Assistant Ingress iframe to the HA dashboard. Replace only that exact brand link in the JavaScript response with the Vue hash-router Home route, `href:"#/home"`.
+- Preserve all v0.5.10 responsive CSS and security restrictions.
+- Add synthetic and HAR-driven Nginx regression tests for the brand link without adding the HAR or its sensitive tokens to the package.
+- Validate with actual HAOS browser navigation after installation.
+
+
+## 0.5.10 — Fluid responsive HAOS layout
+
+- Remove the fixed 300px device-control column from v0.5.9. Device controls and Installed Apps now have flexible, font-relative sizing (`ch` bases), with automatic wrapping when available panel width decreases.
+- Remove the extra viewport-dependent desktop split in the wrapper. A single CSS Flexbox rule adapts to the actual available Home Assistant app panel width as the window or Home Assistant sidebar changes.
+- Remove upstream's main content width cap while retaining bounded fluid padding and existing upstream mobile device-control visibility.
+- Keep changes limited to HTML styles inserted through authenticated Ingress. The upstream v0.8.7 image and digest, logo, WebSocket/asset rewrites, access controls, D-Bus/Avahi and persistent data are unchanged.
+- Add desktop/tablet/mobile and collapsed/expanded-sidebar Chromium regression checks, plus the existing Nginx, API and MCP tests.
+
+**Validation:** Local layout and proxy tests pass. Live HAOS/browser and physical Apple TV behaviour remain to be verified.
+
+
+## 0.5.9 — Full-width HAOS Ingress layout (desktop only)
+
+- Expand atvloadly v0.8.7's main desktop layout to fill Home Assistant's available panel width, instead of retaining upstream's `max-width: 1500px` centred column.
+- Keep the Home page's device controls in a 300px left column while allowing Installed Apps to take remaining horizontal space on wide desktops. Preserve upstream mobile and tablet breakpoints.
+- Add an HTML-only CSS override at the end of `<head>` through the authenticated Nginx Ingress proxy. No upstream code/assets, signing database, or persistent settings are modified.
+- Add Nginx integration tests to confirm the override is emitted once in HTML, stays out of JSON responses, and does not weaken MCP or network access restrictions.
+- Preserve v0.8.7 upstream image digest, v0.5.8 scanner WebSocket fix, app icon/logo, D-Bus, Avahi, health and security configuration.
+
+**Validation:** Offline Nginx and package tests pass; live browser appearance and Apple TV pairing still require validation.
+
+
+## 0.5.8 — v0.8.7 Ingress WebSocket compatibility
+
+- Correct device scanner WebSocket URL exposed by the December 2026 browser HAR: upstream v0.8.7 constructs `${n}//${window.location.host}/ws/tools/scan`, which bypasses the Home Assistant Ingress prefix and fails to upgrade.
+- Add a narrowly scoped Nginx JS response replacement for `window.location.host}/ws/` using the Supervisor-provided `X-Ingress-Path`. Retain all working Vite preloader and API rewrites.
+- Add Nginx integration checks for synthetic and captured scanner JavaScript as well as an HTTP/1.1 WebSocket `101 Switching Protocols` upgrade through the proxy.
+- Preserve upstream v0.8.7, branding, data, Ingress access controls, backend loopback binding, D-Bus and Avahi configuration, and the GUI-based update workflow.
+
+**Validation:** Offline Nginx tests and actual HAR scanner chunk rewritten locally; authenticated browser and physical Apple TV scanning still require validation.
+
+
+## 0.5.7 — v0.8.7 Ingress dynamic-import compatibility
+
+- Correct the root-path Vite asset preload regression demonstrated by the December 2026 browser HAR: upstream atvloadly v0.8.7 generates `Bd="/"`, while the prior proxy rewrote only the v0.7.1 variable `Nd="/"`.
+- Add a narrow Nginx substitution for `Bd="/"` to the Supervisor-provided Ingress prefix. Retain the previous rule for older bundles.
+- Expand synthetic Nginx regression tests and support running those tests locally against the real HAR JavaScript response without shipping the HAR or its private data.
+- Preserve the uploaded brand assets, upstream v0.8.7 digest, existing app slug, persisted signing data, D-Bus/Avahi, MCP restrictions and backend loopback binding.
+
+**Validation:** Offline Nginx tests including the actual captured v0.8.7 main bundle. Live HAOS browser and Apple TV functionality still require validation.
+
+
+## 0.5.6 — Updated Apple TV App Manager branding
+
+- Replace Home Assistant app `icon.png` (256×256) and `logo.png` (512×512) with the **new supplied multicolour A design**, resized from the original image without regenerating or altering its design.
+- Retain the original uploaded transparent PNG as `brand-source.png` (746×709) for future asset regeneration.
+- No changes to the upstream atvloadly v0.8.7 image, runtime entrypoint, Ingress, MCP restrictions, D-Bus/Avahi, credentials, network privileges, database handling or health checks.
+- Preserve the same local app identity (`local_atvloadly`) and use the normal stage-only Home Assistant GUI update workflow.
+
+**Validation:** Branding and archive checks performed locally. HAOS build/GUI appearance and upstream v0.8.7 compatibility have not been verified on the target host.
+
+
+## 0.5.5 — Upstream atvloadly v0.8.7
+
+- Update the upstream atvloadly base image from v0.7.1 to v0.8.7, published 26 November 2026.
+- Pin the base image to the verified GitHub Container Registry multi-architecture manifest digest to prevent unexpected changes to the upstream build.
+- Preserve all HAOS-specific security controls from 0.5.4: loopback backend, authenticated Ingress, MCP proxy denial, file permissions, private D-Bus/Avahi and quiet health checks.
+- Retain the upstream entrypoint compatibility assertion. **If upstream changed its command-line layout, the Docker build deliberately fails rather than silently exposing the management API.**
+- Add an optional read-only GitHub release checker; it never downloads, replaces, or executes upstream code.
+- All existing app data, pairing records and signing material remain in the Supervisor-managed /data volume. No source stage operation touches /data.
+
+**Unverified:** Actual build/start/Ingress frontend/Apple TV signing compatibility with upstream v0.8.7. Database schema migrations may occur when the new upstream application first starts; take a cold HAOS app backup before updating.
+
+
+## 0.5.4 — Quiet periodic health checks
+
+- Replace repeated HTTP 200 and intentionally denied HTTP 403 watchdog/Docker health probes with read-only TCP and UNIX socket liveness checks.
+- Retain startup HTTP API readiness, independent proxy access control, Supervisor-only allowlist, and manual SSH regression HTTP/API/MCP/WebSocket checks.
+- Preserve installed application identity, persistent signing data, discovery topology, frontend Ingress rewrites and all existing runtime security restrictions.
+- Limitation: socket liveness alone does not demonstrate the backend is processing HTTP; rerun the explicit security smoke test for deeper verification.
+
+
+## 0.5.3 — Experimental security hardening
+
+- Supervisor ingress and loopback-only upstream configuration retained from 0.5.2.
+- Auto-start at boot and cold app backups for scheduled refresh/consistent SQLite backups.
+- Targeted root-only sensitive data, key and DB file permissions; symlink safety checks.
+- D-Bus socket restricted to root/avahi service group with verified unprivileged access.
+- Added Docker HEALTHCHECK and periodic service watchdog/readiness, bounded SIGTERM cleanup.
+- Removed explicit privileged NET_RAW request; retained required host discovery networking pending real hardware validation.
+- Added Avahi troubleshooting tools and counter-based invalid-interface warning suppression.
+- Added read-only SSH security regression for representative APIs, unauthenticated WebSocket upgrade, MCP path variants, file ownership, capabilities and health.
+- Preserved existing frontend Vite Ingress rewrites, branding, slug and data.
+
+Known limitations: upstream MCP remains on host-shared loopback; full authenticated API/upload/WebSocket/Apple TV functional tests await live validation. Not a stable community release.

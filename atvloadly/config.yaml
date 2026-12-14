@@ -1,0 +1,48 @@
+name: "Apple TV App Manager"
+slug: "atvloadly"
+description: "Sideload apps to Apple TV and keep them signed, with atvloadly behind Home Assistant's authenticated Ingress (experimental)"
+version: "0.6.0"
+url: "https://github.com/MrAlexJRoberts/ha-atvloadly"
+image: "ghcr.io/mralexjroberts/atvloadly-haos-{arch}"
+arch:
+  - aarch64
+  - amd64
+stage: experimental
+backup: cold
+startup: application
+boot: auto
+init: false
+timeout: 60
+host_network: true
+apparmor: true
+full_access: false
+host_dbus: false
+hassio_api: false
+homeassistant_api: false
+docker_api: false
+ingress: true
+ingress_port: 18099
+ingress_stream: true
+panel_title: "Apple TV App Manager"
+panel_icon: "mdi:apple"
+panel_admin: true
+options:
+  network_interface: "auto"
+  service_port: 5533
+  avahi_ipv4: true
+  avahi_ipv6: true
+  avahi_publish_addresses: false
+  avahi_debug: false
+  suppress_avahi_invalid_interface_logs: true
+  avahi_startup_wait_seconds: 3
+  mcp_enabled: false
+schema:
+  network_interface: str
+  service_port: port
+  avahi_ipv4: bool
+  avahi_ipv6: bool
+  avahi_publish_addresses: bool
+  avahi_debug: bool
+  suppress_avahi_invalid_interface_logs: bool
+  avahi_startup_wait_seconds: int(1,15)
+  mcp_enabled: bool

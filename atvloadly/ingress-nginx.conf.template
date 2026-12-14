@@ -1,0 +1,100 @@
+# Rendered at app startup: {{BACKEND_PORT}} is the loopback backend port and
+# {{INGRESS_LISTEN}} is the Ingress listen address (normally the hassio bridge
+# gateway, 172.30.32.1:18099, so TCP/18099 is not reachable from the LAN).
+# Only the Supervisor Ingress proxy (172.30.32.2) is admitted.
+user www-data;
+worker_processes 1;
+pid /run/nginx-atvloadly.pid;
+error_log /dev/stderr warn;
+events { worker_connections 512; }
+http {
+    access_log off;
+    server_tokens off;
+    client_max_body_size 4g;
+    proxy_temp_path /run/nginx-atvloadly/proxy_temp;
+    client_body_temp_path /run/nginx-atvloadly/client_temp;
+    map $http_upgrade $atv_connection_upgrade {
+        default upgrade;
+        '' close;
+    }
+    server {
+        listen {{INGRESS_LISTEN}};
+        # Home Assistant Ingress Supervisor proxy only.
+        allow 172.30.32.2;
+        deny all;
+        # Upstream always serves MCP on /mcp and /mcp/* (Fiber routing is
+        # case-insensitive). Deny it even for authenticated Ingress sessions.
+        # Nginx decodes and normalises the URI before location matching, so
+        # encoded, //, ../ and mixed-case variants are covered.
+        # NOTE: this protects the Ingress route only. The backend itself listens
+        # on the HAOS host loopback, which host-network processes can reach.
+        location ~* ^/mcp(?:/|$) { return 404; }
+        location / {
+            proxy_pass http://127.0.0.1:{{BACKEND_PORT}};
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $remote_addr;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_set_header X-Forwarded-Prefix $http_x_ingress_path;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $atv_connection_upgrade;
+            proxy_set_header Accept-Encoding "";
+            proxy_read_timeout 3600s;
+            proxy_send_timeout 3600s;
+            proxy_request_buffering off;
+            proxy_buffering off;
+            # ---- Build-specific rewrites (atvloadly v0.8.9) -------------------
+            # Every pattern in this block is checked against the pinned binary
+            # by the Dockerfile; a missing pattern fails the image build.
+            #
+            # Vite preloader base. It is concatenated with assets/*, so the
+            # generic "/assets/ rewrites cannot catch it. The minified variable
+            # names change between upstream builds (v0.7.1 Nd, v0.8.7 Bd).
+            sub_filter 'Ir={},Mu="/",Ae=function' 'Ir={},Mu="$http_x_ingress_path/",Ae=function';
+            # The scanner builds its WebSocket URL as
+            #   `${n}//${window.location.host}/ws/tools/scan`
+            # Unlike plain "/ws/" string literals, this interpolated host form
+            # bypasses the authenticated Ingress prefix. Keep the path on the
+            # same origin, but inside the Supervisor-provided Ingress namespace.
+            # Do not rewrite WebSocket targets outside this exact host+path form.
+            sub_filter 'window.location.host}/ws/' 'window.location.host}$http_x_ingress_path/ws/';
+            # The header brand link is a hard-coded root anchor
+            #   <a href="/" class="btn btn-ghost rounded-btn atv-brand min-w-0">
+            # which under Ingress leaves the app for Home Assistant's dashboard.
+            # Point it at the hash-router Home view on the same Ingress document.
+            # The match deliberately omits the minifier's variable name (qe= in
+            # v0.8.7 and v0.8.9) and is scoped to this one anchor's attributes.
+            sub_filter '{href:"/",class:"btn btn-ghost rounded-btn atv-brand min-w-0"}' '{href:"#/home",class:"btn btn-ghost rounded-btn atv-brand min-w-0"}';
+            # App icons, custom-icon previews and per-app task logs are built as
+            #   `/apps/${id}/icon`  `/apps/${id}/custom-icon`  `/apps/${id}/log`
+            sub_filter '`/apps/' '`$http_x_ingress_path/apps/';
+            # ---- End of build-specific rewrites --------------------------------
+
+            # Rewrites apply to HTML (always) plus the JavaScript and CSS types
+            # below. JSON API responses and WebSocket frames are not rewritten.
+            sub_filter_types application/javascript text/javascript text/css;
+            sub_filter_once off;
+            # Fluid, content-relative HAOS layout. No fixed device-column width,
+            # viewport-specific split or max-width cap; the flex row wraps using
+            # the available panel width. Upstream's mobile hide rule is kept and
+            # the rules are scoped to the Home page. The </head> pattern targets
+            # the HTML document; it would also apply to any JS/CSS file that
+            # happened to contain that literal text.
+            sub_filter '</head>' '<style id="haos-atv-fluid-layout">.app-container .main-container{box-sizing:border-box!important;width:100%!important;max-width:none!important;min-width:0!important;margin-inline:0!important;padding-inline:clamp(1rem,2%,2.5rem)!important}.app-container .main-container .home-page>div[class~="xl:flex"]{display:flex!important;flex-flow:row wrap!important;align-items:flex-start!important;gap:clamp(1rem,2%,2.5rem)!important}.app-container .main-container .home-page>div[class~="xl:flex"]>.home-device-col{box-sizing:border-box!important;flex:1 1 20ch!important;max-width:100%!important;min-width:0!important;margin-bottom:0!important}.app-container .main-container .home-page>div[class~="xl:flex"]>div:not(.home-device-col){box-sizing:border-box!important;flex:5 1 55ch!important;min-width:min(100%,52ch)!important;max-width:100%!important}</style></head>';
+            sub_filter '"/assets/' '"$http_x_ingress_path/assets/';
+            sub_filter "'/assets/" "'$http_x_ingress_path/assets/";
+            sub_filter '"/api' '"$http_x_ingress_path/api';
+            sub_filter "'/api" "'$http_x_ingress_path/api";
+            sub_filter '"/ws/' '"$http_x_ingress_path/ws/';
+            sub_filter "'/ws/" "'$http_x_ingress_path/ws/";
+            sub_filter '"/img/' '"$http_x_ingress_path/img/';
+            sub_filter "'/img/" "'$http_x_ingress_path/img/";
+            sub_filter 'url(/assets/' 'url($http_x_ingress_path/assets/';
+            # JavaScript API template literals, e.g. `/api/apps/${id}/refresh`.
+            sub_filter '`/api/' '`$http_x_ingress_path/api/';
+            # Future upstream frontend changes require review of every rule
+            # above. Never expose the backend directly as a workaround.
+        }
+    }
+}

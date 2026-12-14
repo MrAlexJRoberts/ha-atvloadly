@@ -1,0 +1,138 @@
+name: Publish
+
+# Builds and pushes the app images for the version in atvloadly/config.yaml,
+# then tags the release. Runs when app files change on main, after CI passes.
+# A version whose images already exist is skipped unless "force" is set.
+
+on:
+  push:
+    branches: [main]
+    paths: ['atvloadly/**']
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild and overwrite images that already exist for this version
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Version and image name
+        id: meta
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          version="$(python3 -I scripts/repo_tool.py version)"
+          image="$(python3 -I -c 'import yaml; print(yaml.safe_load(open("atvloadly/config.yaml"))["image"])')"
+          expected="ghcr.io/${OWNER,,}/atvloadly-haos-{arch}"
+          if [[ "$image" != "$expected" ]]; then
+            echo "::error::config.yaml image is '$image' but this repository publishes '$expected'. Run: python3 scripts/repo_tool.py set-repository --owner <owner> --repo <repo>"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Publish (${{ matrix.arch }})
+    needs: [test, prepare]
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+          - arch: aarch64
+            platform: linux/arm64
+    runs-on: ${{ matrix.arch == 'aarch64' && vars.ARM64_RUNNER || 'ubuntu-latest' }}
+    env:
+      NATIVE: ${{ matrix.arch == 'amd64' || vars.ARM64_RUNNER != '' }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      IMAGE_TEMPLATE: ${{ needs.prepare.outputs.image }}
+      ARCH: ${{ matrix.arch }}
+      FORCE: ${{ inputs.force || false }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Image reference
+        id: ref
+        run: echo "image=${IMAGE_TEMPLATE//\{arch\}/$ARCH}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v4
+        if: env.NATIVE != 'true'
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Skip if this version is already published
+        id: exists
+        env:
+          IMAGE: ${{ steps.ref.outputs.image }}
+        run: |
+          if docker buildx imagetools inspect "$IMAGE:$VERSION" >/dev/null 2>&1 && [[ "$FORCE" != true ]]; then
+            echo "$IMAGE:$VERSION already exists; skipping (use force to rebuild)."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and push
+        if: steps.exists.outputs.skip != 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: atvloadly
+          platforms: ${{ matrix.platform }}
+          push: true
+          # Plain single-platform manifests: what the Supervisor pulls and checks.
+          provenance: false
+          sbom: false
+          tags: ${{ steps.ref.outputs.image }}:${{ env.VERSION }}
+          build-args: |
+            BUILD_VERSION=${{ env.VERSION }}
+            BUILD_ARCH=${{ matrix.arch }}
+            SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+
+  release:
+    needs: [prepare, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Tag and release
+        run: |
+          tag="v$VERSION"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists."
+            exit 0
+          fi
+          python3 -I scripts/repo_tool.py changelog-section "$VERSION" > notes.md
+          gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --notes-file notes.md

@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""Check the app's Ingress proxy the way Home Assistant's Supervisor uses it.
+
+Run from the Supervisor's address (172.30.32.2) against a running app:
+
+  ingress_check.py --base http://172.30.32.10:18099 --ingress-path /api/hassio_ingress/CItoken
+  ingress_check.py --base http://172.30.32.10:18099 --expect-denied      (from any other address)
+  ingress_check.py --scan FILE --ingress-path /api/hassio_ingress/CItoken  (offline: check one file)
+
+The Supervisor strips the Ingress prefix and passes it in X-Ingress-Path, so
+requests go to plain paths. The check loads the HTML, every JS and CSS asset
+it references (following chunk references), and fails if any of them would
+make the browser request a URL outside the Ingress path. It also checks the
+API, the /mcp block and a WebSocket upgrade through the proxy.
+
+Only the Python standard library is used, so it runs inside the app image.
+"""
+import argparse
+import base64
+import http.client
+import json
+import os
+import re
+import socket
+import sys
+import urllib.parse
+
+APP_DIRS = r'(?:api|apps|ws|img|assets)'
+ROOT_ABSOLUTE = re.compile(r'(["\'`(])(/' + APP_DIRS + r'/[^"\'`)\s]{0,80})')
+LOCATION_HOST = re.compile(r'location\.host')
+PRELOAD_BASE = re.compile(r'[A-Za-z_$][\w$]*="/",[A-Za-z_$][\w$]*=function')
+ROOT_LINK = re.compile(r'href(?::|=)"/"')
+ASSET_REF = re.compile(r'(?:^|[^\w/.-])((?:\./|/)?(?:[\w.-]+/)*assets/[\w.-]+\.(?:js|css))')
+
+
+def find_problems(text, ingress_path, name):
+    """Return descriptions of URLs in text that would escape the Ingress path."""
+    problems = []
+    prefix = ingress_path.rstrip('/') + '/'
+
+    def context(pos):
+        return text[max(0, pos - 40):pos + 60].replace('\n', ' ')
+
+    for m in ROOT_ABSOLUTE.finditer(text):
+        if not m.group(2).startswith(prefix):
+            problems.append(f'{name}: root-absolute URL {m.group(2)!r}: …{context(m.start())}…')
+    for m in LOCATION_HOST.finditer(text):
+        window = text[m.end():m.end() + 80]
+        if '/ws/' in window and ingress_path not in window:
+            problems.append(f'{name}: WebSocket URL built from location.host without the Ingress path: …{context(m.start())}…')
+    for m in PRELOAD_BASE.finditer(text):
+        problems.append(f'{name}: Vite preload base "/" not rewritten: …{context(m.start())}…')
+    for m in ROOT_LINK.finditer(text):
+        problems.append(f'{name}: link to the server root: …{context(m.start())}…')
+    return problems
+
+
+class Client:
+    def __init__(self, base, ingress_path):
+        url = urllib.parse.urlsplit(base)
+        self.host, self.port = url.hostname, url.port or 80
+        self.ingress_path = ingress_path
+
+    def request(self, path, method='GET', headers=None):
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=15)
+        hdrs = {'X-Ingress-Path': self.ingress_path, 'Accept-Encoding': 'identity'}
+        hdrs.update(headers or {})
+        conn.request(method, path, headers=hdrs)
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        return resp.status, resp.getheader('Content-Type', ''), body
+
+
+def to_request_path(ref, ingress_path):
+    ref = ref.split('?', 1)[0].split('#', 1)[0]
+    if ref.startswith(ingress_path):
+        ref = ref[len(ingress_path):]
+    ref = ref.lstrip('.')
+    return '/' + ref.lstrip('/')
+
+
+def websocket_status(client, path):
+    key = base64.b64encode(os.urandom(16)).decode()
+    origin = f'http://{client.host}:{client.port}'
+    request = (
+        f'GET {path} HTTP/1.1\r\nHost: {client.host}:{client.port}\r\n'
+        'Upgrade: websocket\r\nConnection: Upgrade\r\n'
+        f'Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n'
+        f'Origin: {origin}\r\nSec-Fetch-Site: same-origin\r\n'
+        f'X-Ingress-Path: {client.ingress_path}\r\n\r\n'
+    )
+    with socket.create_connection((client.host, client.port), timeout=15) as s:
+        s.sendall(request.encode())
+        status_line = s.recv(4096).split(b'\r\n', 1)[0].decode(errors='replace')
+    parts = status_line.split()
+    return int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+
+
+def check_app(client, skip_api=False, skip_ws=False):
+    failures, notes = [], []
+
+    status, ctype, body = client.request('/')
+    if status != 200 or 'text/html' not in ctype:
+        return [f'GET / returned {status} {ctype!r}'], notes
+    html = body.decode('utf-8', errors='replace')
+    if html.count('id="haos-atv-fluid-layout"') != 1:
+        failures.append('layout style not injected exactly once into the HTML')
+    failures += find_problems(html, client.ingress_path, 'index.html')
+
+    queue = [to_request_path(m.group(1), client.ingress_path) for m in ASSET_REF.finditer(html)]
+    seen = set()
+    while queue and len(seen) < 300:
+        path = queue.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        status, ctype, body = client.request(path)
+        if status != 200:
+            failures.append(f'GET {path} returned {status}')
+            continue
+        text = body.decode('utf-8', errors='replace')
+        failures += find_problems(text, client.ingress_path, path)
+        for m in ASSET_REF.finditer(text):
+            queue.append(to_request_path(m.group(1), client.ingress_path))
+    if not any(p.endswith('.js') for p in seen):
+        failures.append('no JavaScript assets were found in the page')
+    notes.append(f'checked index.html and {len(seen)} assets')
+
+    if not skip_api:
+        status, ctype, body = client.request('/api/version')
+        try:
+            ok = status == 200 and json.loads(body).get('code') == 200
+        except ValueError:
+            ok = False
+        if not ok:
+            failures.append(f'GET /api/version through the proxy returned {status}: {body[:120]!r}')
+
+    for path in ('/mcp', '/MCP', '/mcp/', '/Mcp/x', '//mcp', '/m%63p', '/x/../mcp'):
+        status, _, _ = client.request(path, method='POST', headers={'Content-Type': 'application/json'})
+        if status != 404:
+            failures.append(f'POST {path} returned {status}, want 404')
+
+    if not skip_ws:
+        status = websocket_status(client, '/ws/tools/scan')
+        if status != 101:
+            failures.append(f'WebSocket upgrade of /ws/tools/scan returned {status}, want 101')
+    return failures, notes
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('--base')
+    parser.add_argument('--ingress-path', default='/api/hassio_ingress/CItoken')
+    parser.add_argument('--expect-denied', action='store_true')
+    parser.add_argument('--scan', metavar='FILE')
+    parser.add_argument('--skip-api', action='store_true')
+    parser.add_argument('--skip-ws', action='store_true')
+    args = parser.parse_args()
+
+    if args.scan:
+        with open(args.scan, encoding='utf-8', errors='replace') as f:
+            problems = find_problems(f.read(), args.ingress_path, args.scan)
+        for p in problems:
+            print('FAIL', p)
+        return 1 if problems else 0
+
+    if not args.base:
+        parser.error('--base is required unless --scan is given')
+    client = Client(args.base, args.ingress_path)
+
+    if args.expect_denied:
+        status, _, _ = client.request('/')
+        if status != 403:
+            print(f'FAIL request from a non-Supervisor address returned {status}, want 403')
+            return 1
+        print('PASS request from a non-Supervisor address was denied (403)')
+        return 0
+
+    failures, notes = check_app(client, args.skip_api, args.skip_ws)
+    for n in notes:
+        print('INFO', n)
+    for f in failures:
+        print('FAIL', f)
+    if not failures:
+        print('PASS web UI, assets, API, /mcp block and WebSocket upgrade through the Ingress proxy')
+    return 1 if failures else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
