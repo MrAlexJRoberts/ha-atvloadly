@@ -17,9 +17,10 @@
   repo_tool.py changelog-section VERSION
       Print the changelog entry for VERSION (used for release notes).
   repo_tool.py refresh-rewrites --binary PATH [--binary PATH] [--tag vX.Y.Z]
-      Point the Vite preloader rewrite in ingress-nginx.conf.template at the
-      minified names in the given upstream binaries, which change between
-      upstream builds. Fails if a binary has no single preloader match.
+      Point the Vite preloader rewrite in ingress-nginx.conf.template (and the
+      stub bundle the unit tests use) at the minified names in the given
+      upstream binaries, which change between upstream builds. Fails if a
+      binary has no single preloader match.
 
 Edits are line-based so comments and formatting are kept. Every command
 validates its input and fails without writing anything if a file does not
@@ -230,8 +231,18 @@ def refresh_rewrites(binaries, tag=None, root=ROOT):
         updated, count = BLOCK_HEADER_RE.subn(lambda m: m.group('pre') + tag + m.group('post'), updated)
         if count != 1:
             raise ToolError(f'{path}: build-specific block header not found')
+    fixture = root / 'tests' / 'fixtures' / 'stub-bundle.js'
+    fixture_text = None
+    if fixture.exists():
+        fixture_text = read(fixture)
+        stub = sorted(set(PRELOADER_RE.findall(fixture_text.encode())))
+        if len(stub) != 1:
+            raise ToolError(f'{fixture}: expected one Vite preloader, found {len(stub)}')
+        fixture_text = fixture_text.replace(stub[0].decode('ascii'), new)
     if updated != text:
         write(path, updated)
+    if fixture_text is not None:
+        write(fixture, fixture_text)
     return old, new
 
 

@@ -161,6 +161,13 @@ class TestRefreshRewrites(RepoCopy):
             repo_tool.refresh_rewrites([self.binary('Ab={},Cd="/",Ef=function')], 'v9.9', root=self.tmp)
         self.assertEqual(self.text(self.TEMPLATE), before)
 
+    def test_keeps_the_stub_bundle_in_step(self):
+        shutil.copytree(ROOT / 'tests' / 'fixtures', self.tmp / 'tests' / 'fixtures')
+        repo_tool.refresh_rewrites([self.binary('Ab={},Cd="/",Ef=function')], root=self.tmp)
+        stub = self.text('tests/fixtures/stub-bundle.js')
+        self.assertIn('Ab={},Cd="/",Ef=function(', stub)
+        self.assertEqual(len(repo_tool.PRELOADER_RE.findall(stub.encode())), 1)
+
 
 class TestRenderRuntimeConfig(unittest.TestCase):
     def setUp(self):
@@ -215,7 +222,7 @@ class TestSignatureCheck(unittest.TestCase):
         good = tmp / 'good.bin'
         good.write_bytes(os.urandom(512) + bundle + os.urandom(512))
         bad = tmp / 'bad.bin'
-        bad.write_bytes(bundle.replace(b'Ir={},Mu="/",Ae=function', b'Ab={},Cd="/",Ef=function'))
+        bad.write_bytes(repo_tool.PRELOADER_RE.sub(b'Zz={},Yy="/",Xx=function', bundle))
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             self.assertEqual(signature.main(str(template), str(good)), 0)
             self.assertEqual(signature.main(str(template), str(bad)), 1)

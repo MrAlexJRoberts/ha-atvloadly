@@ -145,9 +145,14 @@ sleep 1
 nginx -c "$WORK/nginx.conf" </dev/null >/dev/null 2>"$WORK/nginx.err"
 sleep 0.5
 IP='/api/hassio_ingress/AbC123_tok'
+# The preloader's minified names change with every upstream build; take them
+# from the template, which the stub bundle must match.
+PRE="$(grep -oE '[A-Za-z_$][A-Za-z0-9_$]{0,3}=\{\},[A-Za-z_$][A-Za-z0-9_$]{0,3}="/",[A-Za-z_$][A-Za-z0-9_$]{0,3}=function' "$ADDON/ingress-nginx.conf.template" | head -n 1)"
+grep -qF -- "$PRE" "$FIXTURES/stub-bundle.js" && ok "stub bundle uses the template's preloader ($PRE)" \
+  || bad "stub bundle preloader differs from the template's ($PRE): run repo_tool.py refresh-rewrites"
 JS="$("${C[@]}" -H "X-Ingress-Path: $IP" http://127.0.0.1:18099/assets/index.js)"
 for expect in \
-  'Mu="/api/hassio_ingress/AbC123_tok/",Ae=function' \
+  "${PRE/=\"\/\",/=\"$IP\/\",}" \
   '{href:"#/home",class:"btn btn-ghost rounded-btn atv-brand min-w-0"}' \
   '`/api/hassio_ingress/AbC123_tok/apps/${e.ID}/icon`' \
   '`/api/hassio_ingress/AbC123_tok/apps/${e.ID}/log`' \
