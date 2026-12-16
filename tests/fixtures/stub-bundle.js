@@ -1,4 +1,4 @@
-const Ir={},Md="/",Ae=function(t,e){return e.map(n=>`${Mu}${n}`)};
+const Io={},Ud="/",ye=function(t,e){return e.map(n=>`${Mu}${n}`)};
 const qe={href:"/",class:"btn btn-ghost rounded-btn atv-brand min-w-0"};
 function iconUrl(e){return e.icon?`/apps/${e.ID}/icon`:"/img/dummy.jpg"}
 function logUrl(e){return`/apps/${e.ID}/log`}
