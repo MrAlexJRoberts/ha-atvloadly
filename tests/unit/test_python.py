@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 # Importing the scripts must not leave __pycache__ folders in the app directory.
 sys.dont_write_bytecode = True
@@ -174,12 +175,24 @@ class TestRenderRuntimeConfig(unittest.TestCase):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
 
-    def run_main(self, source_text, mcp='false'):
+    def run_main(self, source_text, mcp='false', token=None):
         src, dst = self.tmp / 'config.yaml', self.tmp / 'runtime.yaml'
         src.write_text(source_text, encoding='utf-8')
-        with redirect_stderr(io.StringIO()):
+        env = dict(os.environ)
+        env.pop('ATV_MCP_TOKEN', None)
+        if token is not None:
+            env['ATV_MCP_TOKEN'] = token
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), redirect_stderr(err):
             code = render.main([str(src), str(dst), '--mcp-enabled', mcp])
+        self.stderr = err.getvalue()
         return code, src, dst
+
+    def runtime_mcp(self, source_text, mcp, token=None):
+        import yaml
+        code, _, dst = self.run_main(source_text, mcp, token)
+        self.assertEqual(code, 0)
+        return yaml.safe_load(dst.read_text())['mcp']
 
     def test_forces_loopback_and_sets_mcp_keeping_other_keys(self):
         import yaml
@@ -194,11 +207,27 @@ class TestRenderRuntimeConfig(unittest.TestCase):
         # The persisted config is not modified.
         self.assertIn('listen_addr: 0.0.0.0', src.read_text())
 
-    def test_mcp_enabled_true(self):
-        import yaml
-        code, _, dst = self.run_main('server:\n  work_dir: /data\n', 'true')
-        self.assertEqual(code, 0)
-        self.assertIs(yaml.safe_load(dst.read_text())['mcp']['enabled'], True)
+    def test_mcp_needs_a_token(self):
+        # Asked for without a usable token, MCP stays off and the log says why.
+        for token in (None, '', 'short-token', 'has spaces in the middle'):
+            self.assertIs(self.runtime_mcp('server:\n  work_dir: /data\n', 'true', token)['enabled'], False, token)
+            self.assertIn('MCP stays off', self.stderr)
+
+    def test_mcp_enabled_with_token_option(self):
+        token = 'ci-token-0123456789abcdef'
+        mcp = self.runtime_mcp('server:\n  work_dir: /data\nmcp:\n  token: older-token-from-config\n', 'true', token)
+        self.assertEqual(mcp, {'token': token, 'enabled': True})
+        self.assertIn('MCP enabled', self.stderr)
+        self.assertNotIn(token, self.stderr)
+
+    def test_mcp_enabled_with_token_in_persisted_config(self):
+        mcp = self.runtime_mcp('mcp:\n  token: token-set-in-config-0123\n', 'true', '')
+        self.assertEqual(mcp, {'token': 'token-set-in-config-0123', 'enabled': True})
+
+    def test_mcp_off_even_with_token(self):
+        mcp = self.runtime_mcp('', 'false', 'ci-token-0123456789abcdef')
+        self.assertIs(mcp['enabled'], False)
+        self.assertEqual(self.stderr, '')
 
     def test_empty_and_null_server(self):
         import yaml

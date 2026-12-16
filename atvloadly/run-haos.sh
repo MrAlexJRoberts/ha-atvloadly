@@ -29,9 +29,11 @@ USE_IPV6="$(get_bool avahi_ipv6 true)"
 # hostname alongside the host's own responder.
 PUBLISH="$(get_bool avahi_publish_addresses false)"
 DEBUG="$(get_bool avahi_debug false)"
-# MCP stays off unless enabled: the Ingress proxy blocks /mcp regardless, and
-# atvloadly releases that support mcp.enabled stop serving it on loopback.
-MCP_ENABLED="$(get_bool mcp_enabled false)"
+# MCP stays off unless it is enabled and has a token (render-runtime-config.py
+# decides); the Ingress proxy blocks /mcp regardless. The ATV_ prefix keeps
+# these apart from the MCP_ENABLED/MCP_TOKEN variables atvloadly itself reads.
+ATV_MCP_ENABLED="$(get_bool mcp_enabled false)"
+ATV_MCP_TOKEN="$(get_str mcp_token '')"
 FILTER="$(get_bool suppress_avahi_invalid_interface_logs true)"
 WAIT="$(get_int avahi_startup_wait_seconds 3)"
 (( WAIT >= 1 && WAIT <= 15 )) || fail 'Avahi wait outside 1-15 seconds'
@@ -98,9 +100,12 @@ if [[ ! -f /data/config.yaml ]]; then
   cp /keep/config.yaml /data/config.yaml
 fi
 chmod 0600 /data/config.yaml
-python3 -I /usr/local/share/atvloadly/render-runtime-config.py \
-  /data/config.yaml /run/atvloadly-secure-config.yaml --mcp-enabled "$MCP_ENABLED" \
+# The token reaches the renderer in its environment only, never on a command
+# line, and is not kept in this shell afterwards.
+ATV_MCP_TOKEN="$ATV_MCP_TOKEN" python3 -I /usr/local/share/atvloadly/render-runtime-config.py \
+  /data/config.yaml /run/atvloadly-secure-config.yaml --mcp-enabled "$ATV_MCP_ENABLED" \
   || fail 'Cannot write the restrictive runtime config (loopback listener)'
+unset ATV_MCP_TOKEN
 
 # Supervisor reaches a host-network app's Ingress port at the hassio bridge
 # gateway (normally 172.30.32.1). Listening only there keeps TCP/18099 off the
@@ -206,6 +211,9 @@ done
 
 log "Starting upstream atvloadly on LOOPBACK ONLY 127.0.0.1:$PORT"
 export SERVICE_PORT="$PORT"
+# atvloadly lets MCP_ENABLED/MCP_TOKEN override its config; the runtime config
+# rendered above is the only source of the MCP settings.
+unset MCP_ENABLED MCP_TOKEN
 ulimit -c 0
 # Process monitor: detects exits from any required component or HTTP
 # unresponsiveness, rather than leaving Supervisor showing 'started'.

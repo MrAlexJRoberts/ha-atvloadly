@@ -24,10 +24,10 @@ Push fixes to the same `upstream/atvloadly-<tag>` branch; CI runs on every push 
 
 ## Upstream changes this wrapper is ready for
 
+Entrypoint `exec` (bitxeno/atvloadly#319) and `mcp.enabled`/`mcp.token` (#321) shipped in atvloadly v0.9.1. The first is accepted by `patch-upstream-entrypoint.sh` (`tests/fixtures/entrypoint-upstream-v0.9.1.sh` is the released file). The second backs the `mcp_enabled` and `mcp_token` options: `render-runtime-config.py` only turns MCP on when a token of 16+ characters is set, and `run-haos.sh` unsets atvloadly's `MCP_ENABLED`/`MCP_TOKEN` environment overrides so the rendered config decides. Still to come:
+
 | Upstream change (patch) | Effect here |
 |---|---|
-| Entrypoint `exec` (1) | Accepted by `patch-upstream-entrypoint.sh`; nothing to do. |
-| `mcp.enabled` (3) | The app's `mcp_enabled` option (default off) starts taking effect. |
 | Relative URLs (4) | Signature check fails; remove the build-specific rewrites as above. |
 | `listen_addr: unix:` (5) | Optional follow-up: serve the backend on a socket and point Nginx at `unix:`. This closes the shared-loopback gap. |
 

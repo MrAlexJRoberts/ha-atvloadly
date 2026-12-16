@@ -1,6 +1,6 @@
 # Apple TV App Manager
 
-Unofficial, experimental Home Assistant app that runs [bitxeno/atvloadly](https://github.com/bitxeno/atvloadly) to sideload apps to Apple TV and iPhone and refresh their signatures automatically. The upstream image is pinned by digest and its binary is not modified. The pinned atvloadly version is listed in the changelog.
+Unofficial Home Assistant app that runs [bitxeno/atvloadly](https://github.com/bitxeno/atvloadly) to sideload apps to Apple TV and iPhone and refresh their signatures automatically. The upstream image is pinned by digest and its binary is not modified. The pinned atvloadly version is listed in the changelog.
 
 Open **Settings → Apps → Apple TV App Manager → Open Web UI**. There is no separate login: access is through Home Assistant's authenticated Ingress, so keep Home Assistant updated and protect your account with MFA.
 
@@ -32,13 +32,14 @@ A free Apple account signs apps for 7 days, allows 3 sideloaded apps per device 
 | `avahi_debug` | off | Verbose Avahi logging. |
 | `suppress_avahi_invalid_interface_logs` | on | Hides only the repetitive "Received packet from invalid interface." warning and prints a count every 250. |
 | `avahi_startup_wait_seconds` | `3` | Maximum wait (1–15 s) for Avahi's socket; startup continues as soon as it appears. |
-| `mcp_enabled` | off | Lets atvloadly serve its MCP endpoint (tools that install and refresh apps) on this machine's loopback. Never reachable through Ingress. Takes effect with atvloadly releases that support `mcp.enabled`. |
+| `mcp_enabled` | off | Lets atvloadly serve its MCP endpoint (tools that install and refresh apps) at `http://127.0.0.1:<service_port>/mcp` on this machine's loopback. Never reachable through Ingress. Needs `mcp_token`: without a valid token MCP stays off and the log says why. |
+| `mcp_token` | empty | Token MCP clients must send as `Authorization: Bearer <token>`. At least 16 characters with no spaces; `openssl rand -hex 24` makes a good one. If empty, an `mcp.token` already set in atvloadly's own config is used. |
 
 Changed defaults only apply if you have never saved this app's configuration; otherwise your saved values are kept.
 
 ## Security limits
 
-- **Host loopback is shared.** The app uses host networking, so `127.0.0.1:<service_port>` is the host's loopback. Home Assistant Core and other host-network apps on this machine can call atvloadly's API there without signing in. It is not reachable from your LAN.
+- **Host loopback is shared.** The app uses host networking, so `127.0.0.1:<service_port>` is the host's loopback. Home Assistant Core and other host-network apps on this machine can call atvloadly's API there without signing in. It is not reachable from your LAN. When MCP is on, `/mcp` also needs the token.
 - **Build-specific rewrites.** The Ingress URL rewrites match exact strings in upstream's compiled JavaScript. Every image build checks that each string still exists in the pinned binary, and CI loads the real web UI through the proxy and fails if any URL would leave the Ingress path. An upstream update that changes the bundle therefore fails CI instead of reaching you.
 
 ## Log messages worth knowing
@@ -47,6 +48,13 @@ Changed defaults only apply if you have never saved this app's configuration; ot
 - `Starting Ingress proxy on 172.30.32.1:18099`: the gateway is bound to the hassio bridge only.
 - `WARNING: cannot read the hassio bridge address`: the gateway fell back to listening on all interfaces; the Supervisor-only ACL still applies.
 - `network_interface auto: using default-route interface …`: the interface chosen for discovery.
+- `ResolveHostName() failed: Timeout reached`, just before `Avahi discovery started...`: harmless. atvloadly looks up this host's own `.local` name only to log it, and nothing answers because address publishing is off (`avahi_publish_addresses`). Discovery starts a few seconds later as normal.
+- `MCP enabled on the loopback listener`: MCP is on and requests need the token.
+- `mcp_enabled is on but mcp_token is missing …`: MCP was asked for without a usable token, so it stays off.
+
+## Backups
+
+The app is backed up cold: the Supervisor stops it for the backup and starts it again afterwards. Backups hold atvloadly's database and settings, device pairing records, uploaded IPAs and any app-data archives atvloadly has made (`ipa/<id>/backup`), so they grow as you add apps and archives. Folders that are rebuilt on start or only hold work in progress are left out: `tmp`, `PlumeImpactor/lib`, `PlumeImpactor/backups/.staging` and `DeveloperDiskImages`.
 
 ## Updating and rolling back
 

@@ -11,7 +11,9 @@
 # network (172.30.32.0/23), starts the app at 172.30.32.10 with an
 # options.json, and runs checks from a client container at the Supervisor's
 # address 172.30.32.2 (and one at 172.30.32.3, which must be refused). The
-# client is the app image itself, so nothing else is pulled.
+# client is the app image itself, so nothing else is pulled. A second start on
+# the same data turns MCP on with a token and checks that it needs the token
+# and stays off the Ingress path.
 set -euo pipefail
 
 IMAGE="${1:?usage: run-integration.sh <image>}"
@@ -20,6 +22,7 @@ NET="atv-it-$$"
 APP="atv-it-app-$$"
 APP_IP=172.30.32.10
 INGRESS_PATH=/api/hassio_ingress/CItoken
+MCP_TOKEN=ci-token-0123456789abcdef
 DATA="$(mktemp -d)"
 FAILED=0
 
@@ -61,27 +64,60 @@ cat > "$DATA/options.json" <<'JSON'
   "avahi_debug": false,
   "suppress_avahi_invalid_interface_logs": true,
   "avahi_startup_wait_seconds": 15,
-  "mcp_enabled": false
+  "mcp_enabled": false,
+  "mcp_token": ""
 }
 JSON
 
-log "Start $IMAGE"
-docker run -d --name "$APP" --network "$NET" --ip "$APP_IP" -v "$DATA:/data" "$IMAGE" >/dev/null
+# Like the Supervisor, start a new container each time, on the same data.
+start_app() {
+  docker run -d --name "$APP" --network "$NET" --ip "$APP_IP" -v "$DATA:/data" "$IMAGE" >/dev/null
+  local ready=false running
+  for _ in $(seq 1 120); do
+    running="$(docker ps --format '{{.Names}}')"
+    if ! grep -qx -- "$APP" <<<"$running"; then
+      fail "app container exited during startup"
+      exit 1
+    fi
+    if app_log_has 'READY: upstream API, protected proxy and discovery sockets healthy'; then
+      ready=true
+      break
+    fi
+    sleep 2
+  done
+  if [[ "$ready" == true ]]; then pass "app reached READY"; else fail "app did not reach READY within 240 s"; exit 1; fi
+}
 
-ready=false
-for _ in $(seq 1 120); do
-  running="$(docker ps --format '{{.Names}}')"
-  if ! grep -qx -- "$APP" <<<"$running"; then
-    fail "app container exited during startup"
-    exit 1
-  fi
-  if app_log_has 'READY: upstream API, protected proxy and discovery sockets healthy'; then
-    ready=true
-    break
-  fi
-  sleep 2
-done
-if [[ "$ready" == true ]]; then pass "app reached READY"; else fail "app did not reach READY within 240 s"; exit 1; fi
+stop_app() {
+  local start elapsed code
+  start=$(date +%s)
+  docker stop -t 30 "$APP" >/dev/null
+  elapsed=$(( $(date +%s) - start ))
+  code="$(docker inspect --format '{{.State.ExitCode}}' "$APP")"
+  if (( elapsed < 20 )); then pass "docker stop finished in ${elapsed}s"; else fail "docker stop took ${elapsed}s"; fi
+  app_log_has 'Shutdown completed after Supervisor stop request' \
+    && pass "clean shutdown logged (exit code $code)" || fail "no clean shutdown message (exit code $code)"
+}
+
+# HTTP status of an MCP initialize request to the backend, from inside the app.
+mcp_status() {  # mcp_status [token]
+  docker exec -e TOKEN="${1:-}" "$APP" python3 -I -c '
+import os, urllib.error, urllib.request
+body = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ci\",\"version\":\"0\"}}}"
+req = urllib.request.Request("http://127.0.0.1:5533/mcp", data=body, method="POST", headers={
+    "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+if os.environ["TOKEN"]:
+    req.add_header("Authorization", "Bearer " + os.environ["TOKEN"])
+try:
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=10) as r:
+        print(r.status)
+except urllib.error.HTTPError as e:
+    print(e.code)
+'
+}
+
+log "Start $IMAGE"
+start_app
 
 log "Startup decisions"
 app_log_has 'network_interface auto: using default-route interface' \
@@ -94,6 +130,9 @@ assert cfg["mcp"]["enabled"] is False, cfg.get("mcp")
 ' && pass "runtime config forces loopback and mcp.enabled false" || fail "runtime config"
 docker exec "$APP" sh -c 'grep -q "^exec /usr/bin/atvloadly server .* -c /run/atvloadly-secure-config.yaml" /entrypoint-haos-secure.sh' \
   && pass "patched entrypoint execs the server with the runtime config" || fail "patched entrypoint"
+status="$(mcp_status)" || status=error
+[[ "$status" == 404 ]] && pass "MCP off: backend returns 404 for /mcp" || fail "MCP off: backend returned $status for /mcp"
+! app_log_has 'MCP endpoint enabled' && pass "MCP off: upstream did not start the MCP endpoint" || fail "MCP off: upstream started the MCP endpoint"
 
 log "Ingress proxy, as the Supervisor (172.30.32.2)"
 if client 172.30.32.2 /checks/ingress_check.py --base "http://$APP_IP:18099" --ingress-path "$INGRESS_PATH"; then
@@ -131,13 +170,57 @@ done
 [[ "$health" == healthy ]] && pass "Docker health check: healthy" || fail "Docker health check: $health"
 
 log "Shutdown"
-start=$(date +%s)
-docker stop -t 30 "$APP" >/dev/null
-elapsed=$(( $(date +%s) - start ))
-code="$(docker inspect --format '{{.State.ExitCode}}' "$APP")"
-if (( elapsed < 20 )); then pass "docker stop finished in ${elapsed}s"; else fail "docker stop took ${elapsed}s"; fi
-app_log_has 'Shutdown completed after Supervisor stop request' \
-  && pass "clean shutdown logged (exit code $code)" || fail "no clean shutdown message (exit code $code)"
+stop_app
+
+log "MCP with a token (second start, on the same data)"
+docker rm -f "$APP" >/dev/null
+docker run --rm -v "$DATA:/data" --entrypoint python3 "$IMAGE" -I -c '
+import json, sys
+path = "/data/options.json"
+with open(path) as f:
+    options = json.load(f)
+options.update(mcp_enabled=True, mcp_token=sys.argv[1])
+with open(path, "w") as f:
+    json.dump(options, f, indent=2)
+' "$MCP_TOKEN"
+start_app
+docker exec -e TOKEN="$MCP_TOKEN" "$APP" python3 -I -c '
+import os, yaml
+cfg = yaml.safe_load(open("/run/atvloadly-secure-config.yaml"))
+assert cfg["server"]["listen_addr"] == "127.0.0.1", cfg["server"]
+assert cfg["mcp"]["enabled"] is True and cfg["mcp"]["token"] == os.environ["TOKEN"], "mcp settings"
+' && pass "runtime config enables MCP with the token, still on loopback" || fail "runtime config with MCP token"
+app_log_has 'MCP endpoint enabled' && pass "upstream started the MCP endpoint" || fail "upstream did not start the MCP endpoint"
+! app_log_has "$MCP_TOKEN" && pass "token does not appear in the log" || fail "token appears in the log"
+# No process's command line or environment carries the token (this check's own
+# process reads it from stdin and is skipped).
+docker exec -i "$APP" python3 -I -c '
+import os, sys
+token = sys.stdin.read().strip().encode()
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    if int(pid) == os.getpid():
+        continue
+    for name in ("cmdline", "environ"):
+        try:
+            with open(f"/proc/{pid}/{name}", "rb") as f:
+                assert token not in f.read(), f"token in /proc/{pid}/{name}"
+        except OSError:
+            pass
+' <<<"$MCP_TOKEN" && pass "token is not in any process command line or environment" || fail "token found in a process command line or environment"
+status="$(mcp_status)" || status=error
+[[ "$status" == 401 ]] && pass "MCP without a token: 401" || fail "MCP without a token: $status"
+status="$(mcp_status wrong-token-0123456789)" || status=error
+[[ "$status" == 401 ]] && pass "MCP with a wrong token: 401" || fail "MCP with a wrong token: $status"
+status="$(mcp_status "$MCP_TOKEN")" || status=error
+[[ "$status" != 401 && "$status" != 404 ]] && pass "MCP with the token: accepted ($status)" || fail "MCP with the token: $status"
+if client 172.30.32.2 /checks/ingress_check.py --base "http://$APP_IP:18099" --ingress-path "$INGRESS_PATH"; then
+  pass "Ingress checks with MCP on (/mcp still blocked)"
+else
+  fail "Ingress checks with MCP on"
+fi
+
+log "Shutdown"
+stop_app
 
 if [[ "$FAILED" == 0 ]]; then
   log "All integration checks passed"

@@ -75,7 +75,7 @@ grep -v 'Build-specific rewrites' "$ADDON/ingress-nginx.conf.template" > "$WORK/
 check "template without markers fails the check" bash -c "! python3 -I '$ADDON/ingress-signature-check.py' '$WORK/no-markers.template' '$WORK/fakebin'"
 
 echo "== Upstream entrypoint rewrite"
-for variant in upstream-v0.8.9 upstream-exec; do
+for variant in upstream-v0.8.9 upstream-v0.9.1; do
   out="$WORK/entrypoint-$variant.sh"
   if sh "$ADDON/patch-upstream-entrypoint.sh" "$FIXTURES/entrypoint-$variant.sh" "$out" \
      && grep -q '^exec /usr/bin/atvloadly server .* -c /run/atvloadly-secure-config.yaml' "$out" \

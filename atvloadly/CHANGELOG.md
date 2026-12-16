@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.3 — 2026-12-16
+
+- No longer marked experimental.
+- New option `mcp_token`. MCP now only turns on when `mcp_enabled` is on **and** a token of at least 16 characters is set; MCP clients must send it as `Authorization: Bearer <token>`. In 0.6.2, turning `mcp_enabled` on served MCP on the host loopback with no token. If you use MCP, add a token after updating; until you do, MCP stays off and the log says why. `/mcp` stays blocked through Ingress either way.
+- atvloadly's `MCP_ENABLED`/`MCP_TOKEN` environment overrides are cleared before it starts, so the app options are the only source of the MCP settings. The token is passed to the config renderer in its environment, not on a command line.
+- Home Assistant backups now leave out folders that are rebuilt on start or only hold work in progress: `tmp`, `PlumeImpactor/lib`, `PlumeImpactor/backups/.staging` and `DeveloperDiskImages`. App-data archives under `ipa/<id>/backup` are still included. See **Backups** in the documentation.
+- Documentation: the harmless `ResolveHostName() failed: Timeout reached` log line is explained.
+- Tests: the integration test checks that the backend returns 404 for `/mcp` when MCP is off, then starts the app again on the same data with a token and checks 401 without it, acceptance with it, that the token is in no log, command line or environment, and that Ingress still blocks `/mcp`. The entrypoint fixture is now the file released in atvloadly v0.9.1.
+
 ## 0.6.2 — 2026-12-16
 
 - Upstream atvloadly v0.9.1 ([release notes](https://github.com/bitxeno/atvloadly/releases/tag/v0.9.1)), pinned by digest `sha256:0e0ea13d3740…`. Previously v0.9.0.

@@ -2,7 +2,7 @@
 
 A Home Assistant app that runs [atvloadly](https://github.com/bitxeno/atvloadly) to sideload apps to Apple TV (and iPhone) and keep them signed, behind Home Assistant's authenticated Ingress. Prebuilt for **amd64** and **aarch64**.
 
-Unofficial and experimental. Not affiliated with atvloadly's author or with Apple.
+Unofficial. Not affiliated with atvloadly's author or with Apple.
 
 ## Install
 

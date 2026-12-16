@@ -1,5 +1,5 @@
 #!/bin/sh
-# Container entrypoint. The Dockerfile replaces atvloadly with the binary name.
+# The Dockerfile replaces atvloadly with the binary name.
 
 # Prevent repeated crashes from filling /data with core dumps (#116).
 ulimit -c 0
@@ -28,7 +28,5 @@ fi
 
 /etc/init.d/usbmuxd start
 
-# exec replaces this shell, so the server runs as PID 1 and receives the
-# SIGTERM from `docker stop` directly. A shell as PID 1 ignores SIGTERM, which
-# left `docker stop` waiting out its timeout and then killing the server.
+# exec, so the server is PID 1 and gets the SIGTERM from docker stop.
 exec /usr/bin/atvloadly server -p ${SERVICE_PORT:-80} -c /data/config.yaml
