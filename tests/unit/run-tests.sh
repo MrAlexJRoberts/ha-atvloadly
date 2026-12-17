@@ -161,6 +161,13 @@ check "bridge address detection reads an interface address (lo -> 127.0.0.1)" \
 sed 's/b.hassio./b"nosuchif0"/' "$WORK/detect.sh" > "$WORK/detect-none.sh"
 check "bridge address detection fails cleanly for a missing interface" \
   bash -c "source '$WORK/detect-none.sh'; ! detect_ingress_host"
+awk '/^wait_for_ingress_host\(\) \{/{f=1} f{print} f && /^\}/{exit}' "$ADDON/run-haos.sh" > "$WORK/wait.sh"
+check "bridge wait returns the address as soon as it exists" \
+  bash -c "log() { :; }; INGRESS_WAIT_SECONDS=5; source '$WORK/detect-lo.sh'; source '$WORK/wait.sh'; [[ \"\$(wait_for_ingress_host)\" == 127.0.0.1 ]]"
+check "bridge wait gives up after its deadline" \
+  bash -c "log() { :; }; INGRESS_WAIT_SECONDS=2; source '$WORK/detect-none.sh'; source '$WORK/wait.sh'; start=\$SECONDS; ! wait_for_ingress_host && (( SECONDS - start >= 2 && SECONDS - start <= 4 ))"
+check "no all-interfaces fallback for the Ingress listener" \
+  bash -c "! grep -Eq 'INGRESS_LISTEN=[\"]?18099|listen 18099|0\\.0\\.0\\.0:18099' '$ADDON/run-haos.sh'"
 
 echo "== Nginx gateway"
 mkdir -p "$WORK/www/assets"

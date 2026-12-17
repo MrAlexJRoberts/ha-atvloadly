@@ -108,9 +108,11 @@ ATV_MCP_TOKEN="$ATV_MCP_TOKEN" python3 -I /usr/local/share/atvloadly/render-runt
 unset ATV_MCP_TOKEN
 
 # Supervisor reaches a host-network app's Ingress port at the hassio bridge
-# gateway (normally 172.30.32.1). Listening only there keeps TCP/18099 off the
-# LAN entirely. If the bridge address cannot be read, fall back to the
-# previous all-interfaces listener; the 172.30.32.2-only ACL still applies.
+# gateway (normally 172.30.32.1). The proxy listens only there, which keeps
+# TCP/18099 off the LAN. Home Assistant OS and Supervised installs always have
+# this bridge; wait briefly in case it is still coming up, then refuse to start
+# rather than listen on every interface.
+INGRESS_WAIT_SECONDS=30
 detect_ingress_host() {
   python3 - <<'PY_INGRESS_ADDR'
 import fcntl, socket, struct, sys
@@ -123,13 +125,22 @@ except OSError:
 print(socket.inet_ntoa(raw[20:24]))
 PY_INGRESS_ADDR
 }
-if INGRESS_HOST="$(detect_ingress_host)" && [[ "$INGRESS_HOST" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-  INGRESS_LISTEN="$INGRESS_HOST:18099"
-else
-  log 'WARNING: cannot read the hassio bridge address; Ingress proxy will listen on all interfaces (Supervisor-only ACL still enforced)'
-  INGRESS_HOST=127.0.0.1
-  INGRESS_LISTEN=18099
-fi
+wait_for_ingress_host() {
+  local deadline=$((SECONDS + INGRESS_WAIT_SECONDS)) addr waited=false
+  while :; do
+    if addr="$(detect_ingress_host)" && [[ "$addr" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+      printf '%s\n' "$addr"
+      return 0
+    fi
+    (( SECONDS < deadline )) || return 1
+    [[ "$waited" == true ]] || log "Waiting up to ${INGRESS_WAIT_SECONDS}s for an IPv4 address on the hassio bridge" >&2
+    waited=true
+    sleep 1
+  done
+}
+INGRESS_HOST="$(wait_for_ingress_host)" \
+  || fail "No IPv4 address on the hassio bridge after ${INGRESS_WAIT_SECONDS}s. The Ingress proxy only listens there and does not fall back to all interfaces; this app needs Home Assistant OS or a Supervised install."
+INGRESS_LISTEN="$INGRESS_HOST:18099"
 
 # Render Nginx with the chosen loopback port and Ingress listen address.
 [[ -f /etc/atvloadly/ingress-nginx.conf.template ]] || fail 'Ingress proxy config missing'

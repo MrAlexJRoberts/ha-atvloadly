@@ -46,7 +46,7 @@ Changed defaults only apply if you have never saved this app's configuration; ot
 
 - `READY: upstream API, protected proxy and discovery sockets healthy`: startup completed.
 - `Starting Ingress proxy on 172.30.32.1:18099`: the gateway is bound to the hassio bridge only.
-- `WARNING: cannot read the hassio bridge address`: the gateway fell back to listening on all interfaces; the Supervisor-only ACL still applies.
+- `ERROR: No IPv4 address on the hassio bridge after 30s`: the app could not find the bridge the Supervisor uses to reach it, and stops rather than listen on every interface. Home Assistant OS and Supervised installs always have this bridge; restart the app, and if it persists, check the host's network in **Settings → System → Network**.
 - `network_interface auto: using default-route interface …`: the interface chosen for discovery.
 - `ResolveHostName() failed: Timeout reached`, just before `Avahi discovery started...`: harmless. atvloadly looks up this host's own `.local` name only to log it, and nothing answers because address publishing is off (`avahi_publish_addresses`). Discovery starts a few seconds later as normal.
 - `MCP enabled on the loopback listener`: MCP is on and requests need the token.

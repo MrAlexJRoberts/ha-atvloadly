@@ -7,11 +7,14 @@
 #
 # Usage: tests/integration/run-integration.sh <image>
 #
-# Needs Docker. Creates a network laid out like Home Assistant's hassio
-# network (172.30.32.0/23), starts the app at 172.30.32.10 with an
-# options.json, and runs checks from a client container at the Supervisor's
+# Needs Docker 28 or later. Creates a network laid out like Home Assistant's
+# hassio network (172.30.32.0/23) and starts the app at 172.30.32.10 on an
+# interface named hassio, the way the app finds the bridge on a real host, with
+# an options.json. Checks run from a client container at the Supervisor's
 # address 172.30.32.2 (and one at 172.30.32.3, which must be refused). The
-# client is the app image itself, so nothing else is pulled. A second start on
+# client is the app image itself, so nothing else is pulled.
+#
+# Before that, a start without a hassio interface must fail. A second start on
 # the same data turns MCP on with a token and checks that it needs the token
 # and stays off the Ingress path.
 set -euo pipefail
@@ -38,7 +41,7 @@ cleanup() {
     log "App log (last 200 lines)"
     docker logs --tail 200 "$APP" 2>&1 || true
   fi
-  docker rm -f "$APP" >/dev/null 2>&1 || true
+  docker rm -f "$APP" "$APP-nobridge" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
   # The app runs as root and locks down /data, so hand it back before removing.
   docker run --rm -v "$DATA:/data" --entrypoint chown "$IMAGE" -R "$(id -u):$(id -g)" /data >/dev/null 2>&1 || true
@@ -69,9 +72,11 @@ cat > "$DATA/options.json" <<'JSON'
 }
 JSON
 
-# Like the Supervisor, start a new container each time, on the same data.
+# Like the Supervisor, start a new container each time, on the same data. The
+# app's interface is named hassio, as the bridge is on a Home Assistant host.
 start_app() {
-  docker run -d --name "$APP" --network "$NET" --ip "$APP_IP" -v "$DATA:/data" "$IMAGE" >/dev/null
+  docker run -d --name "$APP" -v "$DATA:/data" \
+    --network "name=$NET,ip=$APP_IP,driver-opt=com.docker.network.endpoint.ifname=hassio" "$IMAGE" >/dev/null
   local ready=false running
   for _ in $(seq 1 120); do
     running="$(docker ps --format '{{.Names}}')"
@@ -116,10 +121,39 @@ except urllib.error.HTTPError as e:
 '
 }
 
+log "Fail closed without the hassio bridge"
+# An ordinary interface (eth0) only: the app must refuse to start rather than
+# listen on every interface.
+docker run -d --name "$APP-nobridge" --network "$NET" --ip 172.30.32.11 -v "$DATA:/data" "$IMAGE" >/dev/null
+for _ in $(seq 1 60); do
+  [[ "$(docker inspect --format '{{.State.Running}}' "$APP-nobridge")" == false ]] && break
+  sleep 1
+done
+nobridge_log="$(docker logs "$APP-nobridge" 2>&1)"
+nobridge_code="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$APP-nobridge")"
+docker rm -f "$APP-nobridge" >/dev/null
+if [[ "$nobridge_code" == "false "[1-9]* ]] && grep -q 'No IPv4 address on the hassio bridge' <<<"$nobridge_log" \
+   && ! grep -q 'Starting Ingress proxy' <<<"$nobridge_log"; then
+  pass "without a hassio bridge the app refuses to start (running/exit: $nobridge_code)"
+else
+  fail "without a hassio bridge (running/exit: $nobridge_code)"
+  printf '%s\n' "$nobridge_log" | tail -20
+fi
+
 log "Start $IMAGE"
 start_app
 
 log "Startup decisions"
+app_log_has "Starting Ingress proxy on $APP_IP:18099 " \
+  && pass "Ingress proxy bound to the hassio address $APP_IP" || fail "Ingress proxy not bound to the hassio address"
+docker exec "$APP" python3 -I -c '
+import socket, sys
+try:
+    socket.create_connection(("127.0.0.1", 18099), timeout=3).close()
+except OSError:
+    sys.exit(0)
+sys.exit(1)
+' && pass "Ingress proxy is not listening on other addresses (loopback refused)" || fail "Ingress proxy also listens on loopback"
 app_log_has 'network_interface auto: using default-route interface' \
   && pass "network_interface auto resolved an interface" || fail "network_interface auto did not resolve"
 docker exec "$APP" python3 -I -c '
