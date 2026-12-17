@@ -243,6 +243,39 @@ class TestRenderRuntimeConfig(unittest.TestCase):
         self.assertIs(mcp['enabled'], False)
         self.assertEqual(self.stderr, '')
 
+    def test_existing_destination_mode_is_replaced(self):
+        dst = self.tmp / 'runtime.yaml'
+        dst.write_text('old')
+        os.chmod(dst, 0o644)
+        code, _, dst = self.run_main('server:\n  work_dir: /data\n')
+        self.assertEqual(code, 0)
+        self.assertEqual(stat.S_IMODE(os.lstat(dst).st_mode), 0o600)
+
+    def test_symlink_destination_is_replaced_not_followed(self):
+        victim = self.tmp / 'victim.txt'
+        victim.write_text('untouched')
+        (self.tmp / 'runtime.yaml').symlink_to(victim)
+        code, _, dst = self.run_main('server:\n  work_dir: /data\n')
+        self.assertEqual(code, 0)
+        self.assertEqual(victim.read_text(), 'untouched')
+        self.assertFalse(dst.is_symlink())
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ['config.yaml', 'runtime.yaml', 'victim.txt'])
+
+    def test_duplicate_keys_are_rejected(self):
+        code, _, dst = self.run_main('server:\n  listen_addr: 0.0.0.0\nserver:\n  port: 1\n')
+        self.assertEqual(code, 1)
+        self.assertIn("duplicate key 'server' (line 3, column 1)", self.stderr)
+        self.assertFalse(dst.exists())
+        code, _, _ = self.run_main('mcp:\n  token: a-token-0123456789\n  token: b-token-0123456789\n')
+        self.assertEqual(code, 1)
+        self.assertNotIn('token-0123456789', self.stderr)
+
+    def test_errors_name_the_position_not_the_content(self):
+        code, _, _ = self.run_main('mcp:\n  token: "SECRET-TOKEN-0123456789\n')
+        self.assertEqual(code, 1)
+        self.assertNotIn('SECRET', self.stderr)
+        self.assertRegex(self.stderr, r'line \d+, column \d+')
+
     def test_empty_and_null_server(self):
         import yaml
         for text in ('', 'server:\n', 'server: null\n'):
