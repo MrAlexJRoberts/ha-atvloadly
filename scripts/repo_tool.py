@@ -21,6 +21,14 @@
       stub bundle the unit tests use) at the minified names in the given
       upstream binaries, which change between upstream builds. Fails if a
       binary has no single preloader match.
+  repo_tool.py sync-docs [--check]
+      Copy README.md into the setup guide (docs/index.html), which carries it
+      for its "copy as Markdown" button. With --check, only fail if the copy
+      is out of date.
+  repo_tool.py package-local [OUTPUT-DIR]
+      Build a deterministic tarball of the app for /addons/local, without the
+      image: line so the Supervisor builds it on the device. Works anywhere
+      Python 3 does, including macOS. Prints the sha256 and the path.
   repo_tool.py check-release
       Fail if the app's runtime files (everything under atvloadly/ except its
       documentation, changelog and images) changed since the latest vX.Y.Z tag
@@ -33,12 +41,16 @@ look as expected; each file is replaced atomically.
 """
 import argparse
 import datetime
+import gzip
 import hashlib
+import html
+import io
 import os
 import pathlib
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -57,6 +69,8 @@ VERSION_LINE_RE = re.compile(r'^version: "(\d+)\.(\d+)\.(\d+)"$', re.M)
 SLUG = 'atvloadly'
 # Shown to users straight from the repository, so they change without a release.
 RELEASE_EXEMPT = {'DOCS.md', 'README.md', 'CHANGELOG.md', 'icon.png', 'logo.png', 'brand-source.png'}
+DOCS_MARKDOWN_RE = re.compile(r'(<textarea id="markdown"[^>]*>)(.*?)(</textarea>)', re.S)
+PACKAGE_MTIME = 1767225600  # 2026-01-01T00:00:00Z, so packages are reproducible
 RELEASE_TAG_RE = re.compile(r'^v(\d+)\.(\d+)\.(\d+)$')
 CHANGELOG_TOP_RE = re.compile(r'^## (\d+)\.(\d+)\.(\d+) ', re.M)
 
@@ -225,7 +239,68 @@ def set_repository(owner, repo, root=ROOT):
     write(config_path, config)
     write(root / 'repository.yaml', repository)
     write(readme_path, readme)
+    if (root / 'docs' / 'index.html').exists():
+        sync_docs(root)
     return url, image, slug
+
+
+def sync_docs(root=ROOT, check=False):
+    """Copy README.md into docs/index.html. Returns True if it changed."""
+    page_path = root / 'docs' / 'index.html'
+    page = read(page_path)
+    m = DOCS_MARKDOWN_RE.search(page)
+    if not m:
+        raise ToolError(f'{page_path}: no <textarea id="markdown"> found')
+    copy = html.escape(read(root / 'README.md'), quote=False)
+    if m.group(2) == copy:
+        return False
+    if check:
+        raise ToolError('docs/index.html has an out-of-date copy of README.md; run: python3 scripts/repo_tool.py sync-docs')
+    write(page_path, page[:m.start(2)] + copy + page[m.end(2):])
+    return True
+
+
+def package_local(out_dir, root=ROOT):
+    """Write the /addons/local tarball. Returns (path, sha256)."""
+    version = '%d.%d.%d' % app_version(root)
+    app = root / 'atvloadly'
+    config, n = re.subn(r'^image: .*\n', '', read(app / 'config.yaml'), flags=re.M)
+    if n != 1:
+        raise ToolError('config.yaml must contain exactly one image: line')
+
+    def entry(name, isdir=False, data=b'', mode=0o644):
+        info = tarfile.TarInfo(name)
+        info.mtime, info.uid, info.gid, info.uname, info.gname = PACKAGE_MTIME, 0, 0, '', ''
+        if isdir:
+            info.type, info.mode = tarfile.DIRTYPE, 0o755
+        else:
+            info.size, info.mode = len(data), mode
+        return info
+
+    buf = io.BytesIO()
+    # No file name and a zero time in the gzip header, so the bytes only depend on the content.
+    with gzip.GzipFile(filename='', mode='wb', fileobj=buf, mtime=0, compresslevel=9) as gz:
+        with tarfile.open(fileobj=gz, mode='w', format=tarfile.PAX_FORMAT) as tar:
+            tar.addfile(entry('atvloadly', isdir=True))
+            for path in sorted(app.rglob('*')):
+                rel = path.relative_to(root).as_posix()
+                if '__pycache__' in path.parts or path.is_symlink():
+                    continue
+                if path.is_dir():
+                    tar.addfile(entry(rel, isdir=True))
+                    continue
+                data = config.encode() if path == app / 'config.yaml' else path.read_bytes()
+                mode = 0o755 if os.access(path, os.X_OK) else 0o644
+                tar.addfile(entry(rel, data=data, mode=mode), io.BytesIO(data))
+    out = pathlib.Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    tarball = out / f'Apple-TV-App-Manager-v{version}-local.tar.gz'
+    fd, tmp = tempfile.mkstemp(dir=out, prefix='.package-')
+    with os.fdopen(fd, 'wb') as f:
+        f.write(buf.getvalue())
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, tarball)
+    return tarball, hashlib.sha256(buf.getvalue()).hexdigest()
 
 
 def changelog_section(version, root=ROOT):
@@ -332,6 +407,10 @@ def main(argv=None):
     w.add_argument('--binary', action='append', required=True)
     w.add_argument('--tag')
     sub.add_parser('check-release')
+    d = sub.add_parser('sync-docs')
+    d.add_argument('--check', action='store_true')
+    k = sub.add_parser('package-local')
+    k.add_argument('out_dir', nargs='?', default=str(ROOT / 'dist'))
     args = parser.parse_args(argv)
 
     try:
@@ -354,6 +433,12 @@ def main(argv=None):
             print(f'preloader unchanged ({new})' if old == new else f'preloader {old} -> {new}')
         elif args.cmd == 'check-release':
             print(check_release())
+        elif args.cmd == 'sync-docs':
+            changed = sync_docs(check=args.check)
+            print('docs/index.html updated' if changed else 'docs/index.html already matches README.md')
+        elif args.cmd == 'package-local':
+            path, digest = package_local(args.out_dir)
+            print(f'{digest}  {path}')
     except ToolError as err:
         print(f'repo_tool: {err}', file=sys.stderr)
         return 1

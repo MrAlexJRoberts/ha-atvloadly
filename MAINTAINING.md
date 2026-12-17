@@ -8,10 +8,27 @@
    - an image build for each architecture. The Dockerfile's signature check fails the build if the new frontend no longer contains the strings the Ingress rewrites need;
    - the integration test, on amd64 (and on aarch64 if `ARM64_RUNNER` is set). It runs the image behind a simulated Supervisor and loads the web UI and every asset through the proxy. It fails on any URL that would leave the Ingress path, and also checks the API, the `/mcp` block, a WebSocket upgrade, the access list, health and a clean stop.
 3. **You** read the upstream release notes and merge. Nothing merges automatically.
-4. **Publish** (on merge to `main`) runs CI again, builds both images, pushes `ghcr.io/<owner>/atvloadly-haos-<arch>:<version>`, and creates the `v<version>` release from the changelog.
+4. **Publish** (on merge to `main`) runs CI again, checks the version (`repo_tool.py check-release`), builds both images, pushes `ghcr.io/<owner>/atvloadly-haos-<arch>:<version>`, and creates the `v<version>` release from the changelog. A version's images are never overwritten: an image that already exists is skipped with a notice naming the commit it was built from. Run Publish by hand to publish an architecture that is missing after a failed run.
 5. **Home Assistant** shows the update the next time it refreshes the repository.
 
 Home Assistant reads the version from `main`, so for a few minutes after a merge it can offer an update whose images are still building. Installing in that window fails cleanly; retry after Publish finishes.
+
+## Making a change
+
+`main` only takes changes through a pull request whose CI checks pass on a branch that is up to date with `main` (the ruleset in `.github/rulesets/main.json`, see [SETUP.md](SETUP.md#4-protect-main)).
+
+```sh
+git switch -c my-change
+git commit -am "Describe the change"
+git push -u origin my-change
+gh pr create --fill
+gh pr checks --watch
+gh pr merge --merge --delete-branch
+```
+
+Any change to what runs in the app (everything under `atvloadly/` except `DOCS.md`, `README.md`, `CHANGELOG.md` and the images) needs a new version: run `python3 scripts/repo_tool.py bump-version patch` and add a `## X.Y.Z — date` entry at the top of `atvloadly/CHANGELOG.md`. CI's `check-release` step fails without them. Documentation-only changes need no version.
+
+If you edit `README.md`, run `python3 scripts/repo_tool.py sync-docs`: the setup guide in `docs/index.html` carries a copy of it, and the unit tests fail when the copy is out of date.
 
 ## When an upstream update fails CI
 
@@ -37,10 +54,12 @@ Entrypoint `exec` (bitxeno/atvloadly#319) and `mcp.enabled`/`mcp.token` (#321) s
 python3 scripts/repo_tool.py current-upstream                   # pinned tag and digest
 python3 scripts/repo_tool.py bump-upstream --tag vX.Y.Z --digest sha256:<64 hex>
 python3 scripts/repo_tool.py bump-version patch                 # for wrapper-only changes; add a changelog entry too
+python3 scripts/repo_tool.py check-release                      # the version check CI runs (needs the git tags)
+python3 scripts/repo_tool.py sync-docs                          # copy README.md into docs/index.html
 python3 scripts/repo_tool.py refresh-rewrites --binary ./atvloadly --tag vX.Y.Z   # preloader rewrite from an upstream binary
 sudo bash tests/unit/run-tests.sh                               # offline tests (Linux, needs nginx and shellcheck)
-docker build -t atv:test atvloadly && bash tests/integration/run-integration.sh atv:test
-scripts/package-local.sh                                        # tarball for /addons/local
+docker build -t atv:test atvloadly && bash tests/integration/run-integration.sh atv:test   # needs Docker 28+
+scripts/package-local.sh                                        # tarball for /addons/local (Linux or macOS)
 ```
 
 To find an upstream digest by hand:

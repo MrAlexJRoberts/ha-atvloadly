@@ -63,6 +63,33 @@ The app is backed up cold: the Supervisor stops it for the backup and starts it 
 
 Updates are published as new app versions after the CI checks pass. Before updating, a partial backup of this app (**Settings → System → Backups**) lets you roll back: restore that backup to return to the previous version and data. Upstream may migrate its database on first start of a new version.
 
+## Moving from a local install
+
+If you ran this app as a local install (built from `/addons/local`, slug `local_atvloadly`), its data (pairing records, Apple account sessions, signing identities and installed-app records) stays with that slug. `scripts/migrate-local-to-repo.sh` copies it to the repository install:
+
+1. Take a backup of the local install (**Settings → System → Backups**).
+2. Install **Apple TV App Manager** from this repository. Don't start it. Note its slug from the app's page (for example `d37c76ea_atvloadly`).
+3. Stop the local install.
+4. Copy `scripts/migrate-local-to-repo.sh` to `/share`. In the **Advanced SSH & Web Terminal** app, with **Protection mode** off (the script needs Docker), run it without `--apply` first. That only checks and reports:
+
+   ```sh
+   bash /share/migrate-local-to-repo.sh --to d37c76ea_atvloadly
+   bash /share/migrate-local-to-repo.sh --to d37c76ea_atvloadly --apply
+   ```
+
+5. Start the repository install and check that your devices and apps are listed. Then uninstall the local install.
+
+What `--apply` does:
+
+- It refuses if either app is running, or if the source holds a symlink pointing outside it or a device file. It skips sockets and the folders atvloadly rebuilds on start.
+- It archives the source to `/share/atvloadly-migration/local_atvloadly-<time>.tar.gz`.
+- It copies the source into a new folder, keeps the target's own configuration, checks the copy, and only then swaps it in. The old target folder is kept.
+- The source is never changed.
+
+To undo it, stop the app and run the script with `--rollback <time>`, using the time the migration printed. Once you're happy, `--remove-old <time>` deletes the folders it kept.
+
+**The archive holds everything needed to act as your Apple account on these devices.** The script makes it readable by root only, but other apps that map `/share` run as root, and the Samba app shares `/share` on your network. Delete it once you no longer need it, or move it somewhere private.
+
 ## Licence
 
 atvloadly is licensed under the GNU AGPL-3.0; its source is at https://github.com/bitxeno/atvloadly (the pinned version is in the changelog and the Dockerfile). This app's own source, including everything it adds to the upstream image, is in the repository linked from the app's page.

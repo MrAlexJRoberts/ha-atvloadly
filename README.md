@@ -105,6 +105,8 @@ Before updating, make a partial backup of **Apple TV App Manager** in **Settings
 
 The web interface uses your Home Assistant login through Ingress. Home Assistant Core and other apps on the host network can still call the local atvloadly API without signing in. [Review the security limits](atvloadly/DOCS.md#security-limits).
 
+To report a vulnerability privately, see the [security policy](SECURITY.md).
+
 ## Project and licence
 
 <details>
@@ -125,3 +127,5 @@ Read the [maintenance guide](MAINTAINING.md) for local test commands and the rel
 This unofficial Home Assistant app has no affiliation with Apple or the author of [atvloadly](https://github.com/bitxeno/atvloadly).
 
 atvloadly is licensed under the [GNU AGPL-3.0](https://github.com/bitxeno/atvloadly/blob/master/LICENSE). Each build adds the [Home Assistant wrapper](atvloadly/) to a [pinned upstream image](atvloadly/Dockerfile) and leaves the atvloadly binary unchanged.
+
+This repository's own code is licensed under the [GNU AGPL-3.0](LICENSE), version 3 or any later version.

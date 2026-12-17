@@ -207,6 +207,60 @@ class TestCheckRelease(RepoCopy):
             repo_tool.check_release(self.tmp)
 
 
+class TestPackageLocal(RepoCopy):
+    def test_reproducible_without_the_image_line(self):
+        import tarfile
+        (self.tmp / 'atvloadly' / '__pycache__').mkdir()
+        (self.tmp / 'atvloadly' / '__pycache__' / 'x.pyc').write_bytes(b'x')
+        os.chmod(self.tmp / 'atvloadly' / 'run-haos.sh', 0o755)
+        first, digest = repo_tool.package_local(self.tmp / 'out1', self.tmp)
+        second, digest2 = repo_tool.package_local(self.tmp / 'out2', self.tmp)
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+        self.assertEqual(digest, digest2)
+        self.assertEqual(digest, hashlib.sha256(first.read_bytes()).hexdigest())
+        version = '%d.%d.%d' % repo_tool.app_version(self.tmp)
+        self.assertEqual(first.name, f'Apple-TV-App-Manager-v{version}-local.tar.gz')
+        with tarfile.open(first) as tar:
+            names = tar.getnames()
+            config = tar.extractfile('atvloadly/config.yaml').read().decode()
+            run = tar.getmember('atvloadly/run-haos.sh')
+            members = tar.getmembers()
+        self.assertNotIn('image:', config)
+        self.assertEqual(config, self.text('atvloadly/config.yaml').replace(
+            next(l for l in self.text('atvloadly/config.yaml').splitlines(True) if l.startswith('image: ')), ''))
+        self.assertFalse(any('__pycache__' in n for n in names))
+        self.assertEqual(run.mode, 0o755)
+        self.assertTrue(all(m.uid == 0 and m.gid == 0 and m.mtime == repo_tool.PACKAGE_MTIME for m in members))
+
+    def test_refuses_a_config_without_an_image_line(self):
+        config = self.tmp / 'atvloadly' / 'config.yaml'
+        config.write_text(''.join(l for l in config.read_text().splitlines(True) if not l.startswith('image: ')))
+        with self.assertRaises(repo_tool.ToolError):
+            repo_tool.package_local(self.tmp / 'out', self.tmp)
+
+
+class TestSyncDocs(RepoCopy):
+    def setUp(self):
+        super().setUp()
+        shutil.copytree(ROOT / 'docs', self.tmp / 'docs')
+
+    def test_in_sync(self):
+        self.assertFalse(repo_tool.sync_docs(self.tmp, check=True))
+
+    def test_out_of_date_copy_is_caught_and_fixed(self):
+        readme = self.tmp / 'README.md'
+        readme.write_text(readme.read_text(encoding='utf-8') + '\nNew <line> & more.\n', encoding='utf-8')
+        with self.assertRaisesRegex(repo_tool.ToolError, 'out-of-date copy'):
+            repo_tool.sync_docs(self.tmp, check=True)
+        self.assertTrue(repo_tool.sync_docs(self.tmp))
+        self.assertIn('New &lt;line&gt; &amp; more.', self.text('docs/index.html'))
+        self.assertFalse(repo_tool.sync_docs(self.tmp, check=True))
+
+    def test_set_repository_keeps_the_copy_in_sync(self):
+        repo_tool.set_repository('someone', 'fork', self.tmp)
+        self.assertFalse(repo_tool.sync_docs(self.tmp, check=True))
+
+
 class TestRefreshRewrites(RepoCopy):
     TEMPLATE = 'atvloadly/ingress-nginx.conf.template'
 
