@@ -100,6 +100,34 @@ check "migration: refuses while an app is running" mig_running
 check "migration: rejects a malformed rollback time" mig_bad_time
 check "migration: --apply copies the database into the target" mig_apply
 
+echo "== Vulnerability scan script (stub trivy and docker)"
+# Stand-ins write a one-finding report, an SBOM and the upstream image's
+# layers; TRIVY_FAIL makes the scanner fail as a real outage would.
+mkdir -p "$WORK/scan/bin"
+cat > "$WORK/scan/bin/trivy" <<'STUB'
+#!/usr/bin/env bash
+[[ -z "${TRIVY_FAIL:-}" ]] || { echo "FATAL failed to download vulnerability DB" >&2; exit 1; }
+out="" fmt=""
+while [[ $# -gt 0 ]]; do case "$1" in --output) out="$2"; shift 2 ;; --format) fmt="$2"; shift 2 ;; *) shift ;; esac; done
+if [[ "$fmt" == cyclonedx ]]; then echo '{"bomFormat":"CycloneDX","components":[]}' > "$out"; exit 0; fi
+cat > "$out" <<'JSON'
+{"SchemaVersion":2,"Trivy":{"Version":"0.77.0"},"CreatedAt":"2026-12-17T10:00:00Z","Results":[{"Target":"img (debian 12)","Class":"os-pkgs","Type":"debian","Vulnerabilities":[{"VulnerabilityID":"CVE-0000-0009","PkgName":"curl","InstalledVersion":"1","FixedVersion":"2","Severity":"HIGH","Layer":{"DiffID":"sha256:app"}}]}]}
+JSON
+STUB
+printf '#!/usr/bin/env bash\necho %s\n' "'{\"linux/amd64\":{\"rootfs\":{\"diff_ids\":[\"sha256:base\"]}}}'" > "$WORK/scan/bin/docker"
+chmod +x "$WORK/scan/bin/trivy" "$WORK/scan/bin/docker"
+scan() { PATH="$WORK/scan/bin:$PATH" GITHUB_STEP_SUMMARY="$WORK/scan/summary-$1.md" bash "$ROOT/scripts/scan-image.sh" atv:test linux/amd64 amd64 "$WORK/scan/$1"; }
+scan_ok() {
+  scan ok >/dev/null && [[ -s "$WORK/scan/ok/sbom-amd64.cdx.json" ]] \
+    && grep -q "| Added by this app's layers | 0 | 1 |" "$WORK/scan/summary-ok.md"
+}
+scan_down() {
+  TRIVY_FAIL=1 GITHUB_ACTIONS=true scan down > "$WORK/scan/down.out" && grep -q '::error title=Vulnerability scan (amd64)::vulnerability scan failed' "$WORK/scan/down.out" \
+    && grep -q 'Scanner problem' "$WORK/scan/summary-down.md"
+}
+check "scan: report, SBOM and origin summary from the scanner's output" scan_ok
+check "scan: a scanner failure is reported as an error but does not fail the step" scan_down
+
 echo "== Ingress signature check"
 python3 -I - "$FIXTURES/stub-bundle.js" "$WORK/fakebin" <<'PY'
 import os, sys

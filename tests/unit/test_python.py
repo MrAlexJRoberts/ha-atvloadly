@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 import io
+import json
 import os
 import pathlib
 import shutil
@@ -32,6 +33,7 @@ signature = load('ingress_signature_check', ROOT / 'atvloadly' / 'ingress-signat
 ingress = load('ingress_check', ROOT / 'tests' / 'integration' / 'ingress_check.py')
 mcp_check = load('mcp_check', ROOT / 'tests' / 'integration' / 'mcp_check.py')
 http_health = load('http_health', ROOT / 'atvloadly' / 'http-health.py')
+trivy_report = load('trivy_report', ROOT / 'scripts' / 'trivy_report.py')
 
 NEW_DIGEST = 'sha256:' + 'a' * 64
 
@@ -666,6 +668,103 @@ class TestHttpHealth(unittest.TestCase):
         result = subprocess.run(script, capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn('database error', result.stdout)
+
+
+def trivy_vuln(vid, pkg, installed, severity, layer, fixed=''):
+    """A vulnerability as Trivy's JSON report (schema 2) has it."""
+    return {'VulnerabilityID': vid, 'PkgID': f'{pkg}@{installed}', 'PkgName': pkg, 'InstalledVersion': installed,
+            'FixedVersion': fixed, 'Status': 'fixed' if fixed else 'affected', 'Severity': severity,
+            'Layer': {'Digest': 'sha256:d' + layer[-4:], 'DiffID': layer} if layer else {}}
+
+
+TRIVY_REPORT = {
+    'SchemaVersion': 2, 'Trivy': {'Version': '0.77.0'}, 'CreatedAt': '2026-12-17T10:00:00.123Z',
+    'ArtifactName': 'atv-ci:amd64', 'ArtifactType': 'container_image',
+    'Metadata': {'DiffIDs': ['sha256:base1', 'sha256:base2', 'sha256:app1']},
+    'Results': [
+        {'Target': 'atv-ci:amd64 (debian 12.11)', 'Class': 'os-pkgs', 'Type': 'debian', 'Vulnerabilities': [
+            trivy_vuln('CVE-0000-0001', 'libssl3', '3.0.15-1', 'HIGH', 'sha256:base1', '3.0.16-1'),
+            trivy_vuln('CVE-0000-0002', 'nginx', '1.22.1-9', 'MEDIUM', 'sha256:app1'),
+            trivy_vuln('CVE-0000-0003', 'curl', '7.88.1-10', 'CRITICAL', 'sha256:app1', '7.88.1-10+deb12u9'),
+            trivy_vuln('CVE-0000-0001', 'libssl3', '3.0.15-1', 'HIGH', 'sha256:base1', '3.0.16-1'),
+            trivy_vuln('CVE-0000-0004', 'zlib1g', '1:1.2.13', 'LOW', 'sha256:base2'),
+        ]},
+        {'Target': 'usr/bin/atvloadly', 'Class': 'lang-pkgs', 'Type': 'gobinary', 'Vulnerabilities': [
+            trivy_vuln('GHSA-test-test-test', 'golang.org/x/net', 'v0.30.0', 'MEDIUM', 'sha256:base2', '0.33.0'),
+        ]},
+        {'Target': 'Python', 'Class': 'lang-pkgs', 'Type': 'python-pkg'},
+    ],
+}
+UPSTREAM_INDEX = {
+    'linux/amd64': {'architecture': 'amd64', 'rootfs': {'type': 'layers', 'diff_ids': ['sha256:base1', 'sha256:base2']}},
+    'linux/arm64': {'architecture': 'arm64', 'rootfs': {'type': 'layers', 'diff_ids': ['sha256:armbase']}},
+}
+
+
+class TestTrivyReport(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        (self.tmp / 'report.json').write_text(json.dumps(TRIVY_REPORT))
+        (self.tmp / 'upstream.json').write_text(json.dumps(UPSTREAM_INDEX))
+
+    def summarise(self, report='report.json', upstream='upstream.json', errors=None):
+        args = ['summary', '--report', str(self.tmp / report), '--upstream-config', str(self.tmp / upstream),
+                '--platform', 'linux/amd64', '--arch', 'amd64', '--image', 'atv-ci:amd64',
+                '--upstream-tag', 'v0.9.1', '--markdown', str(self.tmp / 'scan.md'),
+                '--counts', str(self.tmp / 'scan.json')]
+        if errors is not None:
+            (self.tmp / 'errors.txt').write_text(errors)
+            args += ['--errors', str(self.tmp / 'errors.txt')]
+        with redirect_stdout(io.StringIO()) as out, mock.patch.dict(os.environ, {'GITHUB_ACTIONS': 'true'}):
+            self.assertEqual(trivy_report.main(args), 0)
+        self.annotations = out.getvalue()
+        return json.loads((self.tmp / 'scan.json').read_text()), (self.tmp / 'scan.md').read_text()
+
+    def test_upstream_layers_by_platform(self):
+        self.assertEqual(trivy_report.upstream_layers(UPSTREAM_INDEX, 'linux/amd64'), {'sha256:base1', 'sha256:base2'})
+        self.assertEqual(trivy_report.upstream_layers({'linux/arm64/v8': UPSTREAM_INDEX['linux/arm64']}, 'linux/arm64'),
+                         {'sha256:armbase'})
+        self.assertEqual(trivy_report.upstream_layers(UPSTREAM_INDEX['linux/amd64'], 'linux/amd64'),
+                         {'sha256:base1', 'sha256:base2'})
+
+    def test_splits_by_origin_and_counts_fixes(self):
+        data, md = self.summarise()
+        app, upstream = data['counts']['app'], data['counts']['upstream']
+        self.assertEqual((app['CRITICAL'], app['MEDIUM'], app['total'], app['fixable']), (1, 1, 2, 1))
+        self.assertEqual((upstream['HIGH'], upstream['MEDIUM'], upstream['LOW'], upstream['total'], upstream['fixable']),
+                         (1, 1, 1, 3, 2))  # the duplicate libssl3 entry counts once
+        self.assertNotIn('unknown', data['counts'])
+        self.assertIn("| Added by this app's layers | 1 | 0 | 1 | 0 | 0 | 1 |", md)
+        self.assertIn('| Inherited from upstream atvloadly v0.9.1 | 0 | 1 | 1 | 1 | 0 | 2 |', md)
+        self.assertIn('| Critical | CVE-0000-0003 | curl | 7.88.1-10 | 7.88.1-10+deb12u9 |', md)
+        self.assertIn('golang.org/x/net (usr/bin/atvloadly)', md)
+        self.assertIn('Report only', md)
+        self.assertIn('::warning title=Vulnerability scan (amd64)::', self.annotations)
+
+    def test_without_upstream_layers_origins_are_unknown(self):
+        data, md = self.summarise(upstream='missing.json')
+        self.assertEqual(data['counts']['unknown']['total'], 5)
+        self.assertEqual(data['counts']['app']['total'], 0)
+        self.assertIn('Origin unknown', md)
+
+    def test_scanner_failure_is_reported_not_raised(self):
+        data, md = self.summarise(report='missing.json', errors='vulnerability scan failed: DB download timed out\n')
+        self.assertNotIn('counts', data)
+        self.assertEqual(data['errors'], ['vulnerability scan failed: DB download timed out'])
+        self.assertIn('**Scanner problem:** vulnerability scan failed', md)
+        self.assertIn('::error title=Vulnerability scan (amd64)::vulnerability scan failed', self.annotations)
+
+    def test_release_notes(self):
+        self.summarise()
+        good = self.tmp / 'scan.json'
+        (self.tmp / 'failed.json').write_text(json.dumps({'arch': 'aarch64', 'errors': ['DB download timed out']}))
+        with redirect_stdout(io.StringIO()) as out:
+            trivy_report.main(['release-notes', str(good), str(self.tmp / 'failed.json')])
+        notes = out.getvalue()
+        self.assertIn('- **amd64**: added by this app: 1 critical, 0 high, 2 in all; inherited from upstream: '
+                      '0 critical, 1 high, 3 in all (2 with a fix available).', notes)
+        self.assertIn('- **aarch64**: not scanned (DB download timed out)', notes)
 
 
 class FakeApp:
