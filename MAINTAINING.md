@@ -76,6 +76,7 @@ python3 scripts/repo_tool.py sync-docs                          # copy README.md
 python3 scripts/repo_tool.py refresh-rewrites --binary ./atvloadly --tag vX.Y.Z   # preloader rewrite from an upstream binary
 sudo bash tests/unit/run-tests.sh                               # offline tests (Linux, needs nginx and shellcheck)
 docker build -t atv:test atvloadly && bash tests/integration/run-integration.sh atv:test   # needs Docker 28+
+bash scripts/scan-image.sh atv:test linux/amd64 amd64 ./scan   # needs trivy; report in ./scan
 scripts/package-local.sh                                        # tarball for /addons/local (Linux or macOS)
 ```
 
