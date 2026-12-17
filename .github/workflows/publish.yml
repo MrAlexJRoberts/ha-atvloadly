@@ -1,13 +1,19 @@
 name: Publish
 
-# Builds and pushes the app images for the version in atvloadly/config.yaml,
-# then tags the release. Runs when app files change on main, after CI passes.
+# Releases the version in atvloadly/config.yaml when app files change on main.
 #
-# Published images are never overwritten. check-release fails the run if
-# runtime files changed without a version bump, so an architecture whose image
-# already exists is only skipped when it was built from the same runtime files
-# (a re-run, or a documentation-only change). Run it by hand to publish an
-# architecture that is missing, for example after a failed run.
+# Each architecture's image is built once and pushed as a candidate,
+# <image>:sha-<commit>, a tag Home Assistant never offers. The integration
+# test and the vulnerability scan (report only) run on that exact digest.
+# Only when both architectures have passed is each candidate promoted: the
+# version tag is pointed at the same manifest, without rebuilding, so what
+# Home Assistant installs is exactly what was tested. Then the GitHub release
+# is created, with the SBOMs and scan reports attached.
+#
+# Published version tags are never moved or overwritten, and check-release
+# stops a runtime change from reusing a version. When both architectures of
+# a version are already published (a documentation-only change, or a re-run),
+# nothing is built. Run it by hand to finish a release that failed part-way.
 
 on:
   push:
@@ -23,22 +29,33 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  test:
-    uses: ./.github/workflows/ci.yml
-
   prepare:
+    name: Prepare
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
     outputs:
       version: ${{ steps.meta.outputs.version }}
       image: ${{ steps.meta.outputs.image }}
-      created: ${{ steps.meta.outputs.created }}
+      done: ${{ steps.meta.outputs.done }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
       - name: Release version check
         run: python3 -I scripts/repo_tool.py check-release
-      - name: Version and image name
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Version, image name and what is already published
         id: meta
         env:
           OWNER: ${{ github.repository_owner }}
@@ -50,42 +67,68 @@ jobs:
             echo "::error::config.yaml image is '$image' but this repository publishes '$expected'. Run: python3 scripts/repo_tool.py set-repository --owner <owner> --repo <repo>"
             exit 1
           fi
+          done=true
+          for arch in amd64 aarch64; do
+            ref="${image//\{arch\}/$arch}:$version"
+            if docker buildx imagetools inspect "$ref" >/dev/null 2>&1; then
+              echo "::notice::$ref is already published; it is never overwritten."
+            else
+              done=false
+            fi
+          done
           {
             echo "version=$version"
             echo "image=$image"
-            echo "created=$(git log -1 --format=%cI)"
+            echo "done=$done"
           } >> "$GITHUB_OUTPUT"
 
-  publish:
-    name: Publish (${{ matrix.arch }})
-    needs: [test, prepare]
+  unit:
+    name: Unit
+    needs: prepare
+    if: needs.prepare.outputs.done != 'true'
+    uses: ./.github/workflows/unit.yml
+
+  amd64:
+    name: Image (amd64)
+    needs: [prepare, unit]
+    if: needs.prepare.outputs.done != 'true'
     permissions:
       contents: read
       packages: write
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - arch: amd64
-            platform: linux/amd64
-          - arch: aarch64
-            platform: linux/arm64
-    runs-on: ${{ matrix.arch == 'aarch64' && vars.ARM64_RUNNER || 'ubuntu-latest' }}
+    uses: ./.github/workflows/image.yml
+    with:
+      arch: amd64
+      platform: linux/amd64
+      publish: true
+      image: ${{ needs.prepare.outputs.image }}
+
+  aarch64:
+    name: Image (aarch64)
+    needs: [prepare, unit]
+    if: needs.prepare.outputs.done != 'true'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/image.yml
+    with:
+      arch: aarch64
+      platform: linux/arm64
+      publish: true
+      image: ${{ needs.prepare.outputs.image }}
+
+  promote:
+    name: Promote the tested images
+    needs: [prepare, amd64, aarch64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     env:
-      NATIVE: ${{ matrix.arch == 'amd64' || vars.ARM64_RUNNER != '' }}
       VERSION: ${{ needs.prepare.outputs.version }}
       IMAGE_TEMPLATE: ${{ needs.prepare.outputs.image }}
-      ARCH: ${{ matrix.arch }}
+      DIGEST_AMD64: ${{ needs.amd64.outputs.digest }}
+      DIGEST_AARCH64: ${{ needs.aarch64.outputs.digest }}
     steps:
-      - uses: actions/checkout@v7
-
-      - name: Image reference
-        id: ref
-        run: echo "image=${IMAGE_TEMPLATE//\{arch\}/$ARCH}" >> "$GITHUB_OUTPUT"
-
-      - uses: docker/setup-qemu-action@v4
-        if: env.NATIVE != 'true'
-
       - uses: docker/setup-buildx-action@v4
 
       - uses: docker/login-action@v4
@@ -94,42 +137,49 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Skip if this version is already published
-        id: exists
-        env:
-          IMAGE: ${{ steps.ref.outputs.image }}
+      - name: Point the version tags at the tested digests
         run: |
-          if docker buildx imagetools inspect "$IMAGE:$VERSION" >/dev/null 2>&1; then
-            revision="$(docker buildx imagetools inspect "$IMAGE:$VERSION" \
-              --format '{{ index .Image.Config.Labels "org.opencontainers.image.revision" }}' 2>/dev/null || true)"
-            echo "::notice::$IMAGE:$VERSION is already published (from commit ${revision:-unknown}); it is never overwritten."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Build and push
-        if: steps.exists.outputs.skip != 'true'
-        uses: docker/build-push-action@v7
-        with:
-          context: atvloadly
-          platforms: ${{ matrix.platform }}
-          push: true
-          # Plain single-platform manifests: what the Supervisor pulls and checks.
-          provenance: false
-          sbom: false
-          tags: ${{ steps.ref.outputs.image }}:${{ env.VERSION }}
-          build-args: |
-            BUILD_VERSION=${{ env.VERSION }}
-            BUILD_ARCH=${{ matrix.arch }}
-            SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
-            BUILD_REVISION=${{ github.sha }}
-            BUILD_DATE=${{ needs.prepare.outputs.created }}
-          cache-from: type=gha,scope=${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+          set -euo pipefail
+          field() { awk -v k="$1:" '$1 == k { print $2; exit }'; }
+          declare -A target
+          # Check both candidates before tagging either, so a problem with one
+          # architecture cannot leave the other published on its own.
+          for arch in amd64 aarch64; do
+            image="${IMAGE_TEMPLATE//\{arch\}/$arch}"
+            var="DIGEST_${arch^^}"
+            digest="${!var}"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no tested digest for $arch"; exit 1; }
+            info="$(docker buildx imagetools inspect "$image@$digest")"
+            media="$(field MediaType <<<"$info")"
+            case "$media" in
+              application/vnd.docker.distribution.manifest.v2+json|application/vnd.oci.image.manifest.v1+json) ;;
+              *) echo "::error::$image@$digest is $media, not the single-platform image manifest the Supervisor pulls"; exit 1 ;;
+            esac
+            want="${arch/aarch64/arm64}"
+            got="$(docker buildx imagetools inspect "$image@$digest" --format '{{json .Image}}' | jq -r .architecture)"
+            [[ "$got" == "$want" ]] || { echo "::error::$image@$digest is for $got, not $want"; exit 1; }
+            if current="$(docker buildx imagetools inspect "$image:$VERSION" 2>/dev/null | field Digest)" && [[ -n "$current" ]]; then
+              echo "::notice::$image:$VERSION already exists ($current); it is never overwritten."
+              continue
+            fi
+            target[$arch]="$digest"
+          done
+          for arch in "${!target[@]}"; do
+            image="${IMAGE_TEMPLATE//\{arch\}/$arch}"
+            digest="${target[$arch]}"
+            # A carbon copy of the tested manifest: same bytes, same digest.
+            docker buildx imagetools create --prefer-index=false --tag "$image:$VERSION" "$image@$digest"
+            promoted="$(docker buildx imagetools inspect "$image:$VERSION" | field Digest)"
+            [[ "$promoted" == "$digest" ]] || { echo "::error::$image:$VERSION is $promoted, expected the tested $digest"; exit 1; }
+            echo "Published \`$image:$VERSION\` = tested \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+          done
 
   release:
-    needs: [prepare, publish]
+    name: Release
+    needs: [prepare, promote]
+    # Also when nothing needed building, in case an earlier run stopped
+    # before creating the release.
+    if: always() && needs.prepare.result == 'success' && (needs.promote.result == 'success' || needs.prepare.outputs.done == 'true')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -138,6 +188,15 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
+
+      - name: Scan reports and SBOMs
+        if: needs.promote.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: scan-*
+          merge-multiple: true
+          path: scan
+
       - name: Tag and release
         run: |
           tag="v$VERSION"
@@ -146,4 +205,11 @@ jobs:
             exit 0
           fi
           python3 -I scripts/repo_tool.py changelog-section "$VERSION" > notes.md
-          gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --notes-file notes.md
+          assets=()
+          if compgen -G 'scan/scan-*.json' >/dev/null; then
+            { echo; python3 -I scripts/trivy_report.py release-notes scan/scan-*.json; } >> notes.md
+            for f in scan/sbom-*.cdx.json scan/vulnerabilities-*.json; do
+              [[ -f "$f" ]] && assets+=("$f")
+            done
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --notes-file notes.md "${assets[@]}"

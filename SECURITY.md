@@ -25,6 +25,10 @@ This repository is a Home Assistant wrapper around [bitxeno/atvloadly](https://g
 
 Known, documented limits are not vulnerabilities in themselves, though new ways to exploit them are welcome. The main one: atvloadly's API listens on the host's loopback, so Home Assistant Core and other apps on the host network can call it without signing in (see [Security limits](atvloadly/DOCS.md#security-limits)).
 
+## What each release includes
+
+Each architecture's image is scanned with Trivy before it is released. The release on GitHub carries a CycloneDX SBOM and the full scan report for each architecture, and its notes summarise the findings, split into those inherited from the upstream image and those added by this app. Scanning reports findings; it does not block releases yet.
+
 ## Supported versions
 
 Only the latest released version receives fixes. Updates are published as new app versions; Home Assistant offers them under **Settings → Apps**.

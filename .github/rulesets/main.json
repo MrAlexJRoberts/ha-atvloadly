@@ -27,9 +27,9 @@
       "parameters": {
         "strict_required_status_checks_policy": true,
         "required_status_checks": [
-          { "context": "Lint and unit tests", "integration_id": 15368 },
-          { "context": "Image (amd64)", "integration_id": 15368 },
-          { "context": "Image (aarch64)", "integration_id": 15368 }
+          { "context": "Unit / Lint and unit tests", "integration_id": 15368 },
+          { "context": "Image (amd64) / Build, test and scan", "integration_id": 15368 },
+          { "context": "Image (aarch64) / Build, test and scan", "integration_id": 15368 }
         ]
       }
     }

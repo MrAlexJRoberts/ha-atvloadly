@@ -120,7 +120,7 @@ Read the [maintenance guide](MAINTAINING.md) for local test commands and the rel
 | [`tests/unit/`](tests/unit/) | Offline tests for configuration, startup scripts and URL rewrites |
 | [`tests/integration/`](tests/integration/) | Tests that load the web UI through Ingress with a simulated Supervisor |
 | [`scripts/`](scripts/) | Versioning, upstream image pinning, packaging and data migration |
-| [`.github/workflows/`](.github/workflows/) | CI, image publishing and daily upstream update checks |
+| [`.github/workflows/`](.github/workflows/) | CI, vulnerability scans, image publishing and daily upstream update checks |
 
 </details>
 

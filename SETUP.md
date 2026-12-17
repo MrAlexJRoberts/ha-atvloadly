@@ -21,7 +21,7 @@ gh api -X PUT repos/OWNER/REPO/actions/permissions/workflow -f default_workflow_
 gh variable set ARM64_RUNNER --repo OWNER/REPO --body ubuntu-24.04-arm
 ```
 
-The first keeps the default workflow token read-only (each job asks for what it needs) and lets the upstream workflow open its pull requests. The second builds and tests aarch64 natively instead of under QEMU (free for public repositories).
+The first keeps the default workflow token read-only (each job asks for what it needs) and lets the upstream workflow open its pull requests. The second builds and tests aarch64 natively (free for public repositories). Publish needs it: it runs the integration test on the exact image of each architecture before releasing, which QEMU cannot do.
 
 ## 3. First publish, then make the images public
 
@@ -31,7 +31,7 @@ When Publish has finished, open **github.com → your profile → Packages**. Fo
 
 ## 4. Protect main
 
-`.github/rulesets/main.json` defines a ruleset for the default branch: no force pushes, no deletion, and changes only through a pull request whose CI checks (`Lint and unit tests`, `Image (amd64)`, `Image (aarch64)`) pass on a branch that is up to date with `main`. Create it with:
+`.github/rulesets/main.json` defines a ruleset for the default branch: no force pushes, no deletion, and changes only through a pull request whose CI checks (`Unit / Lint and unit tests`, `Image (amd64) / Build, test and scan`, `Image (aarch64) / Build, test and scan`) pass on a branch that is up to date with `main`. Create it once a pull request has run CI, so you can check the names match (`gh pr checks`):
 
 ```sh
 gh api -X POST repos/OWNER/REPO/rulesets --input .github/rulesets/main.json
