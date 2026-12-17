@@ -48,6 +48,8 @@ LABEL io.hass.version="${BUILD_VERSION}" \
       org.opencontainers.image.created="${BUILD_DATE}" \
       org.opencontainers.image.licenses="AGPL-3.0-or-later" \
       org.opencontainers.image.description="Home Assistant app wrapping atvloadly (AGPL-3.0, https://github.com/bitxeno/atvloadly)"
-HEALTHCHECK --interval=30s --timeout=8s --start-period=100s --retries=3 CMD ["/usr/local/bin/atv-healthcheck"]
+# The start period covers the longest startup: up to 30 s for the hassio
+# bridge, 15 s for Avahi, 5 s for Nginx and 75 s for the upstream API.
+HEALTHCHECK --interval=30s --timeout=8s --start-period=150s --retries=3 CMD ["/usr/local/bin/atv-healthcheck"]
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/run-haos.sh"]

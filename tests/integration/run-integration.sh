@@ -243,8 +243,20 @@ else
   fail "Ingress checks with MCP on"
 fi
 
-log "Shutdown"
-stop_app
+log "A service that dies stops the app"
+start=$(date +%s)
+docker exec "$APP" sh -c 'kill "$(cat /run/avahi-daemon/pid)"'
+for _ in $(seq 1 40); do
+  [[ "$(docker inspect --format '{{.State.Running}}' "$APP")" == false ]] && break
+  sleep 1
+done
+elapsed=$(( $(date +%s) - start ))
+code="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$APP")"
+if [[ "$code" == "false "[1-9]* ]] && app_log_has 'ERROR: Avahi exited unexpectedly'; then
+  pass "killing Avahi stopped the app within ${elapsed}s and named it (running/exit: $code)"
+else
+  fail "after killing Avahi (running/exit: $code, ${elapsed}s)"
+fi
 
 if [[ "$FAILED" == 0 ]]; then
   log "All integration checks passed"

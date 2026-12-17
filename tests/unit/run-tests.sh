@@ -167,6 +167,12 @@ check "bridge wait returns the address as soon as it exists" \
   bash -c "log() { :; }; INGRESS_WAIT_SECONDS=5; source '$WORK/detect-lo.sh'; source '$WORK/wait.sh'; [[ \"\$(wait_for_ingress_host)\" == 127.0.0.1 ]]"
 check "bridge wait gives up after its deadline" \
   bash -c "log() { :; }; INGRESS_WAIT_SECONDS=2; source '$WORK/detect-none.sh'; source '$WORK/wait.sh'; start=\$SECONDS; ! wait_for_ingress_host && (( SECONDS - start >= 2 && SECONDS - start <= 4 ))"
+awk '/^port_in_use\(\) \{/{f=1} f{print} f && /^\}/{exit}' "$ADDON/run-haos.sh" > "$WORK/port.sh"
+python3 -I -c 'import socket, time; s = socket.socket(); s.bind(("127.0.0.1", 18791)); s.listen(); time.sleep(20)' & PIDS+=($!)
+sleep 0.5
+check "port check: a listener counts as in use" bash -c "source '$WORK/port.sh'; port_in_use 127.0.0.1 18791"
+check "port check: a free port does not" bash -c "source '$WORK/port.sh'; port_in_use 127.0.0.1 18792; [[ \$? == 1 ]]"
+check "port check: an address it cannot bind is not reported as in use" bash -c "source '$WORK/port.sh'; port_in_use 203.0.113.9 18792; [[ \$? == 2 ]]"
 check "no all-interfaces fallback for the Ingress listener" \
   bash -c "! grep -Eq 'INGRESS_LISTEN=[\"]?18099|listen 18099|0\\.0\\.0\\.0:18099' '$ADDON/run-haos.sh'"
 
@@ -252,6 +258,8 @@ PY
   check "healthcheck passes with all listeners up" bash "$ADDON/healthcheck.sh"
   printf '5534\n' > /run/atvloadly-backend-port
   check "healthcheck fails when the backend port is not listening" bash -c "! bash '$ADDON/healthcheck.sh'"
+  check "healthcheck names the failed component" \
+    bash -c "bash '$ADDON/healthcheck.sh' 2>&1 >/dev/null | grep -q 'atvloadly backend 127.0.0.1:5534'"
   rm -f /run/atvloadly-backend-port
   check "healthcheck fails without runtime state" bash -c "! bash '$ADDON/healthcheck.sh'"
 fi

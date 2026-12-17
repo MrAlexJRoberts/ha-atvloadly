@@ -6,7 +6,7 @@ Open **Settings → Apps → Apple TV App Manager → Open Web UI**. There is no
 
 ## First steps
 
-1. Start the app and open the web UI.
+1. On the app's **Info** tab, turn on **Watchdog**, then start the app and open the web UI. With Watchdog on, the Supervisor restarts the app if it stops because a component failed (see below).
 2. On the Apple TV, open **Settings → Remotes and Devices → Remote App and Devices** and keep that screen open.
 3. In the web UI, select the Apple TV under **Add New Device** and enter the PIN it shows.
 4. Sign in with an Apple account under **Accounts**. Upstream recommends a dedicated account rather than your everyday one, and Apple sends a 2FA code to that account's trusted devices or phone number when atvloadly signs in.
@@ -19,7 +19,7 @@ A free Apple account signs apps for 7 days, allows 3 sideloaded apps per device 
 - **atvloadly** runs with a runtime copy of its config that forces `listen_addr: 127.0.0.1`. The wrapper never edits your persisted `/data/config.yaml`.
 - **Nginx Ingress gateway** listens on TCP 18099 on the hassio bridge address (normally `172.30.32.1`), so the port is not reachable from your LAN. It admits only the Supervisor's Ingress proxy (`172.30.32.2`), rewrites the web UI's root-absolute URLs into the Ingress path, and returns 404 for `/mcp`.
 - **Private D-Bus and Avahi** inside the app discover Apple TVs on the chosen interface. atvloadly only browses (`_apple-mobdev2._tcp`, `_remotepairing._tcp`, `_remotepairing-manual-pairing._tcp`), so publishing is off by default.
-- **Watchdog**: every 15 seconds the start script checks that atvloadly, Nginx and Avahi are running and their sockets accept connections. If not, the app exits so the Supervisor records the failure.
+- **Supervision**: every 15 seconds the start script checks that D-Bus, Avahi, Nginx and atvloadly are running and that their sockets accept connections. If a component exits, the app stops at once; if the socket check fails three times in a row, it stops then. The log names the component. The app does not restart itself: turn on **Watchdog** on the Info tab and the Supervisor restarts it (with increasing delays if it keeps failing).
 
 ## Options
 
@@ -48,6 +48,9 @@ Changed defaults only apply if you have never saved this app's configuration; ot
 - `Starting Ingress proxy on 172.30.32.1:18099`: the gateway is bound to the hassio bridge only.
 - `ERROR: No IPv4 address on the hassio bridge after 30s`: the app could not find the bridge the Supervisor uses to reach it, and stops rather than listen on every interface. Home Assistant OS and Supervised installs always have this bridge; restart the app, and if it persists, check the host's network in **Settings → System → Network**.
 - `network_interface auto: using default-route interface …`: the interface chosen for discovery.
+- `ERROR: Port 18099 on 172.30.32.1 is already in use` or `Port 5533 on 127.0.0.1 is already in use`: another app on the host network holds that port. For 5533, choose another `service_port`.
+- `Health check failed (1/3): …`: a component stopped accepting connections; the message names it. The app stops after three failures in a row, or logs `Health check passing again` if it recovers.
+- `ERROR: Avahi exited unexpectedly` (or D-Bus, the Ingress proxy, atvloadly): that component stopped, so the app stopped. With Watchdog on, the Supervisor starts it again.
 - `ResolveHostName() failed: Timeout reached`, just before `Avahi discovery started...`: harmless. atvloadly looks up this host's own `.local` name only to log it, and nothing answers because address publishing is off (`avahi_publish_addresses`). Discovery starts a few seconds later as normal.
 - `MCP enabled on the loopback listener`: MCP is on and requests need the token.
 - `mcp_enabled is on but mcp_token is missing …`: MCP was asked for without a usable token, so it stays off.

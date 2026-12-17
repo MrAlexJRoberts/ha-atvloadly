@@ -4,6 +4,69 @@ set -Eeuo pipefail
 umask 077
 log() { printf '[atvloadly-haos] %s\n' "$*"; }
 fail() { log "ERROR: $*" >&2; exit 1; }
+# Wall-clock milliseconds, for deadline-based waits (EPOCHREALTIME is bash 5).
+now_ms() { local t="${EPOCHREALTIME//[.,]/}"; printf '%s\n' "${t:0:${#t}-3}"; }
+
+# Child services and their lifecycle. The traps are set before any service
+# starts, so a failure at any point stops whatever is already running.
+DBUS_PID='' AVAHI_PID='' NGINX_PID='' UPSTREAM_PID=''
+STOP_REQUESTED=false
+CLEANED_UP=false
+shutdown() {
+  STOP_REQUESTED=true
+  log 'Supervisor stop requested; forwarding SIGTERM to child services'
+  exit 0
+}
+cleanup() {
+  local code=$?
+  trap - EXIT TERM INT
+  [[ "$CLEANED_UP" == false ]] || return "$code"
+  CLEANED_UP=true
+  local i pid alive
+  for pid in "$UPSTREAM_PID" "$NGINX_PID" "$AVAHI_PID"; do
+    [[ -z "$pid" ]] || kill -TERM "$pid" 2>/dev/null || true
+  done
+  # Give graceful shutdown a bounded opportunity before forcing exit.
+  for ((i = 0; i < 10; i++)); do
+    alive=0
+    for pid in "$UPSTREAM_PID" "$NGINX_PID" "$AVAHI_PID"; do
+      [[ -z "$pid" ]] || { kill -0 "$pid" 2>/dev/null && alive=1 || true; }
+    done
+    (( alive == 0 )) && break
+    sleep 1
+  done
+  for pid in "$UPSTREAM_PID" "$NGINX_PID" "$AVAHI_PID"; do
+    [[ -z "$pid" ]] || kill -KILL "$pid" 2>/dev/null || true
+  done
+  [[ -z "$DBUS_PID" ]] || kill -TERM "$DBUS_PID" 2>/dev/null || true
+  wait 2>/dev/null || true
+  if [[ "$STOP_REQUESTED" == true ]]; then
+    log 'Shutdown completed after Supervisor stop request'
+  elif [[ -n "$DBUS_PID$AVAHI_PID$NGINX_PID$UPSTREAM_PID" ]]; then
+    log "Stopped child services; exiting (code $code)"
+  fi
+  return "$code"
+}
+trap cleanup EXIT
+trap shutdown TERM INT
+# Succeeds (0) only if another process is already listening on host:port. Such
+# a process would make the start fail later and could even answer the
+# readiness checks. 1 means free; 2 means the check itself could not tell, and
+# the service's own start reports the problem. SO_REUSEADDR, as Nginx and Go
+# use, so closing connections in TIME_WAIT do not count.
+port_in_use() {
+  python3 -I - "$1" "$2" <<'PY_PORT'
+import errno, socket, sys
+with socket.socket() as s:
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        s.bind((sys.argv[1], int(sys.argv[2])))
+    except OSError as err:
+        sys.exit(0 if err.errno == errno.EADDRINUSE else 2)
+sys.exit(1)
+PY_PORT
+}
+
 log "${ATV_HAOS_VERSION:-dev} secure-Ingress maintenance starting"
 [[ -f /data/options.json ]] || fail 'Supervisor options missing'
 get_str() { jq -er --arg k "$1" --arg d "$2" 'if has($k) then .[$k] | select(type=="string") else $d end' /data/options.json; }
@@ -200,100 +263,85 @@ AVAHI_PID=$!
 # avahi_startup_wait_seconds is the maximum wait; continue as soon as the
 # socket exists instead of always sleeping for the full period.
 AVAHI_READY=false
-for ((i = 0; i < WAIT * 5; i++)); do
-  kill -0 "$AVAHI_PID" 2>/dev/null || fail 'Avahi terminated during startup'
+deadline=$(( $(now_ms) + WAIT * 1000 ))
+while :; do
+  kill -0 "$AVAHI_PID" 2>/dev/null || fail 'Avahi exited during startup'
   if [[ -S /run/avahi-daemon/socket ]]; then AVAHI_READY=true; break; fi
+  (( $(now_ms) < deadline )) || break
   sleep 0.2
 done
 [[ "$AVAHI_READY" == true ]] || fail "Avahi socket unavailable after ${WAIT}s"
 
+if port_in_use "$INGRESS_HOST" 18099; then
+  fail "Port 18099 on $INGRESS_HOST is already in use by another process; the Ingress proxy needs it"
+fi
 log "Starting Ingress proxy on $INGRESS_LISTEN (Supervisor 172.30.32.2 only, MCP blocked)"
 nginx -c /run/atvloadly-nginx.conf -g 'daemon off;' &
 NGINX_PID=$!
 # Wait up to 5 seconds for the listener. A bare TCP connect sends no request,
 # so nothing is logged at the configured error_log level.
 NGINX_READY=false
-for ((i = 0; i < 25; i++)); do
-  kill -0 "$NGINX_PID" 2>/dev/null || fail 'Ingress proxy failed to start'
+deadline=$(( $(now_ms) + 5000 ))
+while :; do
+  kill -0 "$NGINX_PID" 2>/dev/null || fail 'Ingress proxy (Nginx) exited during startup'
   if (exec 3<>"/dev/tcp/$INGRESS_HOST/18099") 2>/dev/null; then NGINX_READY=true; break; fi
+  (( $(now_ms) < deadline )) || break
   sleep 0.2
 done
-[[ "$NGINX_READY" == true ]] || fail "Ingress proxy not accepting connections on $INGRESS_HOST:18099"
+[[ "$NGINX_READY" == true ]] || fail "Ingress proxy not accepting connections on $INGRESS_HOST:18099 after 5s"
 
+if port_in_use 127.0.0.1 "$PORT"; then
+  fail "Port $PORT on 127.0.0.1 is already in use by another process; choose another service_port"
+fi
 log "Starting upstream atvloadly on LOOPBACK ONLY 127.0.0.1:$PORT"
 export SERVICE_PORT="$PORT"
 # atvloadly lets MCP_ENABLED/MCP_TOKEN override its config; the runtime config
 # rendered above is the only source of the MCP settings.
 unset MCP_ENABLED MCP_TOKEN
 ulimit -c 0
-# Process monitor: detects exits from any required component or HTTP
-# unresponsiveness, rather than leaving Supervisor showing 'started'.
-# The Docker HEALTHCHECK independently exposes status to Docker inspect.
-UPSTREAM_PID=''
-STOP_REQUESTED=false
-CLEANED_UP=false
-shutdown() {
-  STOP_REQUESTED=true
-  log 'Supervisor stop requested; forwarding SIGTERM to child services'
-  exit 0
-}
-cleanup() {
-  local code=$?
-  trap - EXIT TERM INT
-  [[ "$CLEANED_UP" == false ]] || return "$code"
-  CLEANED_UP=true
-  for pid in "${UPSTREAM_PID:-}" "${NGINX_PID:-}" "${AVAHI_PID:-}"; do
-    [[ -z "$pid" ]] || kill -TERM "$pid" 2>/dev/null || true
-  done
-  # Give graceful shutdown a bounded opportunity before forcing exit.
-  local i pid alive
-  for ((i=0;i<10;i++)); do
-    alive=0
-    for pid in "${UPSTREAM_PID:-}" "${NGINX_PID:-}" "${AVAHI_PID:-}"; do
-      [[ -z "$pid" ]] || { kill -0 "$pid" 2>/dev/null && alive=1 || true; }
-    done
-    (( alive == 0 )) && break
-    sleep 1
-  done
-  for pid in "${UPSTREAM_PID:-}" "${NGINX_PID:-}" "${AVAHI_PID:-}"; do
-    [[ -z "$pid" ]] || kill -KILL "$pid" 2>/dev/null || true
-  done
-  if [[ -n "${DBUS_PID:-}" && "$DBUS_PID" =~ ^[0-9]+$ ]]; then
-    kill -TERM "$DBUS_PID" 2>/dev/null || true
-  fi
-  wait 2>/dev/null || true
-  if [[ "$STOP_REQUESTED" == true ]]; then
-    log 'Shutdown completed after Supervisor stop request'
-  else
-    log "Child service stopped; exiting (code $code)"
-  fi
-  return "$code"
-}
-trap cleanup EXIT
-trap shutdown TERM INT
 /entrypoint-haos-secure.sh &
 UPSTREAM_PID=$!
-log 'Waiting for upstream API readiness (up to 75 seconds)'
+READY_TIMEOUT=75
+log "Waiting up to ${READY_TIMEOUT}s for the upstream API"
 READY=false
-for ((i=0;i<75;i++)); do
-  if ! kill -0 "$UPSTREAM_PID" 2>/dev/null; then fail 'Upstream terminated during readiness'; fi
-  if ! kill -0 "$AVAHI_PID" 2>/dev/null || ! kill -0 "$NGINX_PID" 2>/dev/null; then fail 'Avahi or Nginx terminated during readiness'; fi
-  status="$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --connect-timeout 1 --max-time 2 "http://127.0.0.1:$PORT/api/version" 2>/dev/null || true)"
+deadline=$(( $(now_ms) + READY_TIMEOUT * 1000 ))
+while :; do
+  kill -0 "$UPSTREAM_PID" 2>/dev/null || fail 'atvloadly exited during startup'
+  kill -0 "$AVAHI_PID" 2>/dev/null || fail 'Avahi exited during startup'
+  kill -0 "$NGINX_PID" 2>/dev/null || fail 'Ingress proxy (Nginx) exited during startup'
+  left=$(( deadline - $(now_ms) ))
+  (( left > 0 )) || break
+  # Never let one request run past the deadline.
+  max=2; (( left < 2000 )) && max="$(( left / 1000 )).$(printf '%03d' $(( left % 1000 )))"
+  status="$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --connect-timeout 1 --max-time "$max" \
+    "http://127.0.0.1:$PORT/api/version" 2>/dev/null || true)"
   if [[ "$status" == 200 ]]; then READY=true; break; fi
   sleep 1
 done
-[[ "$READY" == true ]] || fail 'Upstream API did not become ready within 75 seconds'
-/usr/local/bin/atv-healthcheck || fail 'Composite healthcheck failed at startup'
+[[ "$READY" == true ]] || fail "Upstream API did not answer within ${READY_TIMEOUT}s"
+reason="$(/usr/local/bin/atv-healthcheck 2>&1)" || fail "Health check failed at startup: ${reason:-no detail}"
 log 'READY: upstream API, protected proxy and discovery sockets healthy'
-# Supervisory check every 15 seconds. A crash makes the main process exit
-# nonzero, allowing Supervisor to record failure/restart according to policy.
+
+# Supervision, every 15 seconds. A component that exits stops the app at once.
+# A failing health check (a socket that stopped accepting connections) stops
+# it after three checks in a row, so one slow moment does not. Either way the
+# app exits nonzero and the Supervisor records the failure; with Watchdog on,
+# it restarts the app.
+HEALTH_FAILURES=0
 while :; do
   sleep 15 &
   wait $! || true
   [[ "$STOP_REQUESTED" != true ]] || exit 0
-  for svc in UPSTREAM_PID NGINX_PID AVAHI_PID; do
-    pid="${!svc}"
-    kill -0 "$pid" 2>/dev/null || fail "$svc process exited unexpectedly"
+  # Dependencies first, so the root cause is named: Avahi exits with D-Bus.
+  for svc in "D-Bus:$DBUS_PID" "Avahi:$AVAHI_PID" "Ingress proxy (Nginx):$NGINX_PID" "atvloadly:$UPSTREAM_PID"; do
+    kill -0 "${svc##*:}" 2>/dev/null || fail "${svc%:*} exited unexpectedly"
   done
-  /usr/local/bin/atv-healthcheck || fail 'Composite healthcheck failed after startup'
+  if reason="$(/usr/local/bin/atv-healthcheck 2>&1)"; then
+    (( HEALTH_FAILURES == 0 )) || log "Health check passing again after $HEALTH_FAILURES failure(s)"
+    HEALTH_FAILURES=0
+  else
+    HEALTH_FAILURES=$(( HEALTH_FAILURES + 1 ))
+    log "Health check failed ($HEALTH_FAILURES/3): ${reason:-no detail}"
+    (( HEALTH_FAILURES < 3 )) || fail "Health check failed 3 times in a row: ${reason:-no detail}"
+  fi
 done
