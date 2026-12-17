@@ -47,6 +47,14 @@ VERSION="$(python3 -I -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]
 check "version is not hard-coded in the Dockerfile" grep -q '^ARG BUILD_VERSION=dev$' "$ADDON/Dockerfile"
 check "image labels carry the source commit, version and licence" bash -c "grep -q 'org.opencontainers.image.revision=\"\${BUILD_REVISION}\"' '$ADDON/Dockerfile' && grep -q 'org.opencontainers.image.licenses=' '$ADDON/Dockerfile'"
 check "docs/index.html carries the current README.md" python3 -I "$ROOT/scripts/repo_tool.py" sync-docs --check
+helpers_copied() {
+  local name missing=0
+  while IFS= read -r name; do
+    grep -q "^COPY .*$name" "$ADDON/Dockerfile" && [[ -f "$ADDON/$name" ]] || { echo "not in the image: $name"; missing=1; }
+  done < <(grep -ohE '/usr/local/share/atvloadly/[A-Za-z0-9._-]+' "$ADDON/run-haos.sh" "$ADDON/healthcheck.sh" | xargs -n1 basename | sort -u)
+  return "$missing"
+}
+check "every helper the start script uses is copied into the image" helpers_copied
 check "package-local.sh builds the local tarball" bash -c "out=\$(bash '$ROOT/scripts/package-local.sh' '$WORK/pkg') && [[ -s \"\${out##*  }\" ]]"
 check "version is not hard-coded in run-haos.sh" bash -c "! grep -Eq 'v[0-9]+\.[0-9]+\.[0-9]+ secure-Ingress' '$ADDON/run-haos.sh'"
 check "CHANGELOG starts with $VERSION" bash -c "grep -m1 '^## ' '$ADDON/CHANGELOG.md' | grep -q '^## $VERSION '"
