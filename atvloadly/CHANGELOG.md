@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.6.4 — 2026-12-17
+
+Security, reliability and release-engineering fixes. Nothing to change in your configuration. After updating, turn on **Watchdog** on the app's Info tab (see below).
+
+**Security**
+
+- **Ingress listens only on the hassio bridge.** If the app cannot find the bridge's address within 30 seconds, it stops with an error instead of listening on every interface.
+- **Runtime config** is written atomically as a new private (0600) file and never through a symlink. Duplicate keys are rejected, as upstream does, and errors name the line and column, not the content.
+- **Migration script** (`scripts/migrate-local-to-repo.sh`):
+  - copies into a staging folder, checks the copy, and only then swaps it in;
+  - keeps the old target folder for `--rollback`, and `--remove-old` deletes it later;
+  - never writes through a symlink, and never leaves the target's old database or WAL beside the migrated one;
+  - refuses symlinks that point outside the data, and device files;
+  - makes its archive readable by root only.
+  - See **Moving from a local install** in the documentation.
+
+**Reliability**
+
+- **HTTP health check.** Every 5 minutes the app asks atvloadly's `/healthcheck` whether it is answering (one line in atvloadly's log), so a backend that accepts connections but has stopped responding is caught.
+  - **Expired apps** (a 503 saying some enabled apps have expired signatures) are logged once and never restart the app.
+  - **A database error** (a 503 saying atvloadly could not check its apps), or no answer within 10 seconds, counts as a failure. The check is retried every minute, and the app stops after three failures in a row.
+- **Supervision.** If a component (D-Bus, Avahi, the Ingress proxy or atvloadly) exits, the app stops and the log names it. A failing socket check stops it only after three failures in a row. **Turn on Watchdog** so the Supervisor restarts the app when it stops.
+- **Startup.**
+  - A failure partway through startup stops whatever had started, and so does a stop request.
+  - Waits run against real deadlines: the upstream wait said 75 s but could take 225 s.
+  - If another process already holds port 18099 or the backend port, startup stops with a clear message, instead of reporting READY.
+
+**Releases**
+
+- **Each image is built once.** It is pushed as a candidate, the integration test and a vulnerability scan run on that exact digest, and only when both architectures pass is the version tag pointed at the same image. What you install is exactly what was tested.
+- **Published versions are immutable.** A version's images are never overwritten. A change to the app can't be released without a new version.
+- **Images carry their source commit**, version, build date and licence.
+- **Vulnerability scanning (report only).** Trivy scans each architecture.
+  - Findings are split into those inherited from the upstream atvloadly image and those added by this app's own packages, with fixes where available.
+  - Each release carries a CycloneDX SBOM and the full report for each architecture.
+  - Findings don't block releases yet.
+
+**Tests**
+
+- **CI runs the app with a real `hassio` interface.** It checks that the proxy binds only there, that a start without the bridge fails, that a killed service stops the app, and that the HTTP health check works against the real upstream.
+- **Stricter checks.** MCP must return a valid initialize result, web assets must be served with their own content type, and the asset limit fails instead of passing.
+- **New unit tests** cover the migration, the renderer, the HTTP check, the scan report, both checkers, the release check, packaging and the docs sync.
+
+**Project**
+
+- Licensed under the GNU AGPL-3.0.
+- SECURITY.md (in the repository) explains how to report a vulnerability privately.
+- `main` takes changes only through pull requests that pass CI.
+- `scripts/package-local.sh` now works on macOS and builds reproducible tarballs.
+
 ## 0.6.3 — 2026-12-16
 
 - No longer marked experimental.

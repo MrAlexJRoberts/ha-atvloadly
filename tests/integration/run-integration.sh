@@ -7,11 +7,14 @@
 #
 # Usage: tests/integration/run-integration.sh <image>
 #
-# Needs Docker. Creates a network laid out like Home Assistant's hassio
-# network (172.30.32.0/23), starts the app at 172.30.32.10 with an
-# options.json, and runs checks from a client container at the Supervisor's
+# Needs Docker 28 or later. Creates a network laid out like Home Assistant's
+# hassio network (172.30.32.0/23) and starts the app at 172.30.32.10 on an
+# interface named hassio, the way the app finds the bridge on a real host, with
+# an options.json. Checks run from a client container at the Supervisor's
 # address 172.30.32.2 (and one at 172.30.32.3, which must be refused). The
-# client is the app image itself, so nothing else is pulled. A second start on
+# client is the app image itself, so nothing else is pulled.
+#
+# Before that, a start without a hassio interface must fail. A second start on
 # the same data turns MCP on with a token and checks that it needs the token
 # and stays off the Ingress path.
 set -euo pipefail
@@ -38,7 +41,7 @@ cleanup() {
     log "App log (last 200 lines)"
     docker logs --tail 200 "$APP" 2>&1 || true
   fi
-  docker rm -f "$APP" >/dev/null 2>&1 || true
+  docker rm -f "$APP" "$APP-nobridge" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
   # The app runs as root and locks down /data, so hand it back before removing.
   docker run --rm -v "$DATA:/data" --entrypoint chown "$IMAGE" -R "$(id -u):$(id -g)" /data >/dev/null 2>&1 || true
@@ -69,9 +72,11 @@ cat > "$DATA/options.json" <<'JSON'
 }
 JSON
 
-# Like the Supervisor, start a new container each time, on the same data.
+# Like the Supervisor, start a new container each time, on the same data. The
+# app's interface is named hassio, as the bridge is on a Home Assistant host.
 start_app() {
-  docker run -d --name "$APP" --network "$NET" --ip "$APP_IP" -v "$DATA:/data" "$IMAGE" >/dev/null
+  docker run -d --name "$APP" -v "$DATA:/data" \
+    --network "name=$NET,ip=$APP_IP,driver-opt=com.docker.network.endpoint.ifname=hassio" "$IMAGE" >/dev/null
   local ready=false running
   for _ in $(seq 1 120); do
     running="$(docker ps --format '{{.Names}}')"
@@ -99,27 +104,46 @@ stop_app() {
     && pass "clean shutdown logged (exit code $code)" || fail "no clean shutdown message (exit code $code)"
 }
 
-# HTTP status of an MCP initialize request to the backend, from inside the app.
-mcp_status() {  # mcp_status [token]
-  docker exec -e TOKEN="${1:-}" "$APP" python3 -I -c '
-import os, urllib.error, urllib.request
-body = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ci\",\"version\":\"0\"}}}"
-req = urllib.request.Request("http://127.0.0.1:5533/mcp", data=body, method="POST", headers={
-    "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
-if os.environ["TOKEN"]:
-    req.add_header("Authorization", "Bearer " + os.environ["TOKEN"])
-try:
-    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=10) as r:
-        print(r.status)
-except urllib.error.HTTPError as e:
-    print(e.code)
-'
+# Result of an MCP initialize request to the backend, from inside the app (the
+# backend only listens on the app's loopback): "initialized", an HTTP status,
+# or why a 200 response was not a valid initialize result. See mcp_check.py.
+mcp_probe() {  # mcp_probe [token]
+  docker exec -i -e TOKEN="${1:-}" "$APP" python3 -I - < "$HERE/mcp_check.py"
 }
+
+log "Fail closed without the hassio bridge"
+# An ordinary interface (eth0) only: the app must refuse to start rather than
+# listen on every interface.
+docker run -d --name "$APP-nobridge" --network "$NET" --ip 172.30.32.11 -v "$DATA:/data" "$IMAGE" >/dev/null
+for _ in $(seq 1 60); do
+  [[ "$(docker inspect --format '{{.State.Running}}' "$APP-nobridge")" == false ]] && break
+  sleep 1
+done
+nobridge_log="$(docker logs "$APP-nobridge" 2>&1)"
+nobridge_code="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$APP-nobridge")"
+docker rm -f "$APP-nobridge" >/dev/null
+if [[ "$nobridge_code" == "false "[1-9]* ]] && grep -q 'No IPv4 address on the hassio bridge' <<<"$nobridge_log" \
+   && ! grep -q 'Starting Ingress proxy' <<<"$nobridge_log"; then
+  pass "without a hassio bridge the app refuses to start (running/exit: $nobridge_code)"
+else
+  fail "without a hassio bridge (running/exit: $nobridge_code)"
+  printf '%s\n' "$nobridge_log" | tail -20
+fi
 
 log "Start $IMAGE"
 start_app
 
 log "Startup decisions"
+app_log_has "Starting Ingress proxy on $APP_IP:18099 " \
+  && pass "Ingress proxy bound to the hassio address $APP_IP" || fail "Ingress proxy not bound to the hassio address"
+docker exec "$APP" python3 -I -c '
+import socket, sys
+try:
+    socket.create_connection(("127.0.0.1", 18099), timeout=3).close()
+except OSError:
+    sys.exit(0)
+sys.exit(1)
+' && pass "Ingress proxy is not listening on other addresses (loopback refused)" || fail "Ingress proxy also listens on loopback"
 app_log_has 'network_interface auto: using default-route interface' \
   && pass "network_interface auto resolved an interface" || fail "network_interface auto did not resolve"
 docker exec "$APP" python3 -I -c '
@@ -130,7 +154,10 @@ assert cfg["mcp"]["enabled"] is False, cfg.get("mcp")
 ' && pass "runtime config forces loopback and mcp.enabled false" || fail "runtime config"
 docker exec "$APP" sh -c 'grep -q "^exec /usr/bin/atvloadly server .* -c /run/atvloadly-secure-config.yaml" /entrypoint-haos-secure.sh' \
   && pass "patched entrypoint execs the server with the runtime config" || fail "patched entrypoint"
-status="$(mcp_status)" || status=error
+health="$(docker exec "$APP" python3 -I /usr/local/share/atvloadly/http-health.py 5533 2>&1)" && rc=0 || rc=$?
+[[ "$rc" == 0 && "$health" == healthy ]] && pass "HTTP check: upstream /healthcheck answers healthy" \
+  || fail "HTTP check: exit $rc, $health (has upstream's /healthcheck changed?)"
+status="$(mcp_probe)" || status=error
 [[ "$status" == 404 ]] && pass "MCP off: backend returns 404 for /mcp" || fail "MCP off: backend returned $status for /mcp"
 ! app_log_has 'MCP endpoint enabled' && pass "MCP off: upstream did not start the MCP endpoint" || fail "MCP off: upstream started the MCP endpoint"
 
@@ -207,20 +234,32 @@ for pid in filter(str.isdigit, os.listdir("/proc")):
         except OSError:
             pass
 ' <<<"$MCP_TOKEN" && pass "token is not in any process command line or environment" || fail "token found in a process command line or environment"
-status="$(mcp_status)" || status=error
+status="$(mcp_probe)" || status=error
 [[ "$status" == 401 ]] && pass "MCP without a token: 401" || fail "MCP without a token: $status"
-status="$(mcp_status wrong-token-0123456789)" || status=error
+status="$(mcp_probe wrong-token-0123456789)" || status=error
 [[ "$status" == 401 ]] && pass "MCP with a wrong token: 401" || fail "MCP with a wrong token: $status"
-status="$(mcp_status "$MCP_TOKEN")" || status=error
-[[ "$status" != 401 && "$status" != 404 ]] && pass "MCP with the token: accepted ($status)" || fail "MCP with the token: $status"
+status="$(mcp_probe "$MCP_TOKEN")" || status=error
+[[ "$status" == initialized ]] && pass "MCP with the token: initialize returns atvloadly's server info" || fail "MCP with the token: $status"
 if client 172.30.32.2 /checks/ingress_check.py --base "http://$APP_IP:18099" --ingress-path "$INGRESS_PATH"; then
   pass "Ingress checks with MCP on (/mcp still blocked)"
 else
   fail "Ingress checks with MCP on"
 fi
 
-log "Shutdown"
-stop_app
+log "A service that dies stops the app"
+start=$(date +%s)
+docker exec "$APP" sh -c 'kill "$(cat /run/avahi-daemon/pid)"'
+for _ in $(seq 1 40); do
+  [[ "$(docker inspect --format '{{.State.Running}}' "$APP")" == false ]] && break
+  sleep 1
+done
+elapsed=$(( $(date +%s) - start ))
+code="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$APP")"
+if [[ "$code" == "false "[1-9]* ]] && app_log_has 'ERROR: Avahi exited unexpectedly'; then
+  pass "killing Avahi stopped the app within ${elapsed}s and named it (running/exit: $code)"
+else
+  fail "after killing Avahi (running/exit: $code, ${elapsed}s)"
+fi
 
 if [[ "$FAILED" == 0 ]]; then
   log "All integration checks passed"

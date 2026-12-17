@@ -9,6 +9,8 @@ FROM ghcr.io/bitxeno/atvloadly:v0.9.1@sha256:0e0ea13d3740b9a5be9d2947b2eb954adc3
 ARG BUILD_VERSION=dev
 ARG BUILD_ARCH=""
 ARG SOURCE_URL=""
+ARG BUILD_REVISION=""
+ARG BUILD_DATE=""
 
 ENV DEBIAN_FRONTEND=noninteractive SERVICE_PORT=5533 ATV_HAOS_VERSION=${BUILD_VERSION}
 RUN apt-get update \
@@ -19,7 +21,7 @@ COPY run-haos.sh /run-haos.sh
 COPY healthcheck.sh /usr/local/bin/atv-healthcheck
 COPY avahi-log-filter.awk /usr/local/share/atvloadly/avahi-log-filter.awk
 COPY ingress-nginx.conf.template /etc/atvloadly/ingress-nginx.conf.template
-COPY ingress-signature-check.py render-runtime-config.py patch-upstream-entrypoint.sh /usr/local/share/atvloadly/
+COPY ingress-signature-check.py render-runtime-config.py http-health.py patch-upstream-entrypoint.sh /usr/local/share/atvloadly/
 
 # Keep upstream's initialisation (pairing records, usbmuxd, signing libraries,
 # developer disk images), but run the server from the restrictive runtime
@@ -41,7 +43,13 @@ LABEL io.hass.version="${BUILD_VERSION}" \
       io.hass.type="app" \
       io.hass.arch="${BUILD_ARCH}" \
       org.opencontainers.image.source="${SOURCE_URL}" \
+      org.opencontainers.image.revision="${BUILD_REVISION}" \
+      org.opencontainers.image.version="${BUILD_VERSION}" \
+      org.opencontainers.image.created="${BUILD_DATE}" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later" \
       org.opencontainers.image.description="Home Assistant app wrapping atvloadly (AGPL-3.0, https://github.com/bitxeno/atvloadly)"
-HEALTHCHECK --interval=30s --timeout=8s --start-period=100s --retries=3 CMD ["/usr/local/bin/atv-healthcheck"]
+# The start period covers the longest startup: up to 30 s for the hassio
+# bridge, 15 s for Avahi, 5 s for Nginx and 75 s for the upstream API.
+HEALTHCHECK --interval=30s --timeout=8s --start-period=150s --retries=3 CMD ["/usr/local/bin/atv-healthcheck"]
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/run-haos.sh"]

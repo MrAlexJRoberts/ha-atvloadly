@@ -1,0 +1,173 @@
+name: Image
+
+# Builds the app image for one architecture, runs the integration test on it
+# and scans it with Trivy (report only). Called by CI and by Publish.
+#
+# With publish: false (CI) the image stays on the runner. With publish: true
+# (Publish) it is built once and pushed as a candidate, <image>:sha-<commit>,
+# a tag Home Assistant never offers; the integration test and the scan then
+# run on that exact digest, which Publish promotes to the version tag only
+# after both architectures pass.
+
+on:
+  workflow_call:
+    inputs:
+      arch:
+        description: amd64 or aarch64
+        type: string
+        required: true
+      platform:
+        description: linux/amd64 or linux/arm64
+        type: string
+        required: true
+      publish:
+        description: Push the candidate image and test that digest
+        type: boolean
+        default: false
+      image:
+        description: Image name with {arch}, from config.yaml (publish only)
+        type: string
+        default: ''
+    outputs:
+      digest:
+        description: The candidate's manifest digest (publish only)
+        value: ${{ jobs.image.outputs.digest }}
+
+jobs:
+  image:
+    name: Build, test and scan
+    # aarch64 builds under QEMU on an x86 runner unless the repository
+    # variable ARM64_RUNNER names a native arm64 runner (for example
+    # ubuntu-24.04-arm, free for public repositories). The integration test
+    # runs wherever the image is native; publishing requires it.
+    runs-on: ${{ inputs.arch == 'aarch64' && vars.ARM64_RUNNER || 'ubuntu-latest' }}
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    env:
+      ARCH: ${{ inputs.arch }}
+      PLATFORM: ${{ inputs.platform }}
+      PUBLISH: ${{ inputs.publish }}
+      NATIVE: ${{ inputs.arch == 'amd64' || vars.ARM64_RUNNER != '' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Version and image name
+        id: meta
+        env:
+          IMAGE_TEMPLATE: ${{ inputs.image }}
+        run: |
+          {
+            echo "version=$(python3 -I scripts/repo_tool.py version)"
+            echo "created=$(git log -1 --format=%cI)"
+            echo "image=${IMAGE_TEMPLATE//\{arch\}/$ARCH}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publishing needs the integration test on this architecture
+        if: inputs.publish && env.NATIVE != 'true'
+        run: |
+          echo "::error::Publishing tests the exact image on both architectures, which needs a native $ARCH runner. Set the ARM64_RUNNER repository variable (see SETUP.md)."
+          exit 1
+
+      - uses: docker/setup-qemu-action@v4
+        if: env.NATIVE != 'true'
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        if: inputs.publish
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The Dockerfile's signature check fails the build if the pinned upstream
+      # frontend no longer matches the Ingress rewrites.
+      - name: Build
+        if: ${{ !inputs.publish }}
+        uses: docker/build-push-action@v7
+        with:
+          context: atvloadly
+          platforms: ${{ inputs.platform }}
+          push: false
+          load: true
+          provenance: false
+          sbom: false
+          tags: atv-ci:${{ inputs.arch }}
+          build-args: |
+            BUILD_VERSION=${{ steps.meta.outputs.version }}
+            BUILD_ARCH=${{ inputs.arch }}
+            SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
+            BUILD_REVISION=${{ github.sha }}
+            BUILD_DATE=${{ steps.meta.outputs.created }}
+          cache-from: type=gha,scope=${{ inputs.arch }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.arch }}
+
+      - name: Build and push the candidate
+        id: push
+        if: inputs.publish
+        uses: docker/build-push-action@v7
+        with:
+          context: atvloadly
+          platforms: ${{ inputs.platform }}
+          push: true
+          # Plain single-platform manifests: what the Supervisor pulls. The
+          # SBOM is published with the release instead (see the scan below).
+          provenance: false
+          sbom: false
+          tags: ${{ steps.meta.outputs.image }}:sha-${{ github.sha }}
+          build-args: |
+            BUILD_VERSION=${{ steps.meta.outputs.version }}
+            BUILD_ARCH=${{ inputs.arch }}
+            SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
+            BUILD_REVISION=${{ github.sha }}
+            BUILD_DATE=${{ steps.meta.outputs.created }}
+          cache-from: type=gha,scope=${{ inputs.arch }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.arch }}
+
+      - name: Image under test
+        id: ref
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          if [[ "$PUBLISH" == true ]]; then
+            [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for the pushed candidate"; exit 1; }
+            # Test what the registry holds, by digest, not the builder's copy.
+            docker pull "$IMAGE@$DIGEST"
+            echo "ref=$IMAGE@$DIGEST" >> "$GITHUB_OUTPUT"
+            echo "Candidate for $ARCH: \`$IMAGE@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "ref=atv-ci:$ARCH" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Integration test
+        if: env.NATIVE == 'true'
+        env:
+          REF: ${{ steps.ref.outputs.ref }}
+        run: bash tests/integration/run-integration.sh "$REF"
+
+      - name: Integration test (not run under QEMU)
+        if: env.NATIVE != 'true'
+        run: echo "::notice::The integration test needs a native $ARCH runner (ARM64_RUNNER); this image was built under QEMU and not run."
+
+      # Scanning reports and never blocks: if Trivy cannot be installed or
+      # its database cannot be downloaded, scan-image.sh reports that as an
+      # error annotation and in the run summary.
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        continue-on-error: true
+        with:
+          version: v0.77.0
+          cache: true
+
+      - name: Vulnerability scan and SBOM (report only)
+        env:
+          REF: ${{ steps.ref.outputs.ref }}
+        run: bash scripts/scan-image.sh "$REF" "$PLATFORM" "$ARCH" "$RUNNER_TEMP/scan"
+
+      - name: Keep the scan report and SBOM
+        uses: actions/upload-artifact@v7
+        with:
+          name: scan-${{ inputs.arch }}
+          path: ${{ runner.temp }}/scan/
+          if-no-files-found: warn
+          retention-days: 90

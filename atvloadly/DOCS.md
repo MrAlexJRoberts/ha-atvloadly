@@ -6,7 +6,7 @@ Open **Settings → Apps → Apple TV App Manager → Open Web UI**. There is no
 
 ## First steps
 
-1. Start the app and open the web UI.
+1. On the app's **Info** tab, turn on **Watchdog**, then start the app and open the web UI. With Watchdog on, the Supervisor restarts the app if it stops because a component failed (see below).
 2. On the Apple TV, open **Settings → Remotes and Devices → Remote App and Devices** and keep that screen open.
 3. In the web UI, select the Apple TV under **Add New Device** and enter the PIN it shows.
 4. Sign in with an Apple account under **Accounts**. Upstream recommends a dedicated account rather than your everyday one, and Apple sends a 2FA code to that account's trusted devices or phone number when atvloadly signs in.
@@ -19,7 +19,7 @@ A free Apple account signs apps for 7 days, allows 3 sideloaded apps per device 
 - **atvloadly** runs with a runtime copy of its config that forces `listen_addr: 127.0.0.1`. The wrapper never edits your persisted `/data/config.yaml`.
 - **Nginx Ingress gateway** listens on TCP 18099 on the hassio bridge address (normally `172.30.32.1`), so the port is not reachable from your LAN. It admits only the Supervisor's Ingress proxy (`172.30.32.2`), rewrites the web UI's root-absolute URLs into the Ingress path, and returns 404 for `/mcp`.
 - **Private D-Bus and Avahi** inside the app discover Apple TVs on the chosen interface. atvloadly only browses (`_apple-mobdev2._tcp`, `_remotepairing._tcp`, `_remotepairing-manual-pairing._tcp`), so publishing is off by default.
-- **Watchdog**: every 15 seconds the start script checks that atvloadly, Nginx and Avahi are running and their sockets accept connections. If not, the app exits so the Supervisor records the failure.
+- **Supervision**: every 15 seconds the start script checks that D-Bus, Avahi, Nginx and atvloadly are running and that their sockets accept connections. Every 5 minutes it also asks atvloadly's `/healthcheck` whether it is answering (one line in atvloadly's log each time), so a backend that accepts connections but has stopped responding is caught too. If a component exits, the app stops at once. It also stops after three failed socket checks in a row, or three failed HTTP checks in a row (retried every minute, each with a 10-second limit). The log names the component. Apps with expired signatures are reported once and never cause a stop: that is atvloadly working, with apps to refresh. The app does not restart itself: turn on **Watchdog** on the Info tab and the Supervisor restarts it (with increasing delays if it keeps failing).
 
 ## Options
 
@@ -46,8 +46,14 @@ Changed defaults only apply if you have never saved this app's configuration; ot
 
 - `READY: upstream API, protected proxy and discovery sockets healthy`: startup completed.
 - `Starting Ingress proxy on 172.30.32.1:18099`: the gateway is bound to the hassio bridge only.
-- `WARNING: cannot read the hassio bridge address`: the gateway fell back to listening on all interfaces; the Supervisor-only ACL still applies.
+- `ERROR: No IPv4 address on the hassio bridge after 30s`: the app could not find the bridge the Supervisor uses to reach it, and stops rather than listen on every interface. Home Assistant OS and Supervised installs always have this bridge; restart the app, and if it persists, check the host's network in **Settings → System → Network**.
 - `network_interface auto: using default-route interface …`: the interface chosen for discovery.
+- `ERROR: Port 18099 on 172.30.32.1 is already in use` or `Port 5533 on 127.0.0.1 is already in use`: another app on the host network holds that port. For 5533, choose another `service_port`.
+- `Health check failed (1/3): …`: a component stopped accepting connections; the message names it. The app stops after three failures in a row, or logs `Health check passing again` if it recovers.
+- `ERROR: Avahi exited unexpectedly` (or D-Bus, the Ingress proxy, atvloadly): that component stopped, so the app stopped. With Watchdog on, the Supervisor starts it again.
+- `HTTP check: atvloadly reports apps with expired signatures`: some enabled apps need refreshing (**Refresh** in the web UI, or check the account under **Accounts**). The app keeps running, and logs again when none are expired.
+- `HTTP check failed (1/3): no answer within 10s` (or `database error`): atvloadly did not answer its health check, or could not read its database. The app stops after three in a row, or logs `HTTP check passing again` if it recovers.
+- `GET | /healthcheck` every 5 minutes in atvloadly's own log: the HTTP check above.
 - `ResolveHostName() failed: Timeout reached`, just before `Avahi discovery started...`: harmless. atvloadly looks up this host's own `.local` name only to log it, and nothing answers because address publishing is off (`avahi_publish_addresses`). Discovery starts a few seconds later as normal.
 - `MCP enabled on the loopback listener`: MCP is on and requests need the token.
 - `mcp_enabled is on but mcp_token is missing …`: MCP was asked for without a usable token, so it stays off.
@@ -59,6 +65,33 @@ The app is backed up cold: the Supervisor stops it for the backup and starts it 
 ## Updating and rolling back
 
 Updates are published as new app versions after the CI checks pass. Before updating, a partial backup of this app (**Settings → System → Backups**) lets you roll back: restore that backup to return to the previous version and data. Upstream may migrate its database on first start of a new version.
+
+## Moving from a local install
+
+If you ran this app as a local install (built from `/addons/local`, slug `local_atvloadly`), its data (pairing records, Apple account sessions, signing identities and installed-app records) stays with that slug. `scripts/migrate-local-to-repo.sh` copies it to the repository install:
+
+1. Take a backup of the local install (**Settings → System → Backups**).
+2. Install **Apple TV App Manager** from this repository. Don't start it. Note its slug from the app's page (for example `d37c76ea_atvloadly`).
+3. Stop the local install.
+4. Copy `scripts/migrate-local-to-repo.sh` to `/share`. In the **Advanced SSH & Web Terminal** app, with **Protection mode** off (the script needs Docker), run it without `--apply` first. That only checks and reports:
+
+   ```sh
+   bash /share/migrate-local-to-repo.sh --to d37c76ea_atvloadly
+   bash /share/migrate-local-to-repo.sh --to d37c76ea_atvloadly --apply
+   ```
+
+5. Start the repository install and check that your devices and apps are listed. Then uninstall the local install.
+
+What `--apply` does:
+
+- It refuses if either app is running, or if the source holds a symlink pointing outside it or a device file. It skips sockets and the folders atvloadly rebuilds on start.
+- It archives the source to `/share/atvloadly-migration/local_atvloadly-<time>.tar.gz`.
+- It copies the source into a new folder, keeps the target's own configuration, checks the copy, and only then swaps it in. The old target folder is kept.
+- The source is never changed.
+
+To undo it, stop the app and run the script with `--rollback <time>`, using the time the migration printed. Once you're happy, `--remove-old <time>` deletes the folders it kept.
+
+**The archive holds everything needed to act as your Apple account on these devices.** The script makes it readable by root only, but other apps that map `/share` run as root, and the Samba app shares `/share` on your network. Delete it once you no longer need it, or move it somewhere private.
 
 ## Licence
 

@@ -261,6 +261,7 @@ Home Assistant stops the manager during backups. In <strong>Settings → Auto Re
 </details>
 </section><section aria-labelledby="access-and-security"><h2 id="access-and-security">Access and security</h2>
 <p>The web interface uses your Home Assistant login through Ingress. Home Assistant Core and other apps on the host network can still call the local atvloadly API without signing in. <a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/atvloadly/DOCS.md#security-limits" target="_blank" rel="noopener noreferrer">Review the security limits</a>.</p>
+<p>To report a vulnerability privately, see the <a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">security policy</a>.</p>
 </section><section aria-labelledby="project-and-licence"><h2 id="project-and-licence">Project and licence</h2>
 <details>
 <summary><strong>Repository guide for contributors</strong></summary>
@@ -291,13 +292,14 @@ Home Assistant stops the manager during backups. In <strong>Settings → Auto Re
 </tr>
 <tr>
 <td><a href="https://github.com/MrAlexJRoberts/ha-atvloadly/tree/main/.github/workflows/" target="_blank" rel="noopener noreferrer"><code>.github/workflows/</code></a></td>
-<td>CI, image publishing and daily upstream update checks</td>
+<td>CI, vulnerability scans, image publishing and daily upstream update checks</td>
 </tr>
 </tbody>
 </table>
 </details>
 <p>This unofficial Home Assistant app has no affiliation with Apple or the author of <a href="https://github.com/bitxeno/atvloadly" target="_blank" rel="noopener noreferrer">atvloadly</a>.</p>
 <p>atvloadly is licensed under the <a href="https://github.com/bitxeno/atvloadly/blob/master/LICENSE" target="_blank" rel="noopener noreferrer">GNU AGPL-3.0</a>. Each build adds the <a href="https://github.com/MrAlexJRoberts/ha-atvloadly/tree/main/atvloadly/" target="_blank" rel="noopener noreferrer">Home Assistant wrapper</a> to a <a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/atvloadly/Dockerfile" target="_blank" rel="noopener noreferrer">pinned upstream image</a> and leaves the atvloadly binary unchanged.</p>
+<p>This repository's own code is licensed under the <a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">GNU AGPL-3.0</a>, version 3 or any later version.</p>
 </section></main></div></article>
 <div id="feedback" role="status" aria-live="polite"></div>
 <dialog aria-labelledby="copy-heading">
@@ -413,6 +415,8 @@ Before updating, make a partial backup of **Apple TV App Manager** in **Settings
 
 The web interface uses your Home Assistant login through Ingress. Home Assistant Core and other apps on the host network can still call the local atvloadly API without signing in. [Review the security limits](atvloadly/DOCS.md#security-limits).
 
+To report a vulnerability privately, see the [security policy](SECURITY.md).
+
 ## Project and licence
 
 &lt;details&gt;
@@ -426,13 +430,15 @@ Read the [maintenance guide](MAINTAINING.md) for local test commands and the rel
 | [`tests/unit/`](tests/unit/) | Offline tests for configuration, startup scripts and URL rewrites |
 | [`tests/integration/`](tests/integration/) | Tests that load the web UI through Ingress with a simulated Supervisor |
 | [`scripts/`](scripts/) | Versioning, upstream image pinning, packaging and data migration |
-| [`.github/workflows/`](.github/workflows/) | CI, image publishing and daily upstream update checks |
+| [`.github/workflows/`](.github/workflows/) | CI, vulnerability scans, image publishing and daily upstream update checks |
 
 &lt;/details&gt;
 
 This unofficial Home Assistant app has no affiliation with Apple or the author of [atvloadly](https://github.com/bitxeno/atvloadly).
 
 atvloadly is licensed under the [GNU AGPL-3.0](https://github.com/bitxeno/atvloadly/blob/master/LICENSE). Each build adds the [Home Assistant wrapper](atvloadly/) to a [pinned upstream image](atvloadly/Dockerfile) and leaves the atvloadly binary unchanged.
+
+This repository's own code is licensed under the [GNU AGPL-3.0](LICENSE), version 3 or any later version.
 </textarea>
 <script>
 'use strict';

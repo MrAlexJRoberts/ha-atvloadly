@@ -1,0 +1,39 @@
+name: Unit tests
+
+# Lint, offline unit tests and the release version check. Called by CI and by
+# Publish.
+
+on:
+  workflow_call:
+
+jobs:
+  unit:
+    name: Lint and unit tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # check-release compares against the latest release tag.
+          fetch-depth: 0
+
+      - name: Release version check
+        run: python3 -I scripts/repo_tool.py check-release
+
+      - name: Install test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nginx shellcheck python3-yaml curl
+          # The tests start their own nginx; the packaged service is not needed.
+          sudo systemctl stop nginx || true
+
+      - name: Lint workflows (actionlint)
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+        run: |
+          bash <(curl -fsSL "https://raw.githubusercontent.com/rhysd/actionlint/v${ACTIONLINT_VERSION}/scripts/download-actionlint.bash") "${ACTIONLINT_VERSION}"
+          ./actionlint -color
+
+      - name: Unit tests
+        run: sudo bash tests/unit/run-tests.sh

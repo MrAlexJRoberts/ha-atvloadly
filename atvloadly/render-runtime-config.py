@@ -10,18 +10,73 @@ The persisted /data/config.yaml is never modified. The runtime copy:
     mcp_token option, or mcp.token already in the persisted config), so the
     endpoint is never open without one. The Ingress proxy blocks /mcp anyway.
 The token comes from the ATV_MCP_TOKEN environment variable rather than the
-command line, which other processes can read. The runtime copy is written with
-mode 0600, and the result is read back and checked.
+command line, which other processes can read.
+
+The runtime copy is written to a new 0600 file in the same directory and
+renamed into place, so an existing file's mode or a symlink at the destination
+never carries over, and readers never see a half-written file. Duplicate keys
+are rejected, as upstream's YAML parser does. Errors name the line and column,
+never the content. The result is read back and checked.
 """
 import argparse
 import os
 import re
+import stat
 import sys
+import tempfile
 
 import yaml
 
 # Long enough not to be guessed; no whitespace, since it is sent in a header.
 TOKEN_RE = re.compile(r'\S{16,}')
+
+
+class UniqueKeyLoader(yaml.SafeLoader):
+    """SafeLoader that rejects a key defined twice in one mapping."""
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            try:
+                duplicate = key in seen
+            except TypeError:
+                continue  # unhashable keys fail in the base class with a clear message
+            if duplicate:
+                raise yaml.constructor.ConstructorError(
+                    None, None, f'duplicate key {key!r}', key_node.start_mark)
+            seen.add(key)
+        return super().construct_mapping(node, deep)
+
+
+def describe(err):
+    """A YAML error as problem and position only: never the offending text."""
+    if isinstance(err, yaml.MarkedYAMLError):
+        mark = err.problem_mark or err.context_mark
+        what = err.problem or err.context or 'invalid YAML'
+        if mark is not None:
+            return f'{what} (line {mark.line + 1}, column {mark.column + 1})'
+        return what
+    return type(err).__name__
+
+
+def write_private(dest, cfg):
+    """Write cfg to dest as a new 0600 file, atomically."""
+    directory = os.path.dirname(os.path.abspath(dest))
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix='.runtime-config-')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            os.fchmod(f.fileno(), 0o600)
+            yaml.safe_dump(cfg, f, sort_keys=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def valid_token(token):
@@ -59,15 +114,24 @@ def main(argv=None):
 
     try:
         with open(args.source, encoding='utf-8') as f:
-            cfg = render(yaml.safe_load(f), requested, os.environ.get('ATV_MCP_TOKEN', ''))
-    except (OSError, yaml.YAMLError, ValueError) as err:
+            cfg = render(yaml.load(f, Loader=UniqueKeyLoader), requested, os.environ.get('ATV_MCP_TOKEN', ''))
+    except yaml.YAMLError as err:
+        print(f'[atvloadly-haos] invalid upstream config {args.source}: {describe(err)}', file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as err:
         print(f'[atvloadly-haos] invalid upstream config {args.source}: {err}', file=sys.stderr)
         return 1
 
-    fd = os.open(args.dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'w', encoding='utf-8') as f:
-        yaml.safe_dump(cfg, f, sort_keys=False)
+    try:
+        write_private(args.dest, cfg)
+    except OSError as err:
+        print(f'[atvloadly-haos] cannot write {args.dest}: {err.strerror}', file=sys.stderr)
+        return 1
 
+    st = os.lstat(args.dest)
+    if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600:
+        print(f'[atvloadly-haos] {args.dest} is not a private regular file', file=sys.stderr)
+        return 1
     with open(args.dest, encoding='utf-8') as f:
         check = yaml.safe_load(f)
     if check.get('server', {}).get('listen_addr') != '127.0.0.1':
