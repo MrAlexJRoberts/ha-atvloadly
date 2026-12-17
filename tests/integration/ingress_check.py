@@ -10,8 +10,11 @@ Run from the Supervisor's address (172.30.32.2) against a running app:
 The Supervisor strips the Ingress prefix and passes it in X-Ingress-Path, so
 requests go to plain paths. The check loads the HTML, every JS and CSS asset
 it references (following chunk references), and fails if any of them would
-make the browser request a URL outside the Ingress path. It also checks the
-API, the /mcp block and a WebSocket upgrade through the proxy.
+make the browser request a URL outside the Ingress path, if an asset is not
+served with its own content type (an HTML fallback page for a missing .js
+file would otherwise pass), or if there are more assets than it will follow.
+It also checks the API, the /mcp block and a WebSocket upgrade through the
+proxy.
 
 Only the Python standard library is used, so it runs inside the app image.
 """
@@ -31,6 +34,22 @@ LOCATION_HOST = re.compile(r'location\.host')
 PRELOAD_BASE = re.compile(r'[A-Za-z_$][\w$]*="/",[A-Za-z_$][\w$]*=function')
 ROOT_LINK = re.compile(r'href(?::|=)"/"')
 ASSET_REF = re.compile(r'(?:^|[^\w/.-])((?:\./|/)?(?:[\w.-]+/)*assets/[\w.-]+\.(?:js|css))')
+# The upstream build has well under 100 assets. Reaching this limit fails the
+# check rather than passing with assets left unchecked.
+MAX_ASSETS = 1000
+ASSET_TYPES = {
+    '.js': ('application/javascript', 'text/javascript'),
+    '.css': ('text/css',),
+}
+
+
+def content_type_problem(path, ctype):
+    """Why ctype is wrong for the asset at path, or None."""
+    want = ASSET_TYPES.get(os.path.splitext(path)[1])
+    mime = ctype.split(';', 1)[0].strip().lower()
+    if want and mime not in want:
+        return f'served as {ctype or "no Content-Type"!r}, want {" or ".join(want)}'
+    return None
 
 
 def find_problems(text, ingress_path, name):
@@ -110,14 +129,22 @@ def check_app(client, skip_api=False, skip_ws=False):
 
     queue = [to_request_path(m.group(1), client.ingress_path) for m in ASSET_REF.finditer(html)]
     seen = set()
-    while queue and len(seen) < 300:
+    while queue:
         path = queue.pop()
         if path in seen:
             continue
+        if len(seen) >= MAX_ASSETS:
+            left = len(set(queue) - seen) + 1
+            failures.append(f'stopped after {MAX_ASSETS} assets with {left} more not checked; raise MAX_ASSETS')
+            break
         seen.add(path)
         status, ctype, body = client.request(path)
         if status != 200:
             failures.append(f'GET {path} returned {status}')
+            continue
+        problem = content_type_problem(path, ctype)
+        if problem:
+            failures.append(f'GET {path} {problem}')
             continue
         text = body.decode('utf-8', errors='replace')
         failures += find_problems(text, client.ingress_path, path)

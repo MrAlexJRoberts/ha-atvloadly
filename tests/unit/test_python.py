@@ -29,6 +29,8 @@ def load(name, path):
 repo_tool = load('repo_tool', ROOT / 'scripts' / 'repo_tool.py')
 render = load('render_runtime_config', ROOT / 'atvloadly' / 'render-runtime-config.py')
 signature = load('ingress_signature_check', ROOT / 'atvloadly' / 'ingress-signature-check.py')
+ingress = load('ingress_check', ROOT / 'tests' / 'integration' / 'ingress_check.py')
+mcp_check = load('mcp_check', ROOT / 'tests' / 'integration' / 'mcp_check.py')
 
 NEW_DIGEST = 'sha256:' + 'a' * 64
 
@@ -444,6 +446,109 @@ class TestMigration(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.base.iterdir()), ['d37_atvloadly', 'local_atvloadly'])
         with self.assertRaises(migrate.Refused):
             self.run_helper(action='remove-old')
+
+
+class TestMcpCheck(unittest.TestCase):
+    RESULT = ('{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tools":{}},"protocolVersion":"2025-06-18",'
+              '"serverInfo":{"name":"atvloadly-mcp","version":"v0.9.1"}}}')
+
+    def test_initialize_over_sse(self):
+        # The go-sdk streamable handler's framing: event, id, data, blank line.
+        body = f'event: message\nid: 0_0\ndata: {self.RESULT}\n\n'.encode()
+        self.assertEqual(mcp_check.verdict(200, 'text/event-stream', body), 'initialized')
+        crlf = body.replace(b'\n', b'\r\n')
+        self.assertEqual(mcp_check.verdict(200, 'text/event-stream', crlf), 'initialized')
+
+    def test_initialize_as_json(self):
+        self.assertEqual(mcp_check.verdict(200, 'application/json; charset=utf-8', self.RESULT.encode()),
+                         'initialized')
+
+    def test_errors_are_not_success(self):
+        for status in (400, 401, 404, 500, 503):
+            self.assertEqual(mcp_check.verdict(status, 'text/plain', b'nope'), str(status))
+        self.assertTrue(mcp_check.verdict(200, 'text/html', b'<html>').startswith('200 but unreadable'))
+        self.assertTrue(mcp_check.verdict(200, 'application/json', b'not json').startswith('200 but unreadable'))
+        error = b'{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"bad"}}'
+        self.assertTrue(mcp_check.verdict(200, 'application/json', error).startswith('200 but JSON-RPC error'))
+        other = self.RESULT.replace('atvloadly-mcp', 'something-else').encode()
+        self.assertTrue(mcp_check.verdict(200, 'application/json', other).startswith('200 but server is'))
+        self.assertEqual(mcp_check.verdict(200, 'text/event-stream', b': keep-alive\n\n'),
+                         '200 but no initialize result')
+
+
+class FakeApp:
+    """A stand-in for the Ingress proxy: an HTML page referencing assets."""
+
+    def __init__(self, assets=3, js_type='application/javascript'):
+        import http.server
+        import threading
+        app = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def send(self, code, ctype, body):
+                self.send_response(code)
+                self.send_header('Content-Type', ctype)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == '/':
+                    refs = ''.join(f'<script src="/api/hassio_ingress/CItoken/assets/c{i}.js"></script>'
+                                   for i in range(assets))
+                    self.send(200, 'text/html', ('<html><head><style id="haos-atv-fluid-layout"></style></head>'
+                                                 f'<body>{refs}</body></html>').encode())
+                elif self.path.startswith('/assets/'):
+                    self.send(200, app.js_type, b'console.log(1)')
+                elif self.path == '/api/version':
+                    self.send(200, 'application/json', b'{"code":200}')
+                else:
+                    self.send(404, 'text/plain', b'not found')
+
+            def do_POST(self):
+                self.send(404, 'text/plain', b'not found')
+
+        self.js_type = js_type
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.client = ingress.Client(f'http://127.0.0.1:{self.server.server_port}', '/api/hassio_ingress/CItoken')
+
+    def check(self):
+        return ingress.check_app(self.client, skip_ws=True)
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class TestIngressCheck(unittest.TestCase):
+    def app(self, **kw):
+        app = FakeApp(**kw)
+        self.addCleanup(app.close)
+        return app
+
+    def test_passes_a_good_app(self):
+        failures, notes = self.app().check()
+        self.assertEqual(failures, [])
+        self.assertIn('checked index.html and 3 assets', notes)
+
+    def test_html_served_for_javascript_fails(self):
+        failures, _ = self.app(js_type='text/html').check()
+        self.assertEqual(len(failures), 3)
+        self.assertIn("served as 'text/html'", failures[0])
+
+    def test_charset_parameter_is_accepted(self):
+        failures, _ = self.app(js_type='text/javascript; charset=utf-8').check()
+        self.assertEqual(failures, [])
+
+    def test_too_many_assets_fails_instead_of_passing(self):
+        with mock.patch.object(ingress, 'MAX_ASSETS', 10):
+            failures, _ = self.app(assets=15).check()
+        self.assertEqual(len(failures), 1)
+        self.assertIn('stopped after 10 assets with 5 more not checked', failures[0])
 
 
 class TestSignatureCheck(unittest.TestCase):

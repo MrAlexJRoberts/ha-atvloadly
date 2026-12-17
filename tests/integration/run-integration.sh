@@ -104,21 +104,11 @@ stop_app() {
     && pass "clean shutdown logged (exit code $code)" || fail "no clean shutdown message (exit code $code)"
 }
 
-# HTTP status of an MCP initialize request to the backend, from inside the app.
-mcp_status() {  # mcp_status [token]
-  docker exec -e TOKEN="${1:-}" "$APP" python3 -I -c '
-import os, urllib.error, urllib.request
-body = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ci\",\"version\":\"0\"}}}"
-req = urllib.request.Request("http://127.0.0.1:5533/mcp", data=body, method="POST", headers={
-    "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
-if os.environ["TOKEN"]:
-    req.add_header("Authorization", "Bearer " + os.environ["TOKEN"])
-try:
-    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=10) as r:
-        print(r.status)
-except urllib.error.HTTPError as e:
-    print(e.code)
-'
+# Result of an MCP initialize request to the backend, from inside the app (the
+# backend only listens on the app's loopback): "initialized", an HTTP status,
+# or why a 200 response was not a valid initialize result. See mcp_check.py.
+mcp_probe() {  # mcp_probe [token]
+  docker exec -i -e TOKEN="${1:-}" "$APP" python3 -I - < "$HERE/mcp_check.py"
 }
 
 log "Fail closed without the hassio bridge"
@@ -164,7 +154,7 @@ assert cfg["mcp"]["enabled"] is False, cfg.get("mcp")
 ' && pass "runtime config forces loopback and mcp.enabled false" || fail "runtime config"
 docker exec "$APP" sh -c 'grep -q "^exec /usr/bin/atvloadly server .* -c /run/atvloadly-secure-config.yaml" /entrypoint-haos-secure.sh' \
   && pass "patched entrypoint execs the server with the runtime config" || fail "patched entrypoint"
-status="$(mcp_status)" || status=error
+status="$(mcp_probe)" || status=error
 [[ "$status" == 404 ]] && pass "MCP off: backend returns 404 for /mcp" || fail "MCP off: backend returned $status for /mcp"
 ! app_log_has 'MCP endpoint enabled' && pass "MCP off: upstream did not start the MCP endpoint" || fail "MCP off: upstream started the MCP endpoint"
 
@@ -241,12 +231,12 @@ for pid in filter(str.isdigit, os.listdir("/proc")):
         except OSError:
             pass
 ' <<<"$MCP_TOKEN" && pass "token is not in any process command line or environment" || fail "token found in a process command line or environment"
-status="$(mcp_status)" || status=error
+status="$(mcp_probe)" || status=error
 [[ "$status" == 401 ]] && pass "MCP without a token: 401" || fail "MCP without a token: $status"
-status="$(mcp_status wrong-token-0123456789)" || status=error
+status="$(mcp_probe wrong-token-0123456789)" || status=error
 [[ "$status" == 401 ]] && pass "MCP with a wrong token: 401" || fail "MCP with a wrong token: $status"
-status="$(mcp_status "$MCP_TOKEN")" || status=error
-[[ "$status" != 401 && "$status" != 404 ]] && pass "MCP with the token: accepted ($status)" || fail "MCP with the token: $status"
+status="$(mcp_probe "$MCP_TOKEN")" || status=error
+[[ "$status" == initialized ]] && pass "MCP with the token: initialize returns atvloadly's server info" || fail "MCP with the token: $status"
 if client 172.30.32.2 /checks/ingress_check.py --base "http://$APP_IP:18099" --ingress-path "$INGRESS_PATH"; then
   pass "Ingress checks with MCP on (/mcp still blocked)"
 else
