@@ -33,6 +33,20 @@ signature = load('ingress_signature_check', ROOT / 'atvloadly' / 'ingress-signat
 NEW_DIGEST = 'sha256:' + 'a' * 64
 
 
+def load_migration_helper():
+    """The Python helper embedded in migrate-local-to-repo.sh, as a module."""
+    import re
+    import types
+    text = (ROOT / 'scripts' / 'migrate-local-to-repo.sh').read_text(encoding='utf-8')
+    m = re.search(r"<<'IN_HELPER'\n(.*?)\nIN_HELPER\n", text, re.S)
+    module = types.ModuleType('migrate_helper')
+    exec(compile(m.group(1), 'migrate-local-to-repo.sh (helper)', 'exec'), module.__dict__)
+    return module
+
+
+migrate = load_migration_helper()
+
+
 class RepoCopy(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
@@ -240,6 +254,163 @@ class TestRenderRuntimeConfig(unittest.TestCase):
         for text in ('- a\n- list\n', 'server: [1, 2]\n', 'server: {\n'):
             code, _, _ = self.run_main(text)
             self.assertEqual(code, 1, text)
+
+
+class TestMigration(unittest.TestCase):
+    """The migration helper, against a throwaway Supervisor data folder."""
+    STAMP = '20261217-101500'
+
+    def setUp(self):
+        self.root = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        self.base = self.root / 'apps' / 'data'
+        self.src, self.dst = self.base / 'local_atvloadly', self.base / 'd37_atvloadly'
+        for d in (self.src / 'PlumeImpactor' / 'lib', self.src / 'tmp', self.src / 'ipa' / '3', self.dst, self.root / 'share'):
+            d.mkdir(parents=True)
+        (self.src / 'app.db').write_bytes(migrate.SQLITE_HEADER + b'source database')
+        (self.src / 'app.db-wal').write_bytes(b'source wal')
+        (self.src / 'settings.json').write_text('{"source": true}')
+        (self.src / 'options.json').write_text('{"from": "source"}')
+        (self.src / 'ipa' / '3' / 'app.ipa').write_bytes(b'ipa')
+        (self.src / 'PlumeImpactor' / 'lib' / 'libx.so').write_bytes(b'rebuilt on start')
+        (self.src / 'tmp' / 'upload').write_bytes(b'work in progress')
+        os.chmod(self.src / 'settings.json', 0o600)
+        (self.dst / 'app.db').write_bytes(migrate.SQLITE_HEADER + b'fresh target database')
+        (self.dst / 'app.db-wal').write_bytes(b'stale target wal')
+        (self.dst / 'options.json').write_text('{"from": "target"}')
+        self.outside = self.root / 'outside.txt'
+        self.outside.write_text('precious')
+
+    def run_helper(self, apply=True, action='migrate', stamp=STAMP):
+        env = {'SV_ROOT': str(self.root), 'FROM': 'local_atvloadly', 'TO': 'd37_atvloadly',
+               'APPLY': 'true' if apply else 'false', 'ACTION': action, 'STAMP': stamp}
+        out = io.StringIO()
+        old_umask = os.umask(0o022)  # the helper must not depend on the caller's umask
+        try:
+            with redirect_stdout(out), redirect_stderr(out):
+                code = migrate.main(env)
+        finally:
+            os.umask(old_umask)
+        self.output = out.getvalue()
+        return code
+
+    def snapshot(self, path):
+        return {str(p.relative_to(path)): (p.read_bytes() if p.is_file() and not p.is_symlink() else None)
+                for p in sorted(path.rglob('*'))}
+
+    def test_dry_run_changes_nothing(self):
+        before = self.snapshot(self.root)
+        self.assertEqual(self.run_helper(apply=False), 0)
+        self.assertEqual(self.snapshot(self.root), before)
+        self.assertIn('Dry run', self.output)
+
+    def test_apply_replaces_the_target_and_keeps_its_options(self):
+        source_before = self.snapshot(self.src)
+        self.assertEqual(self.run_helper(), 0)
+        self.assertEqual((self.dst / 'app.db').read_bytes(), migrate.SQLITE_HEADER + b'source database')
+        # Replaced, not merged: the target's own WAL is gone with its database.
+        self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'source wal')
+        self.assertEqual((self.dst / 'options.json').read_text(), '{"from": "target"}')
+        self.assertEqual((self.dst / 'ipa' / '3' / 'app.ipa').read_bytes(), b'ipa')
+        self.assertEqual(stat.S_IMODE(os.stat(self.dst / 'settings.json').st_mode), 0o600)
+        # Rebuilt-on-start folders are not copied.
+        self.assertFalse((self.dst / 'tmp').exists())
+        self.assertFalse((self.dst / 'PlumeImpactor' / 'lib').exists())
+        # The old target is kept for rollback; the source is untouched.
+        old = self.base / f'd37_atvloadly.pre-migration-{self.STAMP}'
+        self.assertEqual((old / 'app.db-wal').read_bytes(), b'stale target wal')
+        self.assertEqual(self.snapshot(self.src), source_before)
+        self.assertEqual([p.name for p in self.base.iterdir() if '.migrating-' in p.name], [])
+
+    def test_archive_is_private(self):
+        self.assertEqual(self.run_helper(), 0)
+        out = self.root / 'share' / 'atvloadly-migration'
+        archive = out / f'local_atvloadly-{self.STAMP}.tar.gz'
+        self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(archive).st_mode), 0o600)
+        import tarfile
+        with tarfile.open(archive) as tar:
+            names = tar.getnames()
+        self.assertIn('local_atvloadly/app.db', names)
+        self.assertNotIn('local_atvloadly/PlumeImpactor/lib/libx.so', names)
+
+    def test_never_writes_through_a_link_in_the_target(self):
+        (self.dst / 'settings.json').symlink_to(self.outside)
+        self.assertEqual(self.run_helper(), 0)
+        self.assertEqual(self.outside.read_text(), 'precious')
+        self.assertFalse((self.dst / 'settings.json').is_symlink())
+
+    def test_refuses_a_link_out_of_the_source(self):
+        (self.src / 'escape').symlink_to(self.outside)
+        (self.src / 'ipa' / 'up').symlink_to('../../../outside.txt')
+        before = self.snapshot(self.root)
+        with self.assertRaises(migrate.Refused) as cm:
+            self.run_helper()
+        self.assertIn('escape', str(cm.exception))
+        self.assertIn('ipa/up', str(cm.exception))
+        self.assertEqual(self.snapshot(self.root), before)
+
+    def test_copies_a_link_inside_the_source(self):
+        (self.src / 'ipa' / 'current').symlink_to('3')
+        self.assertEqual(self.run_helper(), 0)
+        self.assertEqual(os.readlink(self.dst / 'ipa' / 'current'), '3')
+
+    def test_skips_fifos(self):
+        os.mkfifo(self.src / 'pipe')
+        self.assertEqual(self.run_helper(), 0)
+        self.assertFalse(os.path.lexists(self.dst / 'pipe'))
+        self.assertIn('pipe (socket or FIFO)', self.output)
+
+    def test_refuses_a_source_database_that_is_not_sqlite(self):
+        (self.src / 'app.db').write_bytes(b'not a database')
+        with self.assertRaises(migrate.Refused):
+            self.run_helper()
+        self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'stale target wal')
+        self.assertEqual(sorted(p.name for p in self.base.iterdir()), ['d37_atvloadly', 'local_atvloadly'])
+
+    def test_refuses_a_symlinked_target(self):
+        shutil.rmtree(self.dst)
+        elsewhere = self.root / 'elsewhere'
+        elsewhere.mkdir()
+        self.dst.symlink_to(elsewhere)
+        with self.assertRaises(migrate.Refused):
+            self.run_helper()
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_removes_the_staging_folder_of_an_interrupted_run(self):
+        leftover = self.base / 'd37_atvloadly.migrating-20261201-000000'
+        leftover.mkdir()
+        (leftover / 'half-copied').write_text('x')
+        self.assertEqual(self.run_helper(), 0)
+        self.assertFalse(leftover.exists())
+
+    def test_swap_failure_puts_the_target_back(self):
+        real_rename = os.rename
+        calls = []
+
+        def flaky(a, b):
+            calls.append((a, b))
+            if len(calls) == 2:  # the staging folder moving into place
+                raise OSError('simulated failure')
+            return real_rename(a, b)
+
+        with mock.patch.object(migrate.os, 'rename', flaky):
+            with self.assertRaises(OSError):
+                self.run_helper()
+        self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'stale target wal')
+        self.assertFalse(any('.migrating-' in p.name or '.pre-migration-' in p.name for p in self.base.iterdir()))
+
+    def test_rollback_and_remove_old(self):
+        self.assertEqual(self.run_helper(), 0)
+        self.assertEqual(self.run_helper(action='rollback'), 0)
+        self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'stale target wal')
+        migrated = self.base / f'd37_atvloadly.migrated-{self.STAMP}'
+        self.assertEqual((migrated / 'app.db-wal').read_bytes(), b'source wal')
+        self.assertEqual(self.run_helper(action='remove-old'), 0)
+        self.assertFalse(migrated.exists())
+        self.assertEqual(sorted(p.name for p in self.base.iterdir()), ['d37_atvloadly', 'local_atvloadly'])
+        with self.assertRaises(migrate.Refused):
+            self.run_helper(action='remove-old')
 
 
 class TestSignatureCheck(unittest.TestCase):

@@ -60,6 +60,43 @@ PY_OPTS
 echo "== Python unit tests"
 check "repo_tool, render-runtime-config and signature check (unittest)" python3 -I "$HERE/test_python.py"
 
+echo "== Migration script (stub docker)"
+# The wrapper's own checks, and the hand-off to the helper, with a stand-in for
+# docker that runs the helper locally against a throwaway Supervisor folder.
+mkdir -p "$WORK/mig/bin" "$WORK/mig/sv/apps/data/local_atvloadly" "$WORK/mig/sv/apps/data/new_atvloadly" "$WORK/mig/sv/share"
+printf 'SQLite format 3\0db' > "$WORK/mig/sv/apps/data/local_atvloadly/app.db"
+cat > "$WORK/mig/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+  ps) printf '%s\n' ${RUNNING_APPS:-} ;;
+  inspect) echo helper-image ;;
+  run)
+    shift
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        -e) export "${2?}"; shift 2 ;;
+        -v|--entrypoint) shift 2 ;;
+        helper-image) shift; break ;;
+        *) shift ;;
+      esac
+    done
+    SV_ROOT="$MIG_ROOT" exec python3 "$@" ;;
+esac
+STUB
+chmod +x "$WORK/mig/bin/docker"
+mig() { PATH="$WORK/mig/bin:$PATH" MIG_ROOT="$WORK/mig/sv" bash "$ROOT/scripts/migrate-local-to-repo.sh" "$@"; }
+mig_dry() { mig --to new_atvloadly | grep -q 'Dry run' && [[ ! -e "$WORK/mig/sv/share/atvloadly-migration" ]]; }
+mig_running() { ! RUNNING_APPS=app_new_atvloadly mig --to new_atvloadly --apply; }
+mig_bad_time() { ! mig --to new_atvloadly --rollback yesterday; }
+mig_apply() {
+  mig --to new_atvloadly --apply \
+    && cmp -s "$WORK/mig/sv/apps/data/local_atvloadly/app.db" "$WORK/mig/sv/apps/data/new_atvloadly/app.db"
+}
+check "migration: dry run succeeds and changes nothing" mig_dry
+check "migration: refuses while an app is running" mig_running
+check "migration: rejects a malformed rollback time" mig_bad_time
+check "migration: --apply copies the database into the target" mig_apply
+
 echo "== Ingress signature check"
 python3 -I - "$FIXTURES/stub-bundle.js" "$WORK/fakebin" <<'PY'
 import os, sys
