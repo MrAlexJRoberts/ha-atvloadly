@@ -239,7 +239,7 @@ check "bash /dev/tcp readiness probe connects to the listener" bash -c '(exec 3<
 
 echo "== Health check (temporary sockets under /run)"
 HC_OK=true
-for f in /run/atvloadly-backend-port /run/atvloadly-ingress-host /run/atvloadly-secure-config.yaml /run/avahi-daemon/socket /run/dbus/system_bus_socket; do
+for f in /run/atvloadly-backend-port /run/atvloadly-ingress-host /run/atvloadly-secure-config.yaml /run/atvloadly-http-health /run/avahi-daemon/socket /run/dbus/system_bus_socket; do
   [[ -e "$f" ]] && { echo "SKIP  health check: $f already exists on this machine"; HC_OK=false; }
 done
 if [[ "$HC_OK" == true ]]; then
@@ -262,6 +262,15 @@ PY
   check "healthcheck fails when the backend port is not listening" bash -c "! bash '$ADDON/healthcheck.sh'"
   check "healthcheck names the failed component" \
     bash -c "bash '$ADDON/healthcheck.sh' 2>&1 >/dev/null | grep -q 'atvloadly backend 127.0.0.1:5534'"
+  printf '5533\n' > /run/atvloadly-backend-port
+  [[ -e /run/atvloadly-http-health ]] || CREATED+=(/run/atvloadly-http-health)
+  printf 'failing 2/3: no answer within 10s\n' > /run/atvloadly-http-health
+  check "healthcheck reports a failing HTTP check" \
+    bash -c "bash '$ADDON/healthcheck.sh' 2>&1 >/dev/null | grep -q 'atvloadly HTTP check failing 2/3'"
+  check "healthcheck --sockets-only ignores the HTTP state" bash "$ADDON/healthcheck.sh" --sockets-only
+  printf 'expired: some enabled apps have expired signatures\n' > /run/atvloadly-http-health
+  check "healthcheck passes when apps have expired" bash "$ADDON/healthcheck.sh"
+  rm -f /run/atvloadly-http-health
   rm -f /run/atvloadly-backend-port
   check "healthcheck fails without runtime state" bash -c "! bash '$ADDON/healthcheck.sh'"
 fi

@@ -31,6 +31,7 @@ render = load('render_runtime_config', ROOT / 'atvloadly' / 'render-runtime-conf
 signature = load('ingress_signature_check', ROOT / 'atvloadly' / 'ingress-signature-check.py')
 ingress = load('ingress_check', ROOT / 'tests' / 'integration' / 'ingress_check.py')
 mcp_check = load('mcp_check', ROOT / 'tests' / 'integration' / 'mcp_check.py')
+http_health = load('http_health', ROOT / 'atvloadly' / 'http-health.py')
 
 NEW_DIGEST = 'sha256:' + 'a' * 64
 
@@ -590,6 +591,81 @@ class TestMcpCheck(unittest.TestCase):
         self.assertTrue(mcp_check.verdict(200, 'application/json', other).startswith('200 but server is'))
         self.assertEqual(mcp_check.verdict(200, 'text/event-stream', b': keep-alive\n\n'),
                          '200 but no initialize result')
+
+
+class TestHttpHealth(unittest.TestCase):
+    """http-health.py against upstream's /healthcheck answers (stub backend)."""
+
+    def setUp(self):
+        import socket
+        import subprocess
+        self.www = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.www)
+        with socket.socket() as s:
+            s.bind(('127.0.0.1', 0))
+            self.port = s.getsockname()[1]
+        self.server = subprocess.Popen([sys.executable, '-I', str(ROOT / 'tests' / 'fixtures' / 'stub-backend.py'),
+                                        str(self.www), str(self.port)])
+        self.addCleanup(self.server.wait)
+        self.addCleanup(self.server.kill)
+        import time
+        for _ in range(50):
+            try:
+                socket.create_connection(('127.0.0.1', self.port), timeout=1).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+
+    def mode(self, mode):
+        (self.www / 'healthcheck.mode').write_text(mode)
+
+    def test_healthy(self):
+        self.assertEqual(http_health.probe(self.port, 5), (http_health.OK, 'healthy'))
+
+    def test_expired_apps_are_not_a_failure(self):
+        self.mode('expired')
+        code, text = http_health.probe(self.port, 5)
+        self.assertEqual(code, http_health.EXPIRED)
+        self.assertIn('expired', text)
+
+    def test_database_error_is_a_failure(self):
+        self.mode('dberror')
+        code, text = http_health.probe(self.port, 5)
+        self.assertEqual(code, http_health.FAILED)
+        self.assertIn('database error', text)
+
+    def test_no_answer_is_a_failure_within_the_timeout(self):
+        import time
+        self.mode('hang')
+        start = time.monotonic()
+        code, text = http_health.probe(self.port, 1)
+        self.assertEqual(code, http_health.FAILED)
+        self.assertIn('no answer within 1s', text)
+        self.assertLess(time.monotonic() - start, 3)
+
+    def test_connection_refused_is_a_failure(self):
+        self.server.kill()
+        self.server.wait()
+        code, text = http_health.probe(self.port, 2)
+        self.assertEqual(code, http_health.FAILED)
+        self.assertIn('request failed', text)
+
+    def test_other_answers(self):
+        self.assertEqual(http_health.classify(404, b'Cannot GET /healthcheck')[0], http_health.UNKNOWN)
+        self.assertEqual(http_health.classify(200, b'{"code":200,"data":{"status":"new"}}')[0], http_health.UNKNOWN)
+        self.assertEqual(http_health.classify(500, b'<html>oops</html>')[0], http_health.FAILED)
+        self.assertEqual(http_health.classify(503, b'not json')[0], http_health.FAILED)
+
+    def test_command_line_exit_codes(self):
+        import subprocess
+        script = [sys.executable, '-I', str(ROOT / 'atvloadly' / 'http-health.py'), str(self.port), '5']
+        self.assertEqual(subprocess.run(script, capture_output=True).returncode, 0)
+        self.mode('expired')
+        self.assertEqual(subprocess.run(script, capture_output=True).returncode, 3)
+        self.mode('dberror')
+        result = subprocess.run(script, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('database error', result.stdout)
 
 
 class FakeApp:

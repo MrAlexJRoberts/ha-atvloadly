@@ -154,6 +154,9 @@ assert cfg["mcp"]["enabled"] is False, cfg.get("mcp")
 ' && pass "runtime config forces loopback and mcp.enabled false" || fail "runtime config"
 docker exec "$APP" sh -c 'grep -q "^exec /usr/bin/atvloadly server .* -c /run/atvloadly-secure-config.yaml" /entrypoint-haos-secure.sh' \
   && pass "patched entrypoint execs the server with the runtime config" || fail "patched entrypoint"
+health="$(docker exec "$APP" python3 -I /usr/local/share/atvloadly/http-health.py 5533 2>&1)" && rc=0 || rc=$?
+[[ "$rc" == 0 && "$health" == healthy ]] && pass "HTTP check: upstream /healthcheck answers healthy" \
+  || fail "HTTP check: exit $rc, $health (has upstream's /healthcheck changed?)"
 status="$(mcp_probe)" || status=error
 [[ "$status" == 404 ]] && pass "MCP off: backend returns 404 for /mcp" || fail "MCP off: backend returned $status for /mcp"
 ! app_log_has 'MCP endpoint enabled' && pass "MCP off: upstream did not start the MCP endpoint" || fail "MCP off: upstream started the MCP endpoint"

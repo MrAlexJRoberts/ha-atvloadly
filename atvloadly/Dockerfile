@@ -21,7 +21,7 @@ COPY run-haos.sh /run-haos.sh
 COPY healthcheck.sh /usr/local/bin/atv-healthcheck
 COPY avahi-log-filter.awk /usr/local/share/atvloadly/avahi-log-filter.awk
 COPY ingress-nginx.conf.template /etc/atvloadly/ingress-nginx.conf.template
-COPY ingress-signature-check.py render-runtime-config.py patch-upstream-entrypoint.sh /usr/local/share/atvloadly/
+COPY ingress-signature-check.py render-runtime-config.py http-health.py patch-upstream-entrypoint.sh /usr/local/share/atvloadly/
 
 # Keep upstream's initialisation (pairing records, usbmuxd, signing libraries,
 # developer disk images), but run the server from the restrictive runtime

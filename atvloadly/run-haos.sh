@@ -319,14 +319,30 @@ while :; do
   sleep 1
 done
 [[ "$READY" == true ]] || fail "Upstream API did not answer within ${READY_TIMEOUT}s"
-reason="$(/usr/local/bin/atv-healthcheck 2>&1)" || fail "Health check failed at startup: ${reason:-no detail}"
+reason="$(/usr/local/bin/atv-healthcheck --sockets-only 2>&1)" || fail "Health check failed at startup: ${reason:-no detail}"
 log 'READY: upstream API, protected proxy and discovery sockets healthy'
 
+# HTTP check of atvloadly itself, which the socket checks cannot see hang:
+# GET /healthcheck every HTTP_INTERVAL seconds, and every HTTP_RETRY seconds
+# while it is failing (atvloadly logs each request). Expired app signatures
+# are reported once, never treated as a failure. The result goes to a state
+# file that the Docker health check reads without making a request itself.
+HTTP_INTERVAL=300
+HTTP_RETRY=60
+HTTP_TIMEOUT=10
+HTTP_FAILURES=0
+HTTP_NEXT=$SECONDS
+APP_STATE=''
+http_state() {
+  printf '%s\n' "$*" > /run/atvloadly-http-health.new && mv -f /run/atvloadly-http-health.new /run/atvloadly-http-health
+}
+http_state 'pending: no HTTP check yet'
+
 # Supervision, every 15 seconds. A component that exits stops the app at once.
-# A failing health check (a socket that stopped accepting connections) stops
-# it after three checks in a row, so one slow moment does not. Either way the
-# app exits nonzero and the Supervisor records the failure; with Watchdog on,
-# it restarts the app.
+# A failing socket check stops it after three in a row, so one slow moment
+# does not, and so do three failed HTTP checks in a row (see above). Either
+# way the app exits nonzero and the Supervisor records the failure; with
+# Watchdog on, it restarts the app.
 HEALTH_FAILURES=0
 while :; do
   sleep 15 &
@@ -336,12 +352,41 @@ while :; do
   for svc in "D-Bus:$DBUS_PID" "Avahi:$AVAHI_PID" "Ingress proxy (Nginx):$NGINX_PID" "atvloadly:$UPSTREAM_PID"; do
     kill -0 "${svc##*:}" 2>/dev/null || fail "${svc%:*} exited unexpectedly"
   done
-  if reason="$(/usr/local/bin/atv-healthcheck 2>&1)"; then
+  if reason="$(/usr/local/bin/atv-healthcheck --sockets-only 2>&1)"; then
     (( HEALTH_FAILURES == 0 )) || log "Health check passing again after $HEALTH_FAILURES failure(s)"
     HEALTH_FAILURES=0
   else
     HEALTH_FAILURES=$(( HEALTH_FAILURES + 1 ))
     log "Health check failed ($HEALTH_FAILURES/3): ${reason:-no detail}"
     (( HEALTH_FAILURES < 3 )) || fail "Health check failed 3 times in a row: ${reason:-no detail}"
+  fi
+
+  (( SECONDS >= HTTP_NEXT )) || continue
+  rc=0
+  detail="$(python3 -I /usr/local/share/atvloadly/http-health.py "$PORT" "$HTTP_TIMEOUT" 2>&1)" || rc=$?
+  if (( rc != 0 && rc != 3 && rc != 4 )); then
+    HTTP_FAILURES=$(( HTTP_FAILURES + 1 ))
+    http_state "failing $HTTP_FAILURES/3: $detail"
+    log "HTTP check failed ($HTTP_FAILURES/3): $detail"
+    (( HTTP_FAILURES < 3 )) || fail "atvloadly failed 3 HTTP checks in a row: $detail"
+    HTTP_NEXT=$(( SECONDS + HTTP_RETRY ))
+    continue
+  fi
+  (( HTTP_FAILURES == 0 )) || log "HTTP check passing again after $HTTP_FAILURES failure(s)"
+  HTTP_FAILURES=0
+  HTTP_NEXT=$(( SECONDS + HTTP_INTERVAL ))
+  case "$rc" in
+    0) state=healthy ;;
+    3) state=expired ;;
+    *) state=unexpected ;;
+  esac
+  http_state "$state: $detail"
+  if [[ "$state" != "$APP_STATE" ]]; then
+    case "$state" in
+      healthy) log 'HTTP check: atvloadly is answering and reports no expired apps' ;;
+      expired) log 'HTTP check: atvloadly reports apps with expired signatures. Refresh them in the web UI; the app keeps running.' ;;
+      *) log "HTTP check: atvloadly answered, but not as expected ($detail). Treating it as running." ;;
+    esac
+    APP_STATE="$state"
   fi
 done
