@@ -9,6 +9,8 @@ FROM ghcr.io/bitxeno/atvloadly:v0.9.1@sha256:0e0ea13d3740b9a5be9d2947b2eb954adc3
 ARG BUILD_VERSION=dev
 ARG BUILD_ARCH=""
 ARG SOURCE_URL=""
+ARG BUILD_REVISION=""
+ARG BUILD_DATE=""
 
 ENV DEBIAN_FRONTEND=noninteractive SERVICE_PORT=5533 ATV_HAOS_VERSION=${BUILD_VERSION}
 RUN apt-get update \
@@ -41,6 +43,10 @@ LABEL io.hass.version="${BUILD_VERSION}" \
       io.hass.type="app" \
       io.hass.arch="${BUILD_ARCH}" \
       org.opencontainers.image.source="${SOURCE_URL}" \
+      org.opencontainers.image.revision="${BUILD_REVISION}" \
+      org.opencontainers.image.version="${BUILD_VERSION}" \
+      org.opencontainers.image.created="${BUILD_DATE}" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later" \
       org.opencontainers.image.description="Home Assistant app wrapping atvloadly (AGPL-3.0, https://github.com/bitxeno/atvloadly)"
 HEALTHCHECK --interval=30s --timeout=8s --start-period=100s --retries=3 CMD ["/usr/local/bin/atv-healthcheck"]
 STOPSIGNAL SIGTERM

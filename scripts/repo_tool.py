@@ -21,17 +21,25 @@
       stub bundle the unit tests use) at the minified names in the given
       upstream binaries, which change between upstream builds. Fails if a
       binary has no single preloader match.
+  repo_tool.py check-release
+      Fail if the app's runtime files (everything under atvloadly/ except its
+      documentation, changelog and images) changed since the latest vX.Y.Z tag
+      without a higher version, if the version is lower than that tag, or if
+      the changelog does not start with the version. Needs the git tags.
 
 Edits are line-based so comments and formatting are kept. Every command
 validates its input and fails without writing anything if a file does not
-look as expected.
+look as expected; each file is replaced atomically.
 """
 import argparse
 import datetime
 import hashlib
+import os
 import pathlib
 import re
+import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 APP = ROOT / 'atvloadly'
@@ -47,6 +55,10 @@ TAG_RE = re.compile(r'^v\d+\.\d+\.\d+$')
 DIGEST_RE = re.compile(r'^sha256:[0-9a-f]{64}$')
 VERSION_LINE_RE = re.compile(r'^version: "(\d+)\.(\d+)\.(\d+)"$', re.M)
 SLUG = 'atvloadly'
+# Shown to users straight from the repository, so they change without a release.
+RELEASE_EXEMPT = {'DOCS.md', 'README.md', 'CHANGELOG.md', 'icon.png', 'logo.png', 'brand-source.png'}
+RELEASE_TAG_RE = re.compile(r'^v(\d+)\.(\d+)\.(\d+)$')
+CHANGELOG_TOP_RE = re.compile(r'^## (\d+)\.(\d+)\.(\d+) ', re.M)
 
 # Vite's module preloader, minified, e.g. Ir={},Mu="/",Ae=function. Its base
 # "/" is joined to assets/... at runtime, so it needs its own rewrite, and the
@@ -69,7 +81,19 @@ def read(path):
 
 
 def write(path, text):
-    path.write_text(text, encoding='utf-8')
+    """Replace path with text atomically, keeping its mode."""
+    path = pathlib.Path(path)
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+            f.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
 
 
 def current_upstream(root=ROOT):
@@ -103,13 +127,16 @@ def next_version(current, how):
     return new
 
 
-def set_version(new, root=ROOT):
-    path = root / 'atvloadly' / 'config.yaml'
-    text = read(path)
+def with_version(text, new):
     text, n = VERSION_LINE_RE.subn('version: "%d.%d.%d"' % new, text)
     if n != 1:
         raise ToolError('could not update the version line in config.yaml')
-    write(path, text)
+    return text
+
+
+def set_version(new, root=ROOT):
+    path = root / 'atvloadly' / 'config.yaml'
+    write(path, with_version(read(path), new))
     return '%d.%d.%d' % new
 
 
@@ -130,8 +157,11 @@ def bump_upstream(tag, digest, date=None, notes_url=None, root=ROOT):
     if not changelog.startswith('# Changelog\n\n'):
         raise ToolError('CHANGELOG.md must start with "# Changelog" and a blank line')
 
-    version = set_version(next_version(app_version(root), 'patch'), root)
-    write(dockerfile, text)
+    # Work out every file's new text before writing any of them.
+    new = next_version(app_version(root), 'patch')
+    version = '%d.%d.%d' % new
+    config_path = root / 'atvloadly' / 'config.yaml'
+    config = with_version(read(config_path), new)
     date = date or datetime.date.today().isoformat()
     notes_url = notes_url or f'https://github.com/bitxeno/atvloadly/releases/tag/{tag}'
     entry = (
@@ -142,6 +172,8 @@ def bump_upstream(tag, digest, date=None, notes_url=None, root=ROOT):
         'checks the Ingress rewrite signatures against the new binary and loads the web UI through the proxy. '
         'Check Apple TV pairing and an install after updating.\n\n'
     )
+    write(config_path, config)
+    write(dockerfile, text)
     write(changelog_path, '# Changelog\n\n' + entry + changelog[len('# Changelog\n\n'):])
     return version
 
@@ -246,6 +278,39 @@ def refresh_rewrites(binaries, tag=None, root=ROOT):
     return old, new
 
 
+def git(root, *args):
+    result = subprocess.run(['git', '-C', str(root), *args], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise ToolError(f'git {" ".join(args)} failed: {result.stderr.strip()}')
+    return result.stdout
+
+
+def check_release(root=ROOT):
+    """Check the version against the latest release tag. Returns a summary."""
+    version = app_version(root)
+    shown = '%d.%d.%d' % version
+    top = CHANGELOG_TOP_RE.search(read(root / 'atvloadly' / 'CHANGELOG.md'))
+    if not top or tuple(int(x) for x in top.groups()) != version:
+        raise ToolError(f'CHANGELOG.md must start with a "## {shown} — <date>" entry')
+    tags = [tuple(int(x) for x in m.groups())
+            for m in map(RELEASE_TAG_RE.match, git(root, 'tag', '--list', 'v*').split()) if m]
+    if not tags:
+        return f'{shown}: no release tags yet'
+    latest = max(tags)
+    tag = 'v%d.%d.%d' % latest
+    changed = [path for path in git(root, 'diff', '--name-only', tag, '--', 'atvloadly').split()
+               if pathlib.PurePosixPath(path).name not in RELEASE_EXEMPT or path.count('/') > 1]
+    if version < latest:
+        raise ToolError(f'version {shown} is lower than the latest release {tag}')
+    if version == latest:
+        if changed:
+            raise ToolError(f'runtime files changed since {tag} but the version is still {shown}; '
+                            f'bump it (repo_tool.py bump-version patch) and add a changelog entry: '
+                            + ', '.join(changed))
+        return f'{shown}: already released as {tag}; only documentation changed since'
+    return f'{shown}: new release after {tag} ({len(changed)} runtime files changed)'
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Maintain the app repository.')
     sub = parser.add_subparsers(dest='cmd', required=True)
@@ -266,6 +331,7 @@ def main(argv=None):
     w = sub.add_parser('refresh-rewrites')
     w.add_argument('--binary', action='append', required=True)
     w.add_argument('--tag')
+    sub.add_parser('check-release')
     args = parser.parse_args(argv)
 
     try:
@@ -286,6 +352,8 @@ def main(argv=None):
         elif args.cmd == 'refresh-rewrites':
             old, new = refresh_rewrites(args.binary, args.tag)
             print(f'preloader unchanged ({new})' if old == new else f'preloader {old} -> {new}')
+        elif args.cmd == 'check-release':
+            print(check_release())
     except ToolError as err:
         print(f'repo_tool: {err}', file=sys.stderr)
         return 1

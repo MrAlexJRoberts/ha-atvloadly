@@ -45,6 +45,7 @@ check "config.yaml parses" python3 -I -c "import yaml,sys; yaml.safe_load(open(s
 check "translations parse" python3 -I -c "import yaml,sys; yaml.safe_load(open(sys.argv[1]))" "$ADDON/translations/en.yaml"
 VERSION="$(python3 -I -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['version'])" "$ADDON/config.yaml")"
 check "version is not hard-coded in the Dockerfile" grep -q '^ARG BUILD_VERSION=dev$' "$ADDON/Dockerfile"
+check "image labels carry the source commit, version and licence" bash -c "grep -q 'org.opencontainers.image.revision=\"\${BUILD_REVISION}\"' '$ADDON/Dockerfile' && grep -q 'org.opencontainers.image.licenses=' '$ADDON/Dockerfile'"
 check "version is not hard-coded in run-haos.sh" bash -c "! grep -Eq 'v[0-9]+\.[0-9]+\.[0-9]+ secure-Ingress' '$ADDON/run-haos.sh'"
 check "CHANGELOG starts with $VERSION" bash -c "grep -m1 '^## ' '$ADDON/CHANGELOG.md' | grep -q '^## $VERSION '"
 check "config.yaml declares a prebuilt image per arch" grep -q '^image: "ghcr.io/[a-z0-9-]*/atvloadly-haos-{arch}"$' "$ADDON/config.yaml"

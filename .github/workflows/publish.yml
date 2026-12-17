@@ -2,18 +2,18 @@ name: Publish
 
 # Builds and pushes the app images for the version in atvloadly/config.yaml,
 # then tags the release. Runs when app files change on main, after CI passes.
-# A version whose images already exist is skipped unless "force" is set.
+#
+# Published images are never overwritten. check-release fails the run if
+# runtime files changed without a version bump, so an architecture whose image
+# already exists is only skipped when it was built from the same runtime files
+# (a re-run, or a documentation-only change). Run it by hand to publish an
+# architecture that is missing, for example after a failed run.
 
 on:
   push:
     branches: [main]
     paths: ['atvloadly/**']
   workflow_dispatch:
-    inputs:
-      force:
-        description: Rebuild and overwrite images that already exist for this version
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -31,8 +31,13 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       image: ${{ steps.meta.outputs.image }}
+      created: ${{ steps.meta.outputs.created }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Release version check
+        run: python3 -I scripts/repo_tool.py check-release
       - name: Version and image name
         id: meta
         env:
@@ -45,8 +50,11 @@ jobs:
             echo "::error::config.yaml image is '$image' but this repository publishes '$expected'. Run: python3 scripts/repo_tool.py set-repository --owner <owner> --repo <repo>"
             exit 1
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "image=$image" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$version"
+            echo "image=$image"
+            echo "created=$(git log -1 --format=%cI)"
+          } >> "$GITHUB_OUTPUT"
 
   publish:
     name: Publish (${{ matrix.arch }})
@@ -68,7 +76,6 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       IMAGE_TEMPLATE: ${{ needs.prepare.outputs.image }}
       ARCH: ${{ matrix.arch }}
-      FORCE: ${{ inputs.force || false }}
     steps:
       - uses: actions/checkout@v7
 
@@ -92,8 +99,10 @@ jobs:
         env:
           IMAGE: ${{ steps.ref.outputs.image }}
         run: |
-          if docker buildx imagetools inspect "$IMAGE:$VERSION" >/dev/null 2>&1 && [[ "$FORCE" != true ]]; then
-            echo "$IMAGE:$VERSION already exists; skipping (use force to rebuild)."
+          if docker buildx imagetools inspect "$IMAGE:$VERSION" >/dev/null 2>&1; then
+            revision="$(docker buildx imagetools inspect "$IMAGE:$VERSION" \
+              --format '{{ index .Image.Config.Labels "org.opencontainers.image.revision" }}' 2>/dev/null || true)"
+            echo "::notice::$IMAGE:$VERSION is already published (from commit ${revision:-unknown}); it is never overwritten."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -114,6 +123,8 @@ jobs:
             BUILD_VERSION=${{ env.VERSION }}
             BUILD_ARCH=${{ matrix.arch }}
             SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
+            BUILD_REVISION=${{ github.sha }}
+            BUILD_DATE=${{ needs.prepare.outputs.created }}
           cache-from: type=gha,scope=${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
 

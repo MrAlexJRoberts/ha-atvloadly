@@ -145,6 +145,68 @@ class TestRepoTool(RepoCopy):
         self.assertIn('repo_tool:', err.getvalue())
 
 
+class TestCheckRelease(RepoCopy):
+    """check-release against a throwaway git repository with release tags."""
+
+    def git(self, *args):
+        import subprocess
+        subprocess.run(['git', '-C', str(self.tmp), *args], check=True, capture_output=True)
+
+    def setUp(self):
+        super().setUp()
+        self.git('init', '-q')
+        self.git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'empty')
+        self.git('add', '-A')
+        self.git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'release')
+        self.version = '%d.%d.%d' % repo_tool.app_version(self.tmp)
+        self.git('tag', f'v{self.version}')
+
+    def edit(self, rel, append):
+        path = self.tmp / rel
+        path.write_text(path.read_text(encoding='utf-8') + append, encoding='utf-8')
+
+    def bump(self):
+        new = repo_tool.set_version(repo_tool.next_version(repo_tool.app_version(self.tmp), 'patch'), self.tmp)
+        changelog = self.tmp / 'atvloadly' / 'CHANGELOG.md'
+        text = changelog.read_text(encoding='utf-8')
+        changelog.write_text(text.replace('# Changelog\n\n', f'# Changelog\n\n## {new} — 2026-12-17\n\n- x\n\n', 1),
+                             encoding='utf-8')
+        return new
+
+    def test_unchanged_release_passes(self):
+        self.assertIn('already released', repo_tool.check_release(self.tmp))
+
+    def test_documentation_change_needs_no_bump(self):
+        self.edit('atvloadly/DOCS.md', '\nMore docs.\n')
+        self.assertIn('only documentation changed', repo_tool.check_release(self.tmp))
+
+    def test_runtime_change_without_bump_fails(self):
+        self.edit('atvloadly/run-haos.sh', '\n# change\n')
+        with self.assertRaisesRegex(repo_tool.ToolError, 'atvloadly/run-haos.sh'):
+            repo_tool.check_release(self.tmp)
+
+    def test_translation_change_without_bump_fails(self):
+        self.edit('atvloadly/translations/en.yaml', '\n')
+        with self.assertRaises(repo_tool.ToolError):
+            repo_tool.check_release(self.tmp)
+
+    def test_runtime_change_with_bump_passes(self):
+        self.edit('atvloadly/run-haos.sh', '\n# change\n')
+        new = self.bump()
+        self.assertIn(f'{new}: new release', repo_tool.check_release(self.tmp))
+
+    def test_bump_without_changelog_entry_fails(self):
+        repo_tool.set_version(repo_tool.next_version(repo_tool.app_version(self.tmp), 'patch'), self.tmp)
+        with self.assertRaisesRegex(repo_tool.ToolError, 'CHANGELOG.md must start'):
+            repo_tool.check_release(self.tmp)
+
+    def test_version_below_latest_tag_fails(self):
+        major, minor, patch = repo_tool.app_version(self.tmp)
+        self.git('tag', f'v{major}.{minor + 1}.0')
+        with self.assertRaisesRegex(repo_tool.ToolError, 'lower than the latest release'):
+            repo_tool.check_release(self.tmp)
+
+
 class TestRefreshRewrites(RepoCopy):
     TEMPLATE = 'atvloadly/ingress-nginx.conf.template'
 
