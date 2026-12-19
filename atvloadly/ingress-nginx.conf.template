@@ -44,7 +44,7 @@ http {
             proxy_send_timeout 3600s;
             proxy_request_buffering off;
             proxy_buffering off;
-            # ---- Build-specific rewrites (atvloadly v0.9.1) -------------------
+            # ---- Build-specific rewrites (atvloadly v0.9.2) -------------------
             # Every pattern in this block is checked against the pinned binary
             # by the Dockerfile; a missing pattern fails the image build.
             #

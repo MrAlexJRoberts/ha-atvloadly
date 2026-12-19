@@ -1,7 +1,7 @@
 name: "Apple TV App Manager"
 slug: "atvloadly"
 description: "Sideload apps to Apple TV and keep them signed, with atvloadly behind Home Assistant's authenticated Ingress"
-version: "0.6.4"
+version: "0.6.5"
 url: "https://github.com/MrAlexJRoberts/ha-atvloadly"
 image: "ghcr.io/mralexjroberts/atvloadly-haos-{arch}"
 arch:
