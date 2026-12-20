@@ -380,6 +380,13 @@ Apps signed with a [free Apple Account](https://developer.apple.com/help/account
 ## Troubleshooting
 
 &lt;details&gt;
+&lt;summary&gt;&lt;strong&gt;Apple ID login fails with &lt;code&gt;Authentication SRP error 503&lt;/code&gt;&lt;/strong&gt;&lt;/summary&gt;
+
+This is a known problem with the default anisette server, not your account or this app. The server changed the Mac identity it sends, and Apple now refuses logins that use it ([bitxeno/atvloadly#340](https://github.com/bitxeno/atvloadly/issues/340)). A fix is waiting for review upstream in [bitxeno/PlumeImpactor#7](https://github.com/bitxeno/PlumeImpactor/pull/7). This app will be updated once it's released.
+
+&lt;/details&gt;
+
+&lt;details&gt;
 &lt;summary&gt;&lt;strong&gt;My Apple TV doesn't appear in the device list&lt;/strong&gt;&lt;/summary&gt;
 
 Keep the pairing screen open and check that Home Assistant and the Apple TV are on the same local network. Refresh the list.
