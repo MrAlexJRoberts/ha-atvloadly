@@ -2,7 +2,8 @@ name: CI
 
 # Lint and unit tests, then for each architecture: build the image, run the
 # integration test on it, scan it and apply the release gate. Also reports
-# the pinned upstream source's dependency vulnerabilities. Nothing is pushed.
+# the pinned upstream source's dependency vulnerabilities, and tests the
+# notifications blueprint in Home Assistant. Nothing is pushed.
 
 on:
   pull_request:
@@ -25,6 +26,10 @@ jobs:
   upstream-source:
     name: Upstream source
     uses: ./.github/workflows/upstream-source.yml
+
+  blueprint:
+    name: Blueprint
+    uses: ./.github/workflows/blueprint.yml
 
   amd64:
     name: Image (amd64)

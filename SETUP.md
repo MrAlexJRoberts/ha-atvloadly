@@ -10,7 +10,7 @@ git commit -am "Point the app at OWNER/REPO"
 git push
 ```
 
-This sets the app's URL and image names, `repository.yaml` and the README links, and prints the slug Home Assistant will give the app.
+This sets the app's URL and image names, `repository.yaml`, the README links (including the notifications blueprint's import button) and the blueprint's `source_url` and author, and prints the slug Home Assistant will give the app. The setup guide in `docs/index.html` has its own links to this repository: change those by hand.
 
 A public repository gets free arm64 runners and lets Home Assistant pull the images without credentials. With a private repository the images still have to be public (step 3), or Home Assistant needs registry credentials.
 

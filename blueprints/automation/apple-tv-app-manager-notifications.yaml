@@ -1,0 +1,149 @@
+blueprint:
+  name: Apple TV App Manager - Notifications
+  description: >-
+    Sends atvloadly's notifications (failed refreshes, app updates and the test
+    notification) to your phones and tablets through the Home Assistant
+    Companion App.
+
+
+    After saving the automation, open the Apple TV App Manager web UI, go to
+    Settings, Notifications, and set: type Webhook, URL
+    `http://127.0.0.1:8123/api/webhook/<your webhook ID>`, method POST,
+    content type `application/json`, no headers, and body
+    `{"title":"{{title}}","message":"{{message}}"}`. Save, then send a test
+    notification. Importing this blueprint doesn't change atvloadly's settings
+    for you.
+
+
+    Needs Home Assistant 2026.5 or later, which gives each Companion App device
+    a notify entity. The webhook only accepts POST requests from your local
+    network. Only the title and message are taken from the request: who gets
+    the notification is set here.
+  domain: automation
+  author: MrAlexJRoberts
+  source_url: https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/blueprints/automation/apple-tv-app-manager-notifications.yaml
+  homeassistant:
+    min_version: 2026.5.0
+  input:
+    webhook_id:
+      name: Webhook ID
+      description: >-
+        A long random ID. The setup guide at
+        https://mralexjroberts.github.io/ha-atvloadly/#configure-notifications
+        can generate one in your browser. Treat it like a password: anyone on
+        your network who knows it can send notifications through this
+        automation. Don't reuse the ID of another automation.
+      selector:
+        text:
+          type: password
+    recipients:
+      name: Send to
+      default: selected
+      selector:
+        select:
+          mode: list
+          options:
+            - label: The devices chosen below
+              value: selected
+            - label: Every Companion App device (checked each time a notification arrives)
+              value: all
+    devices:
+      name: Devices
+      description: >-
+        Companion App devices to notify when "Send to" is set to the devices
+        chosen below. Ignored when it's set to every device.
+      default: []
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - domain: notify
+              integration: mobile_app
+
+mode: queued
+max: 20
+max_exceeded: warning
+
+triggers:
+  - trigger: webhook
+    webhook_id: !input webhook_id
+    allowed_methods:
+      - POST
+    local_only: true
+
+variables:
+  recipients: !input recipients
+  chosen_devices: !input devices
+  # Title and message are built together as one dict. On their own, a
+  # message like "None" or "1.50" would be turned into a value by Home
+  # Assistant's template engine instead of staying text.
+  notification: >-
+    {%- set body = trigger.json if trigger.json is defined and trigger.json is mapping else {} -%}
+    {%- set ns = namespace(title='', message='') -%}
+    {%- for key in ['title', 'message'] -%}
+      {%- set value = body.get(key) -%}
+      {%- set value = (value | string | trim) if (value is string or value is number) and value is not boolean else '' -%}
+      {%- if key == 'title' -%}
+        {%- set ns.title = 'Apple TV App Manager' if value == ''
+            else (value[:199] ~ '…' if value | length > 200 else value) -%}
+      {%- elif value == '' -%}
+        {%- set ns.message = 'atvloadly sent a notification without a message.' -%}
+      {%- elif value is match('[A-Za-z0-9_]+$') -%}
+        {#- A message that is one bare word could be a Companion App command. -#}
+        {%- set ns.message = 'atvloadly: ' ~ value -%}
+      {%- else -%}
+        {%- set ns.message = value[:999] ~ '…' if value | length > 1000 else value -%}
+      {%- endif -%}
+    {%- endfor -%}
+    {{ {'title': ns.title, 'message': ns.message} }}
+  candidates: >-
+    {%- if recipients == 'all' -%}
+      {{ integration_entities('mobile_app') | select('match', 'notify\\.') | list }}
+    {%- elif chosen_devices is string -%}
+      {{ [chosen_devices] }}
+    {%- else -%}
+      {{ chosen_devices | list }}
+    {%- endif -%}
+  targets: >-
+    {{ states.notify
+       | selectattr('entity_id', 'in', candidates)
+       | rejectattr('state', 'eq', 'unavailable')
+       | map(attribute='entity_id')
+       | list }}
+  skipped: "{{ candidates | reject('in', targets) | list }}"
+
+actions:
+  - if:
+      - condition: template
+        value_template: "{{ skipped | length > 0 and recipients == 'selected' }}"
+    then:
+      - action: system_log.write
+        data:
+          level: warning
+          logger: blueprints.apple_tv_app_manager.notifications
+          message: >-
+            Not sending "{{ notification.title | regex_replace('\\s+', ' ') }}"
+            to {{ skipped | join(', ') }}: unavailable or no longer a notify
+            entity. Check the devices chosen in the automation.
+  - if:
+      - condition: template
+        value_template: "{{ targets | length == 0 }}"
+    then:
+      - action: system_log.write
+        data:
+          level: warning
+          logger: blueprints.apple_tv_app_manager.notifications
+          message: >-
+            Couldn't send "{{ notification.title | regex_replace('\\s+', ' ') }}":
+            {{ 'no devices are chosen in the automation'
+            if recipients == 'selected' and candidates | length == 0
+            else 'none of the Companion App devices can receive notifications right now' }}.
+      - stop: No Companion App device to notify
+  - repeat:
+      for_each: "{{ targets }}"
+      sequence:
+        - action: notify.send_message
+          continue_on_error: true
+          target:
+            entity_id: "{{ repeat.item }}"
+          data: "{{ notification }}"

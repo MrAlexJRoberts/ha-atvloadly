@@ -37,6 +37,8 @@ gh pr merge --merge --delete-branch
 
 Any change to what runs in the app (everything under `atvloadly/` except `DOCS.md`, `README.md`, `CHANGELOG.md` and the images) needs a new version: run `python3 scripts/repo_tool.py bump-version patch` and add a `## X.Y.Z — date` entry at the top of `atvloadly/CHANGELOG.md`. CI's `check-release` step fails without them. Documentation-only changes need no version.
 
+The notifications blueprint (`blueprints/`) isn't part of the app either. People import it from `main`, so a change reaches them as soon as it's merged, with no version and no image. Home Assistant doesn't update an imported blueprint by itself: people pick up a change with **Re-import blueprint** on the Blueprints tab, which reads the blueprint's `source_url`. CI's `Blueprint` jobs run it in real Home Assistant installs: 2026.4.4, which must refuse it, 2026.5.0, the first version it supports, and a recent release. Raise the recent one in `.github/workflows/blueprint.yml` now and then. They also test the setup guide's notification section in a browser.
+
 If you edit `README.md`, run `python3 scripts/repo_tool.py sync-docs`: the setup guide in `docs/index.html` carries a copy of it, and the unit tests fail when the copy is out of date.
 
 ## Vulnerability scans
@@ -84,6 +86,8 @@ python3 scripts/repo_tool.py bump-version patch                 # for wrapper-on
 python3 scripts/repo_tool.py check-release                      # the version check CI runs (needs the git tags)
 python3 scripts/repo_tool.py sync-docs                          # copy README.md into docs/index.html
 sudo bash tests/unit/run-tests.sh                               # offline tests (Linux, needs nginx and shellcheck)
+<ha-venv>/bin/python tests/blueprint/ha_check.py                # the blueprint in a real Home Assistant (Python 3.14 venv with homeassistant installed)
+<playwright-python> tests/blueprint/page_check.py               # the setup guide's notification section in Chromium
 docker build -t atv:test atvloadly && bash tests/integration/run-integration.sh atv:test   # needs Docker 28+
 bash scripts/scan-image.sh atv:test linux/amd64 amd64 ./scan   # needs trivy; report in ./scan
 scripts/package-local.sh                                        # tarball for /addons/local (Linux or macOS)

@@ -1,0 +1,63 @@
+name: Blueprint
+
+# The notifications blueprint in a real Home Assistant, and the setup guide's
+# notification tools in a browser. Called by CI. Nothing here is part of the
+# app image.
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  home-assistant:
+    name: Home Assistant ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # 2026.4.4 refuses the blueprint, so it runs the manual automation
+        # from DOCS.md instead. 2026.5.0 is the first version the blueprint
+        # supports. The last is a recent release: raise it now and then.
+        version: ['2026.4.4', '2026.5.0', '2026.12.3']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+
+      - name: Install Home Assistant
+        env:
+          HA_VERSION: ${{ matrix.version }}
+        run: |
+          python -m venv "$RUNNER_TEMP/ha"
+          "$RUNNER_TEMP/ha/bin/pip" install --quiet "homeassistant==$HA_VERSION"
+
+      # Starts Home Assistant in a temporary folder with fake Companion App
+      # devices, imports the blueprint and sends webhooks the way atvloadly
+      # does.
+      - name: Test the blueprint
+        run: '"$RUNNER_TEMP/ha/bin/python" tests/blueprint/ha_check.py'
+
+  page:
+    name: Setup guide
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Playwright
+        env:
+          PLAYWRIGHT_VERSION: 1.63.0
+        run: |
+          python3 -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/pip" install --quiet "playwright==$PLAYWRIGHT_VERSION"
+          "$RUNNER_TEMP/browser/bin/python" -m playwright install --with-deps chromium
+
+      - name: Test the notification section
+        run: '"$RUNNER_TEMP/browser/bin/python" tests/blueprint/page_check.py'
