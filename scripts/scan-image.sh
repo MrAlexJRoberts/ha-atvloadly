@@ -11,10 +11,12 @@
 #   scan-<arch>.md                the summary, also added to the CI run summary
 #   scan-<arch>.json              counts, for the release notes
 #
-# This script only reports, and exits 0 whatever it finds; the release gate
+# This script reports, and exits 0 whatever it finds; the release gate
 # (trivy_report.py gate on scan-<arch>.json) decides. A scanner problem (for
-# example the vulnerability database could not be downloaded) is reported as
-# an error annotation and in the summary, and the gate fails on it.
+# example the vulnerability database could not be downloaded), or a report
+# or SBOM that is incomplete or of another image, is reported as an error
+# annotation and in the summary, and the gate fails on it. It exits 1 only if
+# the summary itself cannot be written.
 set -uo pipefail
 
 REF="${1:?usage: scan-image.sh <image-ref> <platform> <arch> <out-dir>}"
@@ -50,12 +52,14 @@ if ! docker buildx imagetools inspect "ghcr.io/bitxeno/atvloadly@$UPSTREAM_DIGES
   rm -f "$OUT/upstream-image-$ARCH.json"
 fi
 
+status=0
 python3 -I "$ROOT/scripts/trivy_report.py" summary \
-  --report "$OUT/vulnerabilities-$ARCH.json" --upstream-config "$OUT/upstream-image-$ARCH.json" \
+  --report "$OUT/vulnerabilities-$ARCH.json" --sbom "$OUT/sbom-$ARCH.cdx.json" \
+  --upstream-config "$OUT/upstream-image-$ARCH.json" \
   --platform "$PLATFORM" --arch "$ARCH" --image "$REF" --upstream-tag "$UPSTREAM_TAG" \
   --errors "$ERRORS" --markdown "$OUT/scan-$ARCH.md" --counts "$OUT/scan-$ARCH.json" \
-  || echo "::error title=Vulnerability scan ($ARCH)::could not write the scan summary"
+  || { echo "::error title=Vulnerability scan ($ARCH)::could not write the scan summary"; status=1; }
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" && -f "$OUT/scan-$ARCH.md" ]]; then
   cat "$OUT/scan-$ARCH.md" >> "$GITHUB_STEP_SUMMARY"
 fi
-exit 0
+exit "$status"

@@ -141,18 +141,26 @@ printf 'changed' >> "$WORK/mig/sv/apps/data/new_atvloadly/options.json"
 check "migration: an app started during the copy stops it before the swap" mig_started_meanwhile
 
 echo "== Vulnerability scan script (stub trivy and docker)"
-# Stand-ins write a one-finding report, an SBOM and the upstream image's
-# layers; TRIVY_FAIL makes the scanner fail as a real outage would.
+# Stand-ins write a one-finding report and an SBOM of the image scanned, and
+# the upstream image's layers. TRIVY_FAIL makes the scanner fail as a real
+# outage would; TRIVY_EMPTY makes it write {} as its report; SBOM_OF names
+# another image in the SBOM.
 mkdir -p "$WORK/scan/bin"
 cat > "$WORK/scan/bin/trivy" <<'STUB'
 #!/usr/bin/env bash
 [[ -z "${TRIVY_FAIL:-}" ]] || { echo "FATAL failed to download vulnerability DB" >&2; exit 1; }
-out="" fmt=""
-while [[ $# -gt 0 ]]; do case "$1" in --output) out="$2"; shift 2 ;; --format) fmt="$2"; shift 2 ;; *) shift ;; esac; done
-if [[ "$fmt" == cyclonedx ]]; then echo '{"bomFormat":"CycloneDX","components":[]}' > "$out"; exit 0; fi
-cat > "$out" <<'JSON'
-{"SchemaVersion":2,"Trivy":{"Version":"0.77.0"},"CreatedAt":"2026-12-17T10:00:00Z","Results":[{"Target":"img (debian 12)","Class":"os-pkgs","Type":"debian","Vulnerabilities":[{"VulnerabilityID":"CVE-0000-0009","PkgName":"curl","InstalledVersion":"1","FixedVersion":"2","Severity":"HIGH","Layer":{"DiffID":"sha256:app"}}]}]}
-JSON
+out="" fmt="" ref=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in --output) out="$2"; shift 2 ;; --format) fmt="$2"; shift 2 ;; --*) [[ "$1" == --quiet ]] && shift || shift 2 ;; *) ref="$1"; shift ;; esac
+done
+if [[ "$fmt" == cyclonedx ]]; then
+  printf '{"bomFormat":"CycloneDX","metadata":{"component":{"type":"container","name":"%s"}},"components":[]}\n' "${SBOM_OF:-$ref}" > "$out"
+  exit 0
+fi
+[[ -z "${TRIVY_EMPTY:-}" ]] || { echo '{}' > "$out"; exit 0; }
+printf '%s' '{"SchemaVersion":2,"Trivy":{"Version":"0.77.0"},"CreatedAt":"2026-12-17T10:00:00Z",' > "$out"
+printf '"ArtifactName":"%s","ArtifactType":"container_image",' "$ref" >> "$out"
+printf '%s\n' '"Metadata":{"DiffIDs":["sha256:base","sha256:app"],"ImageConfig":{"architecture":"amd64"}},"Results":[{"Target":"img (debian 12)","Class":"os-pkgs","Type":"debian","Vulnerabilities":[{"VulnerabilityID":"CVE-0000-0009","PkgName":"curl","InstalledVersion":"1","FixedVersion":"2","Severity":"HIGH","Layer":{"DiffID":"sha256:app"}}]}]}' >> "$out"
 STUB
 printf '#!/usr/bin/env bash\necho %s\n' "'{\"linux/amd64\":{\"rootfs\":{\"diff_ids\":[\"sha256:base\"]}}}'" > "$WORK/scan/bin/docker"
 chmod +x "$WORK/scan/bin/trivy" "$WORK/scan/bin/docker"
@@ -165,8 +173,22 @@ scan_down() {
   TRIVY_FAIL=1 GITHUB_ACTIONS=true scan down > "$WORK/scan/down.out" && grep -q '::error title=Vulnerability scan (amd64)::vulnerability scan failed' "$WORK/scan/down.out" \
     && grep -q 'Scanner problem' "$WORK/scan/summary-down.md"
 }
+gate() { python3 -I "$ROOT/scripts/trivy_report.py" gate "$WORK/scan/$1/scan-amd64.json" --exceptions "$ROOT/.github/scan-exceptions.json"; }
+gate_fails() { ! gate "$1"; }
 check "scan: report, SBOM and origin summary from the scanner's output" scan_ok
+check "scan: the gate fails on the fixable high finding the app adds" gate_fails ok
+gate_allowed() {
+  printf '[{"id":"CVE-0000-0009","package":"curl","expires":"2099-01-01","reason":"test"}]' > "$WORK/scan/allow.json"
+  python3 -I "$ROOT/scripts/trivy_report.py" gate "$WORK/scan/ok/scan-amd64.json" --exceptions "$WORK/scan/allow.json"
+}
+check "scan: the same complete report passes with an exact exception (control)" gate_allowed
 check "scan: a scanner failure is reported as an error but does not fail the step" scan_down
+check "scan: the gate fails when the scanner failed" gate_fails down
+scan_empty() { TRIVY_EMPTY=1 scan empty >/dev/null && grep -q 'not a clean result\|Scanner problem' "$WORK/scan/summary-empty.md" && ! grep -q 'No known vulnerabilities' "$WORK/scan/summary-empty.md"; }
+check "scan: an empty report is an incomplete scan, never zero findings" scan_empty
+check "scan: the gate fails on an empty report" gate_fails empty
+scan_other_sbom() { SBOM_OF=other:image scan sbom >/dev/null && grep -q "the SBOM is of 'other:image'" "$WORK/scan/summary-sbom.md"; }
+check "scan: an SBOM of another image is reported" scan_other_sbom
 
 echo "== Upstream entrypoint contract"
 EP_CHECK="$ADDON/check-upstream-entrypoint.sh"

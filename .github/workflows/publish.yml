@@ -273,14 +273,22 @@ jobs:
           {
             python3 -I scripts/repo_tool.py changelog-section "$VERSION"
             echo
-            python3 -I scripts/repo_tool.py release-images --image "$IMAGE_TEMPLATE" --version "$VERSION" --scans scan
+            python3 -I scripts/repo_tool.py release-images --image "$IMAGE_TEMPLATE" --version "$VERSION" --scans scan --commit "$GITHUB_SHA"
             echo
             python3 -I scripts/trivy_report.py release-notes scan/scan-*.json
             echo
             python3 -I scripts/upstream_source.py release-notes upstream-source/upstream-source.json
           } > notes.md
+          # The image reports and SBOMs are required (release-images has checked
+          # them). The upstream source reports are attached when they exist.
           assets=()
-          for f in scan/sbom-*.cdx.json scan/vulnerabilities-*.json; do
-            [[ -f "$f" ]] && assets+=("$f")
+          for arch in amd64 aarch64; do
+            assets+=("scan/vulnerabilities-$arch.json" "scan/sbom-$arch.cdx.json")
+          done
+          for f in npm-audit npm-audit-prod govulncheck upstream-source; do
+            if [[ -f "upstream-source/$f.json" ]]; then
+              cp "upstream-source/$f.json" "upstream-source-$f.json"
+              assets+=("upstream-source-$f.json")
+            fi
           done
           gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --notes-file notes.md "${assets[@]}"

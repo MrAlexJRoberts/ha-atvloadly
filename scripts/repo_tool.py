@@ -33,10 +33,11 @@
       Print the digest REF points at, or "missing" if the registry says it
       does not exist. Any other failure (login, rate limit, network) exits 1,
       so it is never mistaken for a missing tag.
-  repo_tool.py release-images --image IMAGE-WITH-{arch} --version X.Y.Z --scans DIR
-      Check that each architecture's scan summary in DIR is of the exact
-      digest its version tag points at, and print the release notes section
-      listing those digests.
+  repo_tool.py release-images --image IMAGE-WITH-{arch} --version X.Y.Z --scans DIR [--commit SHA]
+      Check that each architecture's scan summary, full report and SBOM in DIR
+      are complete and of the exact digest its version tag points at, and that
+      the image carries this version's label; print the release notes section
+      listing the digests and the commit each image says it was built from.
   repo_tool.py upstream-branch --tag vX.Y.Z --digest sha256:<64 hex>
   repo_tool.py upstream-plan --tag vX.Y.Z --digest sha256:<64 hex> [--branch-pin TAG@DIGEST] [--prs JSON]
       The update branch for an upstream image, and what the daily upstream
@@ -366,27 +367,71 @@ def image_state(ref, run=subprocess.run):
     raise ToolError(f'cannot tell whether {ref} exists: {detail}')
 
 
-def release_images(image_template, version, scan_dir, run=subprocess.run):
-    """Check that each architecture's scan report is of the image its version
-    tag points at, and return the release notes section listing them.
-
-    The scan summaries (scan-<arch>.json from trivy_report.py) record the
-    exact reference scanned, <image>@<digest>."""
+def image_labels(ref, run=subprocess.run):
+    """The labels of a single-platform image, from its config."""
     import json
+    proc = run(['docker', 'buildx', 'imagetools', 'inspect', '--format', '{{json .Image}}', ref],
+               capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise ToolError(f'cannot read the config of {ref}: {" ".join((proc.stderr or "").split())[:200]}')
+    try:
+        config = json.loads(proc.stdout)
+    except ValueError:
+        raise ToolError(f'the config of {ref} is not JSON')
+    if not isinstance(config, dict) or 'config' not in config:
+        raise ToolError(f'{ref} is not a single-platform image')
+    return (config.get('config') or {}).get('Labels') or {}
+
+
+def release_images(image_template, version, scan_dir, commit='', run=subprocess.run):
+    """Check the evidence a release attaches against what it publishes, and
+    return the release notes section listing the images.
+
+    For each architecture: the version tag must exist and carry this version's
+    label; the scan summary (scan-<arch>.json from trivy_report.py) must be
+    complete and of exactly the digest the tag points at; and the full report
+    (vulnerabilities-<arch>.json) and SBOM (sbom-<arch>.cdx.json) must be
+    there and name that digest too."""
+    import json
+    scan_dir = pathlib.Path(scan_dir)
+
+    def load(name, what):
+        try:
+            return json.loads((scan_dir / name).read_text(encoding='utf-8'))
+        except (OSError, ValueError) as err:
+            raise ToolError(f'no usable {what} ({name}): {err}')
+
     lines = ['### Images', '', 'Each version tag points at exactly the image that was tested and scanned:', '']
     for arch in ARCHES:
         image = image_template.replace('{arch}', arch)
         digest = image_state(f'{image}:{version}', run)
         if digest is None:
             raise ToolError(f'{image}:{version} is not published')
-        path = pathlib.Path(scan_dir) / f'scan-{arch}.json'
-        try:
-            scanned = json.loads(path.read_text(encoding='utf-8')).get('image')
-        except (OSError, ValueError) as err:
-            raise ToolError(f'no scan summary for {arch} ({path}): {err}')
-        if scanned != f'{image}@{digest}':
+        ref = f'{image}@{digest}'
+        summary = load(f'scan-{arch}.json', f'scan summary for {arch}')
+        if not isinstance(summary, dict) or summary.get('image') != ref:
+            scanned = summary.get('image') if isinstance(summary, dict) else None
             raise ToolError(f'the {arch} scan is of {scanned}, but {image}:{version} is {digest}')
-        lines.append(f'- {arch}: `{image}@{digest}`')
+        if summary.get('complete') is not True:
+            raise ToolError(f'the {arch} scan is not complete')
+        report = load(f'vulnerabilities-{arch}.json', f'vulnerability report for {arch}')
+        if not isinstance(report, dict) or report.get('ArtifactName') != ref:
+            raise ToolError(f'the {arch} vulnerability report is not of {ref}')
+        bom = load(f'sbom-{arch}.cdx.json', f'SBOM for {arch}')
+        component = ((bom.get('metadata') or {}).get('component') or {}) if isinstance(bom, dict) else {}
+        if bom.get('bomFormat') != 'CycloneDX' or (component.get('name') != ref and digest not in json.dumps(component)):
+            raise ToolError(f'the {arch} SBOM is not of {ref}')
+        labels = image_labels(ref, run)
+        if labels.get('org.opencontainers.image.version') != version:
+            raise ToolError(f"{ref} is labelled version {labels.get('org.opencontainers.image.version')!r}, "
+                            f'not {version}')
+        revision = labels.get('org.opencontainers.image.revision', '')
+        note = ''
+        if commit and revision and revision != commit:
+            note = f' (built from {revision[:12]}, an earlier commit of this version, and tested again here)'
+        elif not revision:
+            note = ' (no revision label)'
+        lines.append(f"- {arch}: `{ref}`, built from commit {revision[:12] or 'unknown'}{note}")
     return '\n'.join(lines) + '\n'
 
 
@@ -464,6 +509,7 @@ def main(argv=None):
     ri.add_argument('--image', required=True)
     ri.add_argument('--version', required=True)
     ri.add_argument('--scans', required=True)
+    ri.add_argument('--commit', default='')
     u = sub.add_parser('upstream-plan')
     u.add_argument('--tag', required=True)
     u.add_argument('--digest', required=True)
@@ -500,7 +546,7 @@ def main(argv=None):
         elif args.cmd == 'image-state':
             print(image_state(args.ref) or 'missing')
         elif args.cmd == 'release-images':
-            sys.stdout.write(release_images(args.image, args.version, args.scans))
+            sys.stdout.write(release_images(args.image, args.version, args.scans, args.commit))
         elif args.cmd == 'upstream-branch':
             print(upstream_branch(args.tag, args.digest))
         elif args.cmd == 'upstream-plan':

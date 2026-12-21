@@ -205,6 +205,7 @@ jobs:
         run: bash scripts/scan-image.sh "$REF" "$PLATFORM" "$ARCH" "$RUNNER_TEMP/scan"
 
       - name: Keep the scan report and SBOM
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: scan-${{ inputs.arch }}
@@ -216,4 +217,5 @@ jobs:
       # (unless .github/scan-exceptions.json allows it until a date), or on a
       # scan problem. Findings inherited from upstream are reported only.
       - name: Release gate
+        if: always()
         run: python3 -I scripts/trivy_report.py gate "$RUNNER_TEMP/scan/scan-$ARCH.json" --exceptions .github/scan-exceptions.json

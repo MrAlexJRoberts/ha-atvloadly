@@ -272,12 +272,19 @@ class TestRegistryAndRelease(unittest.TestCase):
     PINNED = ('v0.9.3', 'sha256:' + 'a' * 64)
 
     @staticmethod
-    def docker(results):
-        """A stand-in for subprocess.run: results maps a ref to (code, stdout, stderr)."""
+    def docker(results, labels=None):
+        """A stand-in for subprocess.run: results maps a ref to (code, stdout, stderr) for a plain
+        inspect; labels maps a ref to the Labels its config inspect returns."""
         import subprocess
 
         def run(argv, capture_output, text):
-            code, out, err = results[argv[-1]]
+            ref = argv[-1]
+            if '--format' in argv:
+                if labels is None or ref not in labels:
+                    return subprocess.CompletedProcess(argv, 1, '', 'ERROR: not found')
+                return subprocess.CompletedProcess(argv, 0, json.dumps({'architecture': 'amd64',
+                                                                        'config': {'Labels': labels[ref]}}), '')
+            code, out, err = results[ref]
             return subprocess.CompletedProcess(argv, code, out, err)
         return run
 
@@ -302,40 +309,75 @@ class TestRegistryAndRelease(unittest.TestCase):
             with self.assertRaises(repo_tool.ToolError, msg=ref):
                 repo_tool.image_state(ref, run)
 
-    def write_scans(self, digests):
+    def evidence(self, digests, skip=(), report_of=None, sbom_of=None, complete=True):
+        """A scan folder as the release job downloads it."""
         d = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d)
         for arch, digest in digests.items():
-            (d / f'scan-{arch}.json').write_text(json.dumps({'arch': arch, 'image': f'ghcr.io/o/app-{arch}@{digest}'}))
+            ref = f'ghcr.io/o/app-{arch}@{digest}'
+            files = {
+                f'scan-{arch}.json': {'schema': 1, 'arch': arch, 'image': ref, 'complete': complete},
+                f'vulnerabilities-{arch}.json': {'SchemaVersion': 2, 'ArtifactName': (report_of or {}).get(arch, ref)},
+                f'sbom-{arch}.cdx.json': {'bomFormat': 'CycloneDX',
+                                          'metadata': {'component': {'name': (sbom_of or {}).get(arch, ref)}}},
+            }
+            for name, doc in files.items():
+                if name not in skip:
+                    (d / name).write_text(json.dumps(doc))
         return d
 
+    def release_run(self, version='1.0.0', revision='c' * 40):
+        tags = {'ghcr.io/o/app-amd64:1.0.0': self.inspect_ok(self.D1),
+                'ghcr.io/o/app-aarch64:1.0.0': self.inspect_ok(self.D2)}
+        labels = {f'ghcr.io/o/app-{a}@{d}': {'org.opencontainers.image.version': version,
+                                             'org.opencontainers.image.revision': revision}
+                  for a, d in (('amd64', self.D1), ('aarch64', self.D2))}
+        return self.docker(tags, labels)
+
     def test_release_images(self):
-        run = self.docker({'ghcr.io/o/app-amd64:1.0.0': self.inspect_ok(self.D1),
-                           'ghcr.io/o/app-aarch64:1.0.0': self.inspect_ok(self.D2)})
-        scans = self.write_scans({'amd64': self.D1, 'aarch64': self.D2})
-        notes = repo_tool.release_images('ghcr.io/o/app-{arch}', '1.0.0', scans, run)
-        self.assertIn(f'- amd64: `ghcr.io/o/app-amd64@{self.D1}`', notes)
+        notes = repo_tool.release_images('ghcr.io/o/app-{arch}', '1.0.0',
+                                         self.evidence({'amd64': self.D1, 'aarch64': self.D2}), 'c' * 40,
+                                         self.release_run())
+        self.assertIn(f'- amd64: `ghcr.io/o/app-amd64@{self.D1}`, built from commit cccccccccccc', notes)
         self.assertIn(f'- aarch64: `ghcr.io/o/app-aarch64@{self.D2}`', notes)
+        # A re-run that reuses an image built from an earlier commit says so.
+        notes = repo_tool.release_images('ghcr.io/o/app-{arch}', '1.0.0',
+                                         self.evidence({'amd64': self.D1, 'aarch64': self.D2}), 'd' * 40,
+                                         self.release_run())
+        self.assertIn('an earlier commit of this version', notes)
 
     def test_release_images_refuses_a_scan_of_another_build(self):
         # HA-04: a re-run rebuilt amd64, but the version tag kept the old digest.
-        run = self.docker({'ghcr.io/o/app-amd64:1.0.0': self.inspect_ok(self.D1),
-                           'ghcr.io/o/app-aarch64:1.0.0': self.inspect_ok(self.D2)})
-        scans = self.write_scans({'amd64': self.D2, 'aarch64': self.D2})
         with self.assertRaises(repo_tool.ToolError) as cm:
-            repo_tool.release_images('ghcr.io/o/app-{arch}', '1.0.0', scans, run)
+            repo_tool.release_images('ghcr.io/o/app-{arch}', '1.0.0', self.evidence({'amd64': self.D2, 'aarch64': self.D2}),
+                                     run=self.release_run())
         self.assertIn('the amd64 scan is of', str(cm.exception))
 
-    def test_release_images_needs_both_tags_and_scans(self):
+    def test_release_images_checks_the_attached_evidence(self):
+        # R-04: the full reports and SBOMs must be there and of the same digest.
+        both = {'amd64': self.D1, 'aarch64': self.D2}
+        cases = {
+            'missing report': self.evidence(both, skip={'vulnerabilities-aarch64.json'}),
+            'missing SBOM': self.evidence(both, skip={'sbom-amd64.cdx.json'}),
+            'missing summary': self.evidence(both, skip={'scan-aarch64.json'}),
+            'report of another image': self.evidence(both, report_of={'amd64': f'ghcr.io/o/app-amd64@{self.D2}'}),
+            'SBOM of another image': self.evidence(both, sbom_of={'aarch64': 'ghcr.io/o/other:latest'}),
+            'incomplete scan': self.evidence(both, complete=False),
+        }
+        for name, folder in cases.items():
+            with self.assertRaises(repo_tool.ToolError, msg=name):
+                repo_tool.release_images('ghcr.io/o/app-{arch}', '1.0.0', folder, run=self.release_run())
+        with self.assertRaises(repo_tool.ToolError) as cm:
+            repo_tool.release_images('ghcr.io/o/app-{arch}', '1.0.0', self.evidence(both),
+                                     run=self.release_run(version='0.9.9'))
+        self.assertIn("labelled version '0.9.9'", str(cm.exception))
+
+    def test_release_images_needs_both_tags(self):
         run = self.docker({'ghcr.io/o/app-amd64:1.0.0': self.inspect_ok(self.D1),
                            'ghcr.io/o/app-aarch64:1.0.0': (1, '', 'not found')})
-        scans = self.write_scans({'amd64': self.D1, 'aarch64': self.D2})
         with self.assertRaises(repo_tool.ToolError):
-            repo_tool.release_images('ghcr.io/o/app-{arch}', '1.0.0', scans, run)
-        run = self.docker({'ghcr.io/o/app-amd64:1.0.0': self.inspect_ok(self.D1),
-                           'ghcr.io/o/app-aarch64:1.0.0': self.inspect_ok(self.D2)})
-        with self.assertRaises(repo_tool.ToolError):
-            repo_tool.release_images('ghcr.io/o/app-{arch}', '1.0.0', self.write_scans({'amd64': self.D1}), run)
+            repo_tool.release_images('ghcr.io/o/app-{arch}', '1.0.0', self.evidence({'amd64': self.D1, 'aarch64': self.D2}),
+                                     run=run)
 
     def plan(self, tag, digest, branch_pin=None, prs=()):
         return repo_tool.plan_upstream_update(tag, digest, *self.PINNED, branch_pin, list(prs))
@@ -1133,7 +1175,7 @@ def trivy_vuln(vid, pkg, installed, severity, layer, fixed=''):
 TRIVY_REPORT = {
     'SchemaVersion': 2, 'Trivy': {'Version': '0.77.0'}, 'CreatedAt': '2026-12-17T10:00:00.123Z',
     'ArtifactName': 'atv-ci:amd64', 'ArtifactType': 'container_image',
-    'Metadata': {'DiffIDs': ['sha256:base1', 'sha256:base2', 'sha256:app1']},
+    'Metadata': {'DiffIDs': ['sha256:base1', 'sha256:base2', 'sha256:app1'], 'ImageConfig': {'architecture': 'amd64'}},
     'Results': [
         {'Target': 'atv-ci:amd64 (debian 12.11)', 'Class': 'os-pkgs', 'Type': 'debian', 'Vulnerabilities': [
             trivy_vuln('CVE-0000-0001', 'libssl3', '3.0.15-1', 'HIGH', 'sha256:base1', '3.0.16-1'),
@@ -1160,9 +1202,12 @@ class TestTrivyReport(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         (self.tmp / 'report.json').write_text(json.dumps(TRIVY_REPORT))
         (self.tmp / 'upstream.json').write_text(json.dumps(UPSTREAM_INDEX))
+        (self.tmp / 'sbom.json').write_text(json.dumps(
+            {'bomFormat': 'CycloneDX', 'metadata': {'component': {'type': 'container', 'name': 'atv-ci:amd64'}}}))
 
-    def summarise(self, report='report.json', upstream='upstream.json', errors=None):
-        args = ['summary', '--report', str(self.tmp / report), '--upstream-config', str(self.tmp / upstream),
+    def summarise(self, report='report.json', upstream='upstream.json', errors=None, sbom='sbom.json'):
+        args = ['summary', '--report', str(self.tmp / report), '--sbom', str(self.tmp / sbom),
+                '--upstream-config', str(self.tmp / upstream),
                 '--platform', 'linux/amd64', '--arch', 'amd64', '--image', 'atv-ci:amd64',
                 '--upstream-tag', 'v0.9.1', '--markdown', str(self.tmp / 'scan.md'),
                 '--counts', str(self.tmp / 'scan.json')]
@@ -1175,11 +1220,12 @@ class TestTrivyReport(unittest.TestCase):
         return json.loads((self.tmp / 'scan.json').read_text()), (self.tmp / 'scan.md').read_text()
 
     def test_upstream_layers_by_platform(self):
-        self.assertEqual(trivy_report.upstream_layers(UPSTREAM_INDEX, 'linux/amd64'), {'sha256:base1', 'sha256:base2'})
+        self.assertEqual(trivy_report.upstream_layers(UPSTREAM_INDEX, 'linux/amd64'), ['sha256:base1', 'sha256:base2'])
         self.assertEqual(trivy_report.upstream_layers({'linux/arm64/v8': UPSTREAM_INDEX['linux/arm64']}, 'linux/arm64'),
-                         {'sha256:armbase'})
+                         ['sha256:armbase'])
         self.assertEqual(trivy_report.upstream_layers(UPSTREAM_INDEX['linux/amd64'], 'linux/amd64'),
-                         {'sha256:base1', 'sha256:base2'})
+                         ['sha256:base1', 'sha256:base2'])
+        self.assertEqual(trivy_report.upstream_layers({'linux/amd64': {'rootfs': {'diff_ids': []}}}, 'linux/amd64'), [])
 
     def test_splits_by_origin_and_counts_fixes(self):
         data, md = self.summarise()
@@ -1256,6 +1302,84 @@ class TestTrivyReport(unittest.TestCase):
         self.assertEqual({g['id'] for g in data['gated']}, {'CVE-0000-0001', 'CVE-0000-0003'})
         self.assertEqual(self.run_gate(), 1)
 
+    def write_report(self, **changes):
+        report = json.loads(json.dumps(TRIVY_REPORT))
+        for key, value in changes.items():
+            if value is None:
+                report.pop(key, None)
+            else:
+                report[key] = value
+        (self.tmp / 'changed.json').write_text(json.dumps(report))
+        return 'changed.json'
+
+    def test_incomplete_reports_are_never_clean(self):
+        # R-02: {} used to read as "No known vulnerabilities" and pass the gate.
+        meta_other_arch = dict(TRIVY_REPORT['Metadata'], ImageConfig={'architecture': 'arm64'})
+        cases = {
+            'empty object': '{}',
+            'not an object': '[]',
+            'old schema': self.write_report(SchemaVersion=1),
+            'another image': self.write_report(ArtifactName='atv-ci:other'),
+            'no results': self.write_report(Results=None),
+            'no OS result': self.write_report(Results=[TRIVY_REPORT['Results'][1]]),
+            'other architecture': self.write_report(Metadata=meta_other_arch),
+            'no layers': self.write_report(Metadata={'ImageConfig': {'architecture': 'amd64'}}),
+        }
+        for name, content in cases.items():
+            if content.startswith(('{', '[')):
+                (self.tmp / 'case.json').write_text(content)
+                content = 'case.json'
+            data, md = self.summarise(report=content)
+            self.assertNotIn('counts', data, name)
+            self.assertIs(data['complete'], False, name)
+            self.assertTrue(data['errors'], name)
+            self.assertNotIn('No known vulnerabilities', md, name)
+            self.assertEqual(self.run_gate(), 1, name)
+
+    def test_a_valid_report_without_vulnerabilities_is_clean(self):
+        clean = [dict(r, Vulnerabilities=[]) if r['Class'] == 'os-pkgs' else dict(r, Vulnerabilities=[])
+                 for r in TRIVY_REPORT['Results']]
+        data, md = self.summarise(report=self.write_report(Results=clean))
+        self.assertIs(data['complete'], True)
+        self.assertEqual(data['errors'], [])
+        self.assertIn('No known vulnerabilities.', md)
+        self.assertEqual(self.run_gate(), 0)
+
+    def test_sbom_and_layers_must_match_the_image(self):
+        (self.tmp / 'other-sbom.json').write_text(json.dumps(
+            {'bomFormat': 'CycloneDX', 'metadata': {'component': {'name': 'atv-ci:other'}}}))
+        data, _ = self.summarise(sbom='other-sbom.json')
+        self.assertIn("the SBOM is of 'atv-ci:other', not 'atv-ci:amd64'", data['errors'])
+        data, _ = self.summarise(sbom='missing.json')
+        self.assertTrue(any(e.startswith('no usable SBOM') for e in data['errors']))
+        (self.tmp / 'other-upstream.json').write_text(json.dumps({'linux/amd64': {'rootfs': {'diff_ids': ['sha256:x']}}}))
+        data, _ = self.summarise(upstream='other-upstream.json')
+        self.assertIn('the image is not built on the pinned upstream image: its first layers differ', data['errors'])
+        self.assertEqual(self.run_gate(), 1)
+
+    def test_gate_needs_the_current_schema(self):
+        self.summarise()
+        data = json.loads((self.tmp / 'scan.json').read_text())
+        for broken in ({k: v for k, v in data.items() if k != 'schema'}, {**data, 'gated': None},
+                       {**data, 'counts': {}}, {**data, 'complete': False}, {**data, 'errors': 'none'}):
+            (self.tmp / 'scan.json').write_text(json.dumps(broken))
+            self.assertEqual(self.run_gate([{'id': 'CVE-0000-0003', 'package': 'curl', 'expires': '2099-01-01',
+                                             'reason': 'r'}]), 1, broken)
+
+    def test_exceptions_match_exactly(self):
+        # R-03: an exception for "cur" (or "curl-extra") must not cover curl.
+        self.summarise()
+        base = {'id': 'CVE-0000-0003', 'expires': '2027-01-31', 'reason': 'waiting for a package'}
+        for package in ('cur', 'curl-extra', 'Curl'):
+            self.assertEqual(self.run_gate([dict(base, package=package)]), 1, package)
+        self.assertEqual(self.run_gate([dict(base, package='curl', arch='aarch64')]), 1)
+        self.assertEqual(self.run_gate([dict(base, package='curl', target='usr/bin/x')]), 1)
+        self.assertEqual(self.run_gate([dict(base, package='curl', arch='amd64', target='')]), 0)
+        self.assertEqual(self.run_gate([dict(base, id='CVE-0000-0009', package='curl'), dict(base, package='curl')]), 0)
+        self.assertEqual(self.run_gate([dict(base, package='curl', reason=' ')]), 1)
+        self.assertEqual(self.run_gate([dict(base, package='curl', pakage='typo')]), 1)
+        self.assertEqual(self.run_gate([dict(base, package='curl', expires='31/01/2027')]), 1)
+
     def test_repository_exceptions_file_is_valid(self):
         self.assertIsInstance(trivy_report.load_exceptions(ROOT / '.github' / 'scan-exceptions.json'), list)
 
@@ -1268,7 +1392,7 @@ class TestTrivyReport(unittest.TestCase):
         notes = out.getvalue()
         self.assertIn('- **amd64**: added by this app: 1 critical, 0 high, 2 in all; inherited from upstream: '
                       '0 critical, 1 high, 3 in all (2 with a fix available).', notes)
-        self.assertIn('- **aarch64**: not scanned (DB download timed out)', notes)
+        self.assertIn('- **aarch64**: scan incomplete, no counts given (DB download timed out)', notes)
 
 
 NPM_AUDIT = {
@@ -1279,7 +1403,8 @@ NPM_AUDIT = {
         'i18next': {'name': 'i18next', 'severity': 'moderate', 'isDirect': True, 'range': '<26.3.4',
                     'fixAvailable': {'name': 'i18next', 'version': '26.3.4', 'isSemVerMajor': True}},
     },
-    'metadata': {'vulnerabilities': {'info': 0, 'low': 0, 'moderate': 1, 'high': 2, 'critical': 0, 'total': 3}},
+    'metadata': {'vulnerabilities': {'info': 0, 'low': 0, 'moderate': 1, 'high': 2, 'critical': 0, 'total': 3},
+                 'dependencies': {'prod': 80, 'dev': 128, 'optional': 22, 'peer': 0, 'peerOptional': 0, 'total': 207}},
 }
 
 # govulncheck -format json: a stream of pretty-printed JSON objects. One
@@ -1287,8 +1412,11 @@ NPM_AUDIT = {
 # one only at package level, one only at module level, and one in the
 # standard library, which the report leaves to the image scan.
 GOVULNCHECK = '\n'.join(json.dumps(m, indent=2) for m in [
-    {'config': {'protocol_version': 'v1.0.0', 'scanner_name': 'govulncheck', 'scan_level': 'symbol'}},
+    {'config': {'protocol_version': 'v1.0.0', 'scanner_name': 'govulncheck', 'scanner_version': 'v1.11.0',
+                'db': 'https://vuln.go.dev', 'db_last_modified': '2026-12-20T18:00:00Z', 'scan_level': 'symbol'}},
     {'progress': {'message': 'Scanning your code and 412 packages across 63 dependent modules for known vulnerabilities...'}},
+    {'SBOM': {'go_version': 'go1.27.5', 'roots': ['github.com/bitxeno/atvloadly'],
+              'modules': [{'path': 'github.com/bitxeno/atvloadly'}, {'path': 'github.com/valyala/fasthttp', 'version': 'v1.55.0'}]}},
     {'osv': {'id': 'GO-2026-0001', 'summary': 'called one'}},
     {'osv': {'id': 'GO-2026-4950', 'summary': 'fasthttp issue'}},
     {'osv': {'id': 'GO-2026-0003', 'summary': 'module only'}},
@@ -1309,14 +1437,27 @@ GOVULNCHECK = '\n'.join(json.dumps(m, indent=2) for m in [
 ])
 
 
+COMMIT = 'cc587dbe87fb10d504192b4b02224c6cee5335d8'
+
+
+def image_index(amd64_rev=COMMIT, arm64_rev=COMMIT):
+    """`docker buildx imagetools inspect --format '{{json .Image}}'` of a two-platform index."""
+    def config(arch, rev):
+        labels = {} if rev is None else {'org.opencontainers.image.revision': rev}
+        return {'architecture': arch, 'os': 'linux', 'config': {'Labels': labels}}
+    return {'linux/amd64': config('amd64', amd64_rev), 'linux/arm64': config('arm64', arm64_rev)}
+
+
 class TestUpstreamSource(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
 
-    def summarise(self, npm=NPM_AUDIT, go=GOVULNCHECK, errors=None):
-        args = ['summary', '--tag', 'v0.9.3', '--commit', 'cc587db', '--markdown', str(self.tmp / 'out.md'),
-                '--counts', str(self.tmp / 'out.json')]
+    def summarise(self, npm=NPM_AUDIT, go=GOVULNCHECK, errors=None, index=None, commit=COMMIT):
+        args = ['summary', '--tag', 'v0.9.3', '--commit', commit, '--image', 'ghcr.io/bitxeno/atvloadly@sha256:x',
+                '--markdown', str(self.tmp / 'out.md'), '--counts', str(self.tmp / 'out.json')]
+        (self.tmp / 'index.json').write_text(json.dumps(image_index() if index is None else index))
+        args += ['--image-config', str(self.tmp / 'index.json')]
         if npm is not None:
             (self.tmp / 'npm.json').write_text(json.dumps(npm) if isinstance(npm, dict) else npm)
             args += ['--npm', str(self.tmp / 'npm.json'), '--npm-prod', str(self.tmp / 'npm.json')]
@@ -1332,44 +1473,88 @@ class TestUpstreamSource(unittest.TestCase):
 
     def test_levels_and_stdlib(self):
         data, md = self.summarise()
+        self.assertIs(data['complete'], True, data['errors'])
         self.assertEqual([(e['id'], e['level']) for e in data['go']],
                          [('GO-2026-0001', 'called'), ('GO-2026-4950', 'imported'), ('GO-2026-0003', 'required')])
         self.assertNotIn('GO-2026-0004', md)
         self.assertIn('1 called, 1 imported but not called, 1 required only', md)
+        self.assertIn('govulncheck v1.11.0 with go1.27.5, database 2026-12-20, 2 modules', md)
         self.assertIn('| GO-2026-4950 | github.com/valyala/fasthttp | v1.55.0 | v1.70.0 | imported |', md)
 
-    def test_npm_counts_and_runtime_packages(self):
+    def test_npm_counts_and_non_dev_packages(self):
         data, md = self.summarise()
         self.assertEqual((data['npm']['high'], data['npm']['moderate'], data['npm']['total']), (2, 1, 3))
+        self.assertIn('| Package (non-dev lockfile entry) |', md)
         self.assertIn('| axios | high | yes | 1.0.0 - 1.19.0 | yes |', md)
         self.assertNotIn('| i18next |', md)  # moderate: counted, not listed
 
-    def test_problems_are_not_a_clean_result(self):
-        data, md = self.summarise(npm='{"error": {"code": "ENOLOCK"}}', go='not json',
-                                  errors='could not fetch upstream atvloadly v0.9.3: timeout\n')
-        self.assertNotIn('npm', data)
-        self.assertNotIn('go', data)
-        self.assertEqual(len(data['errors']), 4)
-        self.assertIn('**Scan problem:** could not fetch upstream', md)
-        with redirect_stdout(io.StringIO()) as out:
-            upstream_source.main(['release-notes', str(self.tmp / 'out.json')])
-        self.assertIn('Scan problem: npm audit output unusable', out.getvalue())
+    def test_incomplete_npm_reports_are_not_clean(self):
+        # R-02: {"auditReportVersion": 2} alone used to read as zero findings.
+        no_deps = json.loads(json.dumps(NPM_AUDIT))
+        no_deps['metadata']['dependencies'] = {'total': 0}
+        short_map = json.loads(json.dumps(NPM_AUDIT))
+        del short_map['vulnerabilities']['nanoid']
+        wrong_sev = json.loads(json.dumps(NPM_AUDIT))
+        wrong_sev['vulnerabilities']['nanoid']['severity'] = 'moderate'
+        for name, npm in (('bare', {'auditReportVersion': 2}), ('no deps', no_deps), ('short map', short_map),
+                          ('severities disagree', wrong_sev), ('error object', '{"error": {"code": "ENOLOCK"}}')):
+            data, md = self.summarise(npm=npm)
+            self.assertNotIn('npm', data, name)
+            self.assertIs(data['complete'], False, name)
+            self.assertIn('npm audit output unusable', md, name)
+            self.assertIn('This report is incomplete', md, name)
 
-    def test_provenance(self):
-        self.assertIn('no revision label', upstream_source.provenance('cc587db0123', ''))
-        self.assertIn('the commit the pinned image says', upstream_source.provenance('cc587db0123', 'cc587db0123'))
-        self.assertIn('may not describe the image', upstream_source.provenance('cc587db0123', 'abcdef01234'))
-        self.assertIn('could not be fetched', upstream_source.provenance('', 'abc'))
-        self.assertIn('labels could not be read', upstream_source.provenance('cc587db0123', '?'))
+    def test_incomplete_govulncheck_streams_are_not_clean(self):
+        # R-02: a config-only stream used to read as zero findings.
+        config_only = json.dumps({'config': {'protocol_version': 'v1.0.0', 'scanner_name': 'govulncheck',
+                                             'scan_level': 'symbol'}})
+        module_level = GOVULNCHECK.replace('"scan_level": "symbol"', '"scan_level": "module"')
+        no_sbom = '\n'.join(json.dumps(m) for m in upstream_source.json_stream(GOVULNCHECK) if 'SBOM' not in m)
+        for name, go in (('config only', config_only), ('module level', module_level), ('no SBOM', no_sbom),
+                         ('not JSON', 'not json'), ('empty', '')):
+            data, md = self.summarise(go=go)
+            self.assertNotIn('go', data, name)
+            self.assertIs(data['complete'], False, name)
+            self.assertIn('govulncheck output unusable', md, name)
+
+    def test_missing_scans_are_not_clean(self):
+        data, md = self.summarise(npm=None, go=None)
+        self.assertEqual(data['errors'], ['npm audit (all) did not run', 'npm audit (without dev dependencies) did not run',
+                                          'govulncheck did not run'])
+        self.assertNotIn('Web frontend', md)
+        self.assertNotIn('Go modules', md)
+
+    def test_provenance_per_platform(self):
+        # R-04: each platform's label separately, full commits, never a short prefix.
+        p = upstream_source.provenance(COMMIT, upstream_source.image_labels(image_index()))
+        self.assertEqual(set(p.values()), {'label claims cc587dbe87fb, the scanned commit'})
+        p = upstream_source.provenance(COMMIT, upstream_source.image_labels(image_index(arm64_rev='a' * 40)))
+        self.assertEqual(p['linux/amd64'], 'label claims cc587dbe87fb, the scanned commit')
+        self.assertEqual(p['linux/arm64'], 'label claims aaaaaaaaaaaa, NOT the scanned commit')
+        p = upstream_source.provenance(COMMIT, upstream_source.image_labels(image_index(amd64_rev=None, arm64_rev='c')))
+        self.assertEqual(p['linux/amd64'], 'no revision label')
+        self.assertEqual(p['linux/arm64'], "label 'c' is too short to compare")
+        p = upstream_source.provenance(COMMIT, upstream_source.image_labels(image_index(arm64_rev=COMMIT[:12])))
+        self.assertEqual(p['linux/arm64'], 'label claims cc587dbe87fb, the scanned commit')
+        self.assertEqual(set(upstream_source.provenance(COMMIT, None).values()), {'labels could not be read'})
+        self.assertEqual(upstream_source.provenance(COMMIT, {'linux/amd64': COMMIT})['linux/arm64'],
+                         'not in the pinned image')
+        data, md = self.summarise(commit='cc587db')
+        self.assertIn("the scanned commit 'cc587db' is not a full commit id", data['errors'])
 
     def test_release_notes(self):
         self.summarise()
         with redirect_stdout(io.StringIO()) as out:
             upstream_source.main(['release-notes', str(self.tmp / 'out.json')])
         notes = out.getvalue()
-        self.assertIn('no revision label', notes)
+        self.assertNotIn('Incomplete', notes)
         self.assertIn('2 high, 1 moderate entries', notes)
         self.assertIn('1 called (GO-2026-0001), 1 imported but not called, 1 required only', notes)
+        self.assertIn('linux/arm64: label claims cc587dbe87fb, the scanned commit', notes)
+        self.summarise(go=None)
+        with redirect_stdout(io.StringIO()) as out:
+            upstream_source.main(['release-notes', str(self.tmp / 'out.json')])
+        self.assertIn('**Incomplete:** govulncheck did not run', out.getvalue())
         with redirect_stdout(io.StringIO()) as out:
             upstream_source.main(['release-notes', str(self.tmp / 'missing.json')])
         self.assertIn('Not scanned', out.getvalue())
