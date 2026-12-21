@@ -265,6 +265,112 @@ class TestSyncDocs(RepoCopy):
         self.assertFalse(repo_tool.sync_docs(self.tmp, check=True))
 
 
+class TestRegistryAndRelease(unittest.TestCase):
+    """repo_tool's registry lookup, release check and upstream update plan."""
+    D1, D2 = 'sha256:' + '1' * 64, 'sha256:' + '2' * 64
+    PINNED = ('v0.9.3', 'sha256:' + 'a' * 64)
+
+    @staticmethod
+    def docker(results):
+        """A stand-in for subprocess.run: results maps a ref to (code, stdout, stderr)."""
+        import subprocess
+
+        def run(argv, capture_output, text):
+            code, out, err = results[argv[-1]]
+            return subprocess.CompletedProcess(argv, code, out, err)
+        return run
+
+    def inspect_ok(self, digest):
+        return (0, f'Name:      x\nMediaType: application/vnd.oci.image.manifest.v1+json\nDigest:    {digest}\n', '')
+
+    def test_image_state(self):
+        run = self.docker({
+            'img:1': self.inspect_ok(self.D1),
+            'img:missing': (1, '', 'ERROR: ghcr.io/o/img:missing: not found'),
+            'img:unknown': (1, '', 'ERROR: failed to resolve: MANIFEST_UNKNOWN: manifest unknown'),
+            'img:denied': (1, '', 'ERROR: unexpected status from HEAD request: 403 Forbidden: denied'),
+            'img:network': (1, '', 'ERROR: dial tcp: lookup ghcr.io: i/o timeout'),
+            'img:nodigest': (0, 'Name: x\n', ''),
+        })
+        self.assertEqual(repo_tool.image_state('img:1', run), self.D1)
+        self.assertIsNone(repo_tool.image_state('img:missing', run))
+        self.assertIsNone(repo_tool.image_state('img:unknown', run))
+        # Anything else must never read as "missing", or a published tag
+        # could be overwritten.
+        for ref in ('img:denied', 'img:network', 'img:nodigest'):
+            with self.assertRaises(repo_tool.ToolError, msg=ref):
+                repo_tool.image_state(ref, run)
+
+    def write_scans(self, digests):
+        d = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        for arch, digest in digests.items():
+            (d / f'scan-{arch}.json').write_text(json.dumps({'arch': arch, 'image': f'ghcr.io/o/app-{arch}@{digest}'}))
+        return d
+
+    def test_release_images(self):
+        run = self.docker({'ghcr.io/o/app-amd64:1.0.0': self.inspect_ok(self.D1),
+                           'ghcr.io/o/app-aarch64:1.0.0': self.inspect_ok(self.D2)})
+        scans = self.write_scans({'amd64': self.D1, 'aarch64': self.D2})
+        notes = repo_tool.release_images('ghcr.io/o/app-{arch}', '1.0.0', scans, run)
+        self.assertIn(f'- amd64: `ghcr.io/o/app-amd64@{self.D1}`', notes)
+        self.assertIn(f'- aarch64: `ghcr.io/o/app-aarch64@{self.D2}`', notes)
+
+    def test_release_images_refuses_a_scan_of_another_build(self):
+        # HA-04: a re-run rebuilt amd64, but the version tag kept the old digest.
+        run = self.docker({'ghcr.io/o/app-amd64:1.0.0': self.inspect_ok(self.D1),
+                           'ghcr.io/o/app-aarch64:1.0.0': self.inspect_ok(self.D2)})
+        scans = self.write_scans({'amd64': self.D2, 'aarch64': self.D2})
+        with self.assertRaises(repo_tool.ToolError) as cm:
+            repo_tool.release_images('ghcr.io/o/app-{arch}', '1.0.0', scans, run)
+        self.assertIn('the amd64 scan is of', str(cm.exception))
+
+    def test_release_images_needs_both_tags_and_scans(self):
+        run = self.docker({'ghcr.io/o/app-amd64:1.0.0': self.inspect_ok(self.D1),
+                           'ghcr.io/o/app-aarch64:1.0.0': (1, '', 'not found')})
+        scans = self.write_scans({'amd64': self.D1, 'aarch64': self.D2})
+        with self.assertRaises(repo_tool.ToolError):
+            repo_tool.release_images('ghcr.io/o/app-{arch}', '1.0.0', scans, run)
+        run = self.docker({'ghcr.io/o/app-amd64:1.0.0': self.inspect_ok(self.D1),
+                           'ghcr.io/o/app-aarch64:1.0.0': self.inspect_ok(self.D2)})
+        with self.assertRaises(repo_tool.ToolError):
+            repo_tool.release_images('ghcr.io/o/app-{arch}', '1.0.0', self.write_scans({'amd64': self.D1}), run)
+
+    def plan(self, tag, digest, branch_pin=None, prs=()):
+        return repo_tool.plan_upstream_update(tag, digest, *self.PINNED, branch_pin, list(prs))
+
+    def test_upstream_plan(self):
+        new = ('v0.9.4', self.D1)
+        pin = 'v0.9.4@' + self.D1
+        self.assertEqual(self.plan(*self.PINNED)[0], 'none')
+        self.assertEqual(self.plan(*new)[0], 'create')
+        # A pushed branch whose pull request was never opened (HA-09).
+        self.assertEqual(self.plan(*new, branch_pin=pin)[0], 'open-pr')
+        self.assertEqual(self.plan(*new, branch_pin=pin, prs=[{'number': 7, 'state': 'OPEN'}])[0], 'ensure-ci')
+        action, message = self.plan(*new, branch_pin=pin, prs=[{'number': 7, 'state': 'CLOSED'}])
+        self.assertEqual(action, 'skip')
+        self.assertIn('#7', message)
+        self.assertEqual(self.plan(*new, branch_pin=pin, prs=[{'number': 7, 'state': 'MERGED'}])[0], 'skip')
+        with self.assertRaises(repo_tool.ToolError):
+            self.plan(*new, branch_pin='unreadable')
+        # Never a downgrade.
+        self.assertEqual(self.plan('v0.9.2', self.D1)[0], 'skip')
+        self.assertEqual(self.plan('v0.10.0', self.D1)[0], 'create')
+
+    def test_upstream_plan_same_tag_new_digest(self):
+        # Upstream re-published the pinned tag: a new branch of its own, even
+        # if the branch for the old digest is still around.
+        self.assertEqual(self.plan('v0.9.3', self.D2)[0], 'create')
+        self.assertNotEqual(repo_tool.upstream_branch('v0.9.3', self.D2),
+                            repo_tool.upstream_branch(*self.PINNED))
+        self.assertEqual(repo_tool.upstream_branch('v0.9.3', self.D2), 'upstream/atvloadly-v0.9.3-222222222222')
+
+    def test_upstream_plan_rejects_bad_input(self):
+        for args in (('0.9.4', self.D1), ('v0.9.4', 'sha256:abc'), ('v0.9.4;x', self.D1)):
+            with self.assertRaises(repo_tool.ToolError):
+                self.plan(*args)
+
+
 class TestRenderRuntimeConfig(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())

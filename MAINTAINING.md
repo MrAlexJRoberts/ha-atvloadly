@@ -2,7 +2,7 @@
 
 ## How an upstream release reaches Home Assistant
 
-1. **Upstream workflow** (daily, or run it by hand with a tag): finds the latest atvloadly release and checks that its image has amd64 and arm64. If it differs from the pinned digest, it pushes `upstream/atvloadly-<tag>` with the new pin, a patch version bump and a changelog entry, opens a pull request, and starts CI on that branch. The pull request description links the upstream release notes and lists what CI checks.
+1. **Upstream workflow** (daily, or run it by hand with a tag): finds the latest atvloadly release and checks that its image has amd64 and arm64. If it differs from the pinned digest, it pushes `upstream/atvloadly-<tag>-<first 12 of the digest>` with the new pin, a patch version bump and a changelog entry, opens a pull request, and starts CI on that branch. The pull request description links the upstream release notes and lists what CI checks. The digest in the branch name means a tag that upstream re-publishes gets a pull request of its own. If a run pushed the branch but stopped before opening the pull request, the next run opens it; if CI never ran on an open pull request, it starts it. A pull request you closed is left alone: delete its branch to have that image proposed again. It never proposes a version older than the pinned one. The decisions are in `repo_tool.py upstream-plan`, which the unit tests cover.
 2. **CI** on the pull request:
    - `Unit / Lint and unit tests`: unit tests, workflow lint and the version check (`check-release`);
    - `Image (<arch>) / Build, test and scan`, for each architecture:
@@ -17,7 +17,7 @@
    - when both architectures have passed, points `:<version>` at the same manifests without rebuilding, so what Home Assistant installs is exactly what was tested;
    - creates the `v<version>` release from the changelog, with the SBOMs and scan reports attached.
 
-   A published version tag is never moved or overwritten. If both architectures of the version already exist (a documentation-only change), nothing is built. Run Publish by hand to finish a release that failed part-way.
+   A published version tag is never moved or overwritten. Whether one exists is read with `repo_tool.py image-state`, which stops the run on a registry or login error instead of taking it for a missing tag. If the version is fully released (both tags and the GitHub release, as after a documentation-only change), nothing runs. Run Publish by hand to finish a release that failed part-way: an architecture whose version tag already exists isn't rebuilt; its published digest is tested and scanned instead. The release job checks that each scan report is of the digest its version tag points at, and lists the digests in the release notes. If the release exists but an image doesn't, Publish stops and leaves it to you.
 5. **Home Assistant** shows the update the next time it refreshes the repository.
 
 Home Assistant reads the version from `main`, so for a few minutes after a merge it can offer an update whose images are still building. Installing in that window fails cleanly; retry after Publish finishes.
@@ -54,7 +54,7 @@ Scanning only reports for now: no severity blocks a release. A scanner problem (
 - **"atvloadly is not isolated as expected"** (app log): at startup `check-backend.py` found atvloadly with another config or listen address, a socket with the wrong owner or mode, or a TCP listener. Find out why before anything else; never work around it by giving atvloadly a TCP port.
 - **Startup or health failures**: the integration test prints the last 200 lines of the app log.
 
-Push fixes to the same `upstream/atvloadly-<tag>` branch; CI runs on every push to the pull request.
+Push fixes to the same `upstream/atvloadly-<tag>-<digest>` branch; CI runs on every push to the pull request.
 
 ## Upstream changes this wrapper is ready for
 

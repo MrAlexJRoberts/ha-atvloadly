@@ -11,9 +11,14 @@ name: Publish
 # is created, with the SBOMs and scan reports attached.
 #
 # Published version tags are never moved or overwritten, and check-release
-# stops a runtime change from reusing a version. When both architectures of
-# a version are already published (a documentation-only change, or a re-run),
-# nothing is built. Run it by hand to finish a release that failed part-way.
+# stops a runtime change from reusing a version. Whether a tag exists is read
+# with repo_tool.py image-state, which fails on any registry error rather
+# than taking it for a missing tag. When a version is fully released (both
+# tags and the GitHub release), nothing runs. Run it by hand to finish a
+# release that failed part-way: an architecture whose version tag already
+# exists is not rebuilt; its published digest is tested and scanned instead,
+# so the release's reports and SBOMs are of exactly the images Home Assistant
+# installs, which the release job checks before creating the release.
 
 on:
   push:
@@ -39,6 +44,8 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       image: ${{ steps.meta.outputs.image }}
       done: ${{ steps.meta.outputs.done }}
+      published_amd64: ${{ steps.meta.outputs.published_amd64 }}
+      published_aarch64: ${{ steps.meta.outputs.published_aarch64 }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -59,7 +66,9 @@ jobs:
         id: meta
         env:
           OWNER: ${{ github.repository_owner }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           version="$(python3 -I scripts/repo_tool.py version)"
           image="$(python3 -I -c 'import yaml; print(yaml.safe_load(open("atvloadly/config.yaml"))["image"])')"
           expected="ghcr.io/${OWNER,,}/atvloadly-haos-{arch}"
@@ -67,15 +76,36 @@ jobs:
             echo "::error::config.yaml image is '$image' but this repository publishes '$expected'. Run: python3 scripts/repo_tool.py set-repository --owner <owner> --repo <repo>"
             exit 1
           fi
-          done=true
+          published=0
           for arch in amd64 aarch64; do
             ref="${image//\{arch\}/$arch}:$version"
-            if docker buildx imagetools inspect "$ref" >/dev/null 2>&1; then
-              echo "::notice::$ref is already published; it is never overwritten."
+            # Exits 1 on a registry or login error, which stops the run.
+            state="$(python3 -I scripts/repo_tool.py image-state "$ref")"
+            if [[ "$state" == missing ]]; then
+              echo "published_$arch=" >> "$GITHUB_OUTPUT"
             else
-              done=false
+              echo "::notice::$ref is already published ($state); it is never overwritten. This run tests and scans that image instead of building it."
+              echo "published_$arch=$state" >> "$GITHUB_OUTPUT"
+              published=$((published + 1))
             fi
           done
+          # The release, likewise: missing is fine, any other error is not.
+          released=false
+          if out="$(gh release view "v$version" --json tagName 2>&1)"; then
+            released=true
+          elif [[ "$out" != *"release not found"* ]]; then
+            echo "::error::Cannot tell whether release v$version exists: $out"
+            exit 1
+          fi
+          done=false
+          if [[ "$released" == true ]]; then
+            if (( published < 2 )); then
+              echo "::error::Release v$version exists but an architecture's image is not published. Its notes describe images that would not match a new build; fix this by hand."
+              exit 1
+            fi
+            echo "::notice::v$version is fully released; nothing to do."
+            done=true
+          fi
           {
             echo "version=$version"
             echo "image=$image"
@@ -101,6 +131,7 @@ jobs:
       platform: linux/amd64
       publish: true
       image: ${{ needs.prepare.outputs.image }}
+      published: ${{ needs.prepare.outputs.published_amd64 }}
 
   aarch64:
     name: Image (aarch64)
@@ -115,6 +146,7 @@ jobs:
       platform: linux/arm64
       publish: true
       image: ${{ needs.prepare.outputs.image }}
+      published: ${{ needs.prepare.outputs.published_aarch64 }}
 
   promote:
     name: Promote the tested images
@@ -129,6 +161,8 @@ jobs:
       DIGEST_AMD64: ${{ needs.amd64.outputs.digest }}
       DIGEST_AARCH64: ${{ needs.aarch64.outputs.digest }}
     steps:
+      - uses: actions/checkout@v7
+
       - uses: docker/setup-buildx-action@v4
 
       - uses: docker/login-action@v4
@@ -158,8 +192,12 @@ jobs:
             want="${arch/aarch64/arm64}"
             got="$(docker buildx imagetools inspect "$image@$digest" --format '{{json .Image}}' | jq -r .architecture)"
             [[ "$got" == "$want" ]] || { echo "::error::$image@$digest is for $got, not $want"; exit 1; }
-            if current="$(docker buildx imagetools inspect "$image:$VERSION" 2>/dev/null | field Digest)" && [[ -n "$current" ]]; then
-              echo "::notice::$image:$VERSION already exists ($current); it is never overwritten."
+            # Exits 1 on a registry or login error: never take that for a
+            # missing tag and overwrite a published one.
+            current="$(python3 -I scripts/repo_tool.py image-state "$image:$VERSION")"
+            if [[ "$current" != missing ]]; then
+              [[ "$current" == "$digest" ]] || { echo "::error::$image:$VERSION is $current, but this run tested $digest"; exit 1; }
+              echo "::notice::$image:$VERSION already exists and is the image this run tested ($current)."
               continue
             fi
             target[$arch]="$digest"
@@ -167,6 +205,9 @@ jobs:
           for arch in "${!target[@]}"; do
             image="${IMAGE_TEMPLATE//\{arch\}/$arch}"
             digest="${target[$arch]}"
+            # Look again right before writing the tag.
+            current="$(python3 -I scripts/repo_tool.py image-state "$image:$VERSION")"
+            [[ "$current" == missing ]] || { echo "::error::$image:$VERSION appeared during this run ($current); not overwriting it"; exit 1; }
             # A carbon copy of the tested manifest: same bytes, same digest.
             docker buildx imagetools create --prefer-index=false --tag "$image:$VERSION" "$image@$digest"
             promoted="$(docker buildx imagetools inspect "$image:$VERSION" | field Digest)"
@@ -177,20 +218,26 @@ jobs:
   release:
     name: Release
     needs: [prepare, promote]
-    # Also when nothing needed building, in case an earlier run stopped
-    # before creating the release.
-    if: always() && needs.prepare.result == 'success' && (needs.promote.result == 'success' || needs.prepare.outputs.done == 'true')
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      packages: read
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      IMAGE_TEMPLATE: ${{ needs.prepare.outputs.image }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
 
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Scan reports and SBOMs
-        if: needs.promote.result == 'success'
         uses: actions/download-artifact@v8
         with:
           pattern: scan-*
@@ -199,17 +246,19 @@ jobs:
 
       - name: Tag and release
         run: |
+          set -euo pipefail
           tag="v$VERSION"
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "Release $tag already exists."
             exit 0
           fi
           python3 -I scripts/repo_tool.py changelog-section "$VERSION" > notes.md
+          # Fails unless each architecture's scan is of the digest its version
+          # tag points at; lists those digests in the notes.
+          { echo; python3 -I scripts/repo_tool.py release-images --image "$IMAGE_TEMPLATE" --version "$VERSION" --scans scan; } >> notes.md
+          { echo; python3 -I scripts/trivy_report.py release-notes scan/scan-*.json; } >> notes.md
           assets=()
-          if compgen -G 'scan/scan-*.json' >/dev/null; then
-            { echo; python3 -I scripts/trivy_report.py release-notes scan/scan-*.json; } >> notes.md
-            for f in scan/sbom-*.cdx.json scan/vulnerabilities-*.json; do
-              [[ -f "$f" ]] && assets+=("$f")
-            done
-          fi
+          for f in scan/sbom-*.cdx.json scan/vulnerabilities-*.json; do
+            [[ -f "$f" ]] && assets+=("$f")
+          done
           gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --notes-file notes.md "${assets[@]}"

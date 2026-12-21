@@ -29,6 +29,19 @@
       documentation, changelog and images) changed since the latest vX.Y.Z tag
       without a higher version, if the version is lower than that tag, or if
       the changelog does not start with the version. Needs the git tags.
+  repo_tool.py image-state REF
+      Print the digest REF points at, or "missing" if the registry says it
+      does not exist. Any other failure (login, rate limit, network) exits 1,
+      so it is never mistaken for a missing tag.
+  repo_tool.py release-images --image IMAGE-WITH-{arch} --version X.Y.Z --scans DIR
+      Check that each architecture's scan summary in DIR is of the exact
+      digest its version tag points at, and print the release notes section
+      listing those digests.
+  repo_tool.py upstream-branch --tag vX.Y.Z --digest sha256:<64 hex>
+  repo_tool.py upstream-plan --tag vX.Y.Z --digest sha256:<64 hex> [--branch-pin TAG@DIGEST] [--prs JSON]
+      The update branch for an upstream image, and what the daily upstream
+      check should do with it (create, open-pr, ensure-ci, skip or none),
+      as action=, branch= and message= lines.
 
 Edits are line-based so comments and formatting are kept. Every command
 validates its input and fails without writing anything if a file does not
@@ -68,6 +81,15 @@ DOCS_MARKDOWN_RE = re.compile(r'(<textarea id="markdown"[^>]*>)(.*?)(</textarea>
 PACKAGE_MTIME = 1767225600  # 2026-01-01T00:00:00Z, so packages are reproducible
 RELEASE_TAG_RE = re.compile(r'^v(\d+)\.(\d+)\.(\d+)$')
 CHANGELOG_TOP_RE = re.compile(r'^## (\d+)\.(\d+)\.(\d+) ', re.M)
+
+# How `docker buildx imagetools inspect` reports a tag or repository that does
+# not exist. Anything else that fails (authentication, rate limits, network)
+# is an error, never "missing": a version tag must not be taken for absent and
+# then overwritten.
+IMAGE_NOT_FOUND_RE = re.compile(r'\bnot found\b|manifest unknown|MANIFEST_UNKNOWN|name unknown|NAME_UNKNOWN', re.I)
+IMAGE_DIGEST_RE = re.compile(r'^Digest:\s+(sha256:[0-9a-f]{64})\s*$', re.M)
+ARCHES = ('amd64', 'aarch64')
+
 
 class ToolError(Exception):
     pass
@@ -327,6 +349,93 @@ def check_release(root=ROOT):
     return f'{shown}: new release after {tag} ({len(changed)} runtime files changed)'
 
 
+def image_state(ref, run=subprocess.run):
+    """The digest a registry reference points at, or None if it does not exist.
+
+    Raises ToolError for any other failure, so a registry or login problem is
+    never mistaken for a missing tag."""
+    proc = run(['docker', 'buildx', 'imagetools', 'inspect', ref], capture_output=True, text=True)
+    if proc.returncode == 0:
+        m = IMAGE_DIGEST_RE.search(proc.stdout)
+        if not m:
+            raise ToolError(f'cannot read the digest of {ref}')
+        return m.group(1)
+    if IMAGE_NOT_FOUND_RE.search(proc.stderr or ''):
+        return None
+    detail = ' '.join((proc.stderr or proc.stdout or 'no output').split())[:300]
+    raise ToolError(f'cannot tell whether {ref} exists: {detail}')
+
+
+def release_images(image_template, version, scan_dir, run=subprocess.run):
+    """Check that each architecture's scan report is of the image its version
+    tag points at, and return the release notes section listing them.
+
+    The scan summaries (scan-<arch>.json from trivy_report.py) record the
+    exact reference scanned, <image>@<digest>."""
+    import json
+    lines = ['### Images', '', 'Each version tag points at exactly the image that was tested and scanned:', '']
+    for arch in ARCHES:
+        image = image_template.replace('{arch}', arch)
+        digest = image_state(f'{image}:{version}', run)
+        if digest is None:
+            raise ToolError(f'{image}:{version} is not published')
+        path = pathlib.Path(scan_dir) / f'scan-{arch}.json'
+        try:
+            scanned = json.loads(path.read_text(encoding='utf-8')).get('image')
+        except (OSError, ValueError) as err:
+            raise ToolError(f'no scan summary for {arch} ({path}): {err}')
+        if scanned != f'{image}@{digest}':
+            raise ToolError(f'the {arch} scan is of {scanned}, but {image}:{version} is {digest}')
+        lines.append(f'- {arch}: `{image}@{digest}`')
+    return '\n'.join(lines) + '\n'
+
+
+def upstream_branch(tag, digest):
+    """The update branch for one upstream image: a new digest for the same
+    tag (upstream re-publishing it) gets a branch, and a pull request, of its own."""
+    return f'upstream/atvloadly-{tag}-{digest[7:19]}'
+
+
+def plan_upstream_update(tag, digest, current_tag, current_digest, branch_pin, prs):
+    """What the daily upstream check should do, as (action, message).
+
+    branch_pin is the 'tag@digest' the update branch pins, or None when the
+    branch does not exist; prs are the pull requests (dicts with number,
+    state, url) whose head is that branch. Actions:
+      none     already pinned, or nothing more to do
+      skip     deliberately not proposed (a downgrade, or a closed PR)
+      create   push the branch, open the pull request and start CI
+      open-pr  the branch exists but has no pull request (an earlier run
+               stopped after pushing): open it and start CI
+      ensure-ci  a pull request is open: start CI if it has never run
+    Raises ToolError when the branch holds something unexpected."""
+    for name, value, pattern in (('tag', tag, TAG_RE), ('current tag', current_tag, TAG_RE),
+                                 ('digest', digest, DIGEST_RE), ('current digest', current_digest, DIGEST_RE)):
+        if not pattern.match(value or ''):
+            raise ToolError(f'invalid {name}: {value!r}')
+    if (tag, digest) == (current_tag, current_digest):
+        return 'none', f'{tag} ({digest}) is already pinned'
+
+    def key(t):
+        return tuple(int(x) for x in t[1:].split('.'))
+
+    if key(tag) < key(current_tag):
+        return 'skip', f'{tag} is older than the pinned {current_tag}; not proposing a downgrade'
+    branch = upstream_branch(tag, digest)
+    open_prs = [p for p in prs if str(p.get('state', '')).upper() == 'OPEN']
+    if open_prs:
+        return 'ensure-ci', f'pull request #{open_prs[0]["number"]} is open for {branch}'
+    if prs:
+        p = prs[0]
+        return 'skip', (f'pull request #{p["number"]} for {branch} was {str(p.get("state", "")).lower()}; '
+                        f'delete the branch to have it proposed again')
+    if branch_pin is None:
+        return 'create', f'proposing {tag} ({digest}) on {branch}'
+    if branch_pin != f'{tag}@{digest}':
+        raise ToolError(f'{branch} exists but pins {branch_pin}, not {tag}@{digest}; check it by hand')
+    return 'open-pr', f'{branch} exists without a pull request; opening it'
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Maintain the app repository.')
     sub = parser.add_subparsers(dest='cmd', required=True)
@@ -349,6 +458,20 @@ def main(argv=None):
     d.add_argument('--check', action='store_true')
     k = sub.add_parser('package-local')
     k.add_argument('out_dir', nargs='?', default=str(ROOT / 'dist'))
+    i = sub.add_parser('image-state')
+    i.add_argument('ref')
+    ri = sub.add_parser('release-images')
+    ri.add_argument('--image', required=True)
+    ri.add_argument('--version', required=True)
+    ri.add_argument('--scans', required=True)
+    u = sub.add_parser('upstream-plan')
+    u.add_argument('--tag', required=True)
+    u.add_argument('--digest', required=True)
+    u.add_argument('--branch-pin', default='')
+    u.add_argument('--prs', default='[]', help='JSON list from gh pr list --json number,state,url')
+    ub = sub.add_parser('upstream-branch')
+    ub.add_argument('--tag', required=True)
+    ub.add_argument('--digest', required=True)
     args = parser.parse_args(argv)
 
     try:
@@ -374,6 +497,24 @@ def main(argv=None):
         elif args.cmd == 'package-local':
             path, digest = package_local(args.out_dir)
             print(f'{digest}  {path}')
+        elif args.cmd == 'image-state':
+            print(image_state(args.ref) or 'missing')
+        elif args.cmd == 'release-images':
+            sys.stdout.write(release_images(args.image, args.version, args.scans))
+        elif args.cmd == 'upstream-branch':
+            print(upstream_branch(args.tag, args.digest))
+        elif args.cmd == 'upstream-plan':
+            import json
+            try:
+                prs = json.loads(args.prs)
+            except ValueError as err:
+                raise ToolError(f'--prs is not JSON: {err}')
+            current_tag, current_digest = current_upstream()
+            action, message = plan_upstream_update(args.tag, args.digest, current_tag, current_digest,
+                                                   args.branch_pin or None, prs)
+            print(f'action={action}')
+            print(f'branch={upstream_branch(args.tag, args.digest)}')
+            print(f'message={message}')
     except ToolError as err:
         print(f'repo_tool: {err}', file=sys.stderr)
         return 1
