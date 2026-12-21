@@ -91,10 +91,14 @@ mkdir -p "$WORK/mig/bin" "$WORK/mig/sv/apps/data/local_atvloadly" "$WORK/mig/sv/
 python3 -I -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute("CREATE TABLE t (x)"); c.commit(); c.close()' \
   "$WORK/mig/sv/apps/data/local_atvloadly/app.db"
 # START_DURING_COPY names an app that "starts" once the copy has run.
+# DOCKER_PS_FAIL=initial makes docker ps fail from the start, =final only
+# once the copy has run, as a daemon that stops answering would.
 cat > "$WORK/mig/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 case "$1" in
   ps)
+    [[ "${DOCKER_PS_FAIL:-}" == initial ]] && { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
+    [[ "${DOCKER_PS_FAIL:-}" == final && -e "$MIG_ROOT/.copied" ]] && { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
     printf '%s\n' ${RUNNING_APPS:-}
     [[ -n "${START_DURING_COPY:-}" && -e "$MIG_ROOT/.copied" ]] && printf '%s\n' "$START_DURING_COPY"
     true ;;
@@ -139,6 +143,30 @@ check "migration: --apply copies the database into the target" mig_apply
 rm -f "$WORK/mig/sv/.copied"
 printf 'changed' >> "$WORK/mig/sv/apps/data/new_atvloadly/options.json"
 check "migration: an app started during the copy stops it before the swap" mig_started_meanwhile
+archives() { find "$WORK/mig/sv/share" -name '*.tar.gz' | wc -l; }
+mig_ps_fails() {  # mig_ps_fails initial|final
+  local target="$WORK/mig/sv/apps/data/new_atvloadly" before kept arch inode
+  rm -f "$WORK/mig/sv/.copied"
+  before="$(sha256sum < "$target/app.db")"; kept="$(kept_folders)"; arch="$(archives)"
+  inode="$(stat -c %i "$target")"
+  sleep 1  # a new migration time
+  ! DOCKER_PS_FAIL="$1" mig --to new_atvloadly --apply 2>"$WORK/mig/err" || return 1
+  grep -q 'cannot confirm both apps are stopped' "$WORK/mig/err" || return 1
+  # No rename of the target: the swap would put a different folder there.
+  [[ "$(stat -c %i "$target")" == "$inode" ]] || return 1
+  [[ "$(sha256sum < "$target/app.db")" == "$before" && "$(kept_folders)" == "$kept" ]] || return 1
+  ! compgen -G "$WORK/mig/sv/apps/data/new_atvloadly.migrating-*" >/dev/null || return 1
+  if [[ "$1" == initial ]]; then
+    # Refused before anything ran: no archive, no copy.
+    [[ "$(archives)" == "$arch" && ! -e "$WORK/mig/sv/.copied" ]]
+  else
+    grep -q 'Nothing in the target was changed' "$WORK/mig/err"
+  fi
+}
+check "migration: docker ps failing at the start refuses before anything runs" mig_ps_fails initial
+check "migration: docker ps failing at the final check stops before the swap" mig_ps_fails final
+mig_apply_again() { sleep 1; rm -f "$WORK/mig/sv/.copied"; mig_apply; }
+check "migration: a normal --apply still works afterwards" mig_apply_again
 
 echo "== Vulnerability scan script (stub trivy and docker)"
 # Stand-ins write a one-finding report and an SBOM of the image scanned, and

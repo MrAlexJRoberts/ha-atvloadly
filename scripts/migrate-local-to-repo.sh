@@ -64,10 +64,16 @@ slug_re='^[a-z0-9_]+$'
 command -v docker >/dev/null || { echo "docker not found: run this from the SSH app with Protection mode off" >&2; exit 1; }
 
 # Capture the list first: with pipefail, "docker ps | grep -q" can fail on
-# SIGPIPE even when the name matched, which would hide a running app.
+# SIGPIPE even when the name matched, which would hide a running app. The
+# callers use this in a condition, where set -e does not apply, so a failed
+# docker ps must be checked here: an empty list from a failed command would
+# otherwise read as "both apps stopped".
 apps_stopped() {
   local running slug name
-  running="$(docker ps --format '{{.Names}}')"
+  if ! running="$(docker ps --format '{{.Names}}')"; then
+    echo "Cannot list the running apps (docker ps failed), so cannot confirm both apps are stopped" >&2
+    return 1
+  fi
   for slug in "$FROM" "$TO"; do
     for name in "app_$slug" "addon_$slug"; do
       if grep -qx -- "$name" <<<"$running"; then
@@ -539,7 +545,7 @@ if [[ "$asked" == true ]]; then
     printf 'SWAP\n' >&7
   else
     printf 'ABORT\n' >&7
-    echo "An app was started during the copy. Nothing in the target was changed. Run the migration again once both apps are stopped." >&2
+    echo "Could not confirm both apps are still stopped (see above). Nothing in the target was changed. Run the migration again once both apps are stopped." >&2
   fi
 fi
 exec 7>&-
