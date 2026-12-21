@@ -980,6 +980,21 @@ class TestMcpCheck(unittest.TestCase):
                          '200 but no initialize result')
 
 
+def unix_sockets_allowed():
+    """Some sandboxes refuse AF_UNIX sockets (EPERM); those tests skip there."""
+    import socket
+    path = pathlib.Path(tempfile.mkdtemp()) / 's'
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.bind(str(path))
+        return True
+    except OSError:
+        return False
+    finally:
+        shutil.rmtree(path.parent, ignore_errors=True)
+
+
+@unittest.skipUnless(unix_sockets_allowed(), 'this environment does not allow AF_UNIX sockets')
 class TestHttpHealth(unittest.TestCase):
     """http-health.py over a Unix socket against upstream's answers (stub backend)."""
 
