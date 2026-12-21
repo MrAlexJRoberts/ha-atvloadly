@@ -117,6 +117,10 @@ stop_app() {
   [[ "$code" == 0 ]] && pass "stop exit status 0" || fail "stop exit status $code"
   app_log_has 'Shutdown completed after Supervisor stop request' \
     && pass "clean shutdown logged" || fail "no clean shutdown message"
+  # Exit status 0 only says the app stopped. It's not proof that atvloadly
+  # finished its own work; that is upstream's shutdown (see the upstream issue).
+  ! app_log_has 'did not stop within' && pass "every component stopped on SIGTERM; none had to be killed" \
+    || fail "a component had to be killed on a normal stop"
 }
 
 # One GET with the path exactly as given: in the app (target is the backend
@@ -389,6 +393,24 @@ if client 172.30.32.2 /checks/ingress_check.py --base "http://$APP_IP:18099" --i
 else
   fail "Ingress checks with MCP on"
 fi
+
+log "A component that ignores SIGTERM is killed, within the stop timeout"
+# Freeze Nginx's master so it cannot act on SIGTERM. The start script waits
+# 20 s for it, kills it, logs which component it was, and still ends well
+# before docker stop (here 45 s; the Supervisor allows the config's 60 s).
+docker exec "$APP" sh -c 'kill -STOP "$(cat /run/nginx-atvloadly.pid)"'
+start=$(date +%s)
+docker stop -t 45 "$APP" >/dev/null
+elapsed=$(( $(date +%s) - start ))
+code="$(docker inspect --format '{{.State.ExitCode}}' "$APP")"
+if app_log_has 'Ingress proxy (Nginx) did not stop within 20s of SIGTERM; killing it' \
+   && (( elapsed >= 18 && elapsed < 40 )) && [[ "$code" != 137 ]]; then
+  pass "frozen Nginx was killed and named after ${elapsed}s; the app ended by itself (exit $code)"
+else
+  fail "forced stop: ${elapsed}s, exit $code"
+fi
+docker rm -f "$APP" >/dev/null
+start_app
 
 log "A service that dies stops the app"
 start=$(date +%s)

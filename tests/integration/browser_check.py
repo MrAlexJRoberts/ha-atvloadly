@@ -9,17 +9,22 @@ The URL is a stand-in for the Supervisor's Ingress proxy (run-integration.sh
 starts one at the Supervisor's address): it serves the app under the Ingress
 path only, strips the path and passes the request on, as the Supervisor does.
 In headless Chromium (Playwright), the check:
-  - loads the page and each of the app's routes, and reloads a deep route;
+  - loads the page and each of the app's routes, checks that each route shows
+    its own page (one element that page always renders, with or without an
+    Apple TV or account), and reloads a deep route;
+  - asks the safe read-only API endpoints, from the page, and checks they
+    answer with atvloadly's JSON;
   - opens the Tools page, whose scanner connects a WebSocket;
   - uploads an 8 MB file that is not an IPA through the page (atvloadly saves
     it, fails to parse it, deletes it and says so), so a request body goes
     through Ingress, Nginx and the socket;
 and fails if any request, WebSocket included, goes outside the Ingress path,
 if a script, stylesheet, image, font or page fails to load, if a module or
-chunk fails to load, if the app shell does not render, or if the scanner's
-WebSocket or the upload does not get through. Other page errors are listed
-but do not fail it: with no Apple TV or account, some pages have nothing to
-show.
+chunk fails to load, if the app shell or a route's page does not render, if
+an API call the page makes gets a server error, if a safe endpoint does not
+answer properly, or if the scanner's WebSocket or the upload does not get
+through. Other page errors are listed but do not fail it. This is a smoke
+test of the UI at the Ingress path, not a test of every feature.
 
 Needs the playwright Python package and its Chromium (or --executable).
 """
@@ -29,7 +34,28 @@ import pathlib
 import sys
 import time
 
-ROUTES = ('home', 'add-device', 'tools', 'activity', 'settings', 'account', 'laboratory')
+# Each route and an element its page always renders (v0.9.3's page templates).
+ROUTES = {
+    'home': '.home-page',
+    'add-device': '.alert.atv-warning',
+    'tools': '.atv-scanner-page .atv-scanner-log',
+    'activity': '.activity-page header h1',
+    'settings': '.settings-page .atv-section-heading',
+    'account': '.atv-account-page .atv-account-table',
+    'laboratory': '.alert.atv-warning',
+}
+# Read-only endpoints and what their data must be.
+SAFE_API = {
+    'api/version': lambda d: isinstance(d, dict) and isinstance(d.get('version'), str) and d['version'],
+    'api/settings': lambda d: isinstance(d, dict) and {'app', 'task', 'update', 'notification', 'network'} <= set(d),
+    'api/devices': lambda d: d is None or isinstance(d, list),
+    'api/accounts': lambda d: d is None or isinstance(d, list),
+    'api/apps': lambda d: d is None or isinstance(d, list),
+}
+API_GET = '''async (path) => {
+  const res = await fetch('./' + path, {headers: {Accept: 'application/json'}});
+  return {status: res.status, text: await res.text()};
+}'''
 LOADED_TYPES = {'document', 'script', 'stylesheet', 'image', 'font'}
 CHUNK_ERRORS = ('Failed to fetch dynamically imported module', 'Importing a module script failed',
                 'Loading chunk', 'Unable to preload CSS', 'error loading dynamically imported module')
@@ -71,6 +97,8 @@ class Watch:
     def on_response(self, response):
         if response.status >= 400 and response.request.resource_type in LOADED_TYPES:
             self.failures.append(f'{response.request.resource_type} {response.url} returned {response.status}')
+        elif response.status >= 500 and response.url.startswith(self.prefix + 'api/'):
+            self.failures.append(f'API {response.url} returned {response.status}')
 
     def escapes(self):
         out = [f'{kind} {method} {url}' for kind, method, url in self.requests
@@ -109,9 +137,15 @@ def run(url, executable=None, screenshots=None):
                 problems.append('the app shell (.app-container) did not render')
             if page.locator('style#haos-atv-fluid-layout').count() != 1:
                 problems.append('the Home Assistant layout style is not in the page exactly once')
-            for route in ROUTES:
+            for route, landmark in ROUTES.items():
                 page.evaluate(f"location.hash = '#/{route}'")
                 settle(page, watch)
+                if page.evaluate('location.hash') != f'#/{route}':
+                    problems.append(f"#/{route} did not stay on its route (now {page.evaluate('location.hash')})")
+                try:
+                    page.locator(f'.main-container {landmark}').first.wait_for(state='visible', timeout=5000)
+                except Exception:  # Playwright's TimeoutError
+                    problems.append(f'#/{route} did not render its page ({landmark} not shown)')
                 if shots:
                     page.screenshot(path=str(shots / f'{route}.png'))
                 if route == 'tools':
@@ -126,6 +160,15 @@ def run(url, executable=None, screenshots=None):
             settle(page, watch)
             if page.locator('.app-container').count() == 0:
                 problems.append('reloading #/settings did not render the app')
+            for path, valid in SAFE_API.items():
+                got = page.evaluate(API_GET, path)
+                try:
+                    answer = json.loads(got['text'])
+                except ValueError:
+                    answer = None
+                ok = got['status'] == 200 and isinstance(answer, dict) and answer.get('code') == 200
+                if not ok or not valid(answer.get('data')):
+                    problems.append(f"GET {path} through Ingress: {got['status']} {got['text'][:120]!r}")
             upload = page.evaluate(UPLOAD)
             try:
                 answer = json.loads(upload['text'])
