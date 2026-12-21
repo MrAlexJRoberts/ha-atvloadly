@@ -88,11 +88,16 @@ echo "== Migration script (stub docker)"
 # The wrapper's own checks, and the hand-off to the helper, with a stand-in for
 # docker that runs the helper locally against a throwaway Supervisor folder.
 mkdir -p "$WORK/mig/bin" "$WORK/mig/sv/apps/data/local_atvloadly" "$WORK/mig/sv/apps/data/new_atvloadly" "$WORK/mig/sv/share"
-printf 'SQLite format 3\0db' > "$WORK/mig/sv/apps/data/local_atvloadly/app.db"
+python3 -I -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute("CREATE TABLE t (x)"); c.commit(); c.close()' \
+  "$WORK/mig/sv/apps/data/local_atvloadly/app.db"
+# START_DURING_COPY names an app that "starts" once the copy has run.
 cat > "$WORK/mig/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 case "$1" in
-  ps) printf '%s\n' ${RUNNING_APPS:-} ;;
+  ps)
+    printf '%s\n' ${RUNNING_APPS:-}
+    [[ -n "${START_DURING_COPY:-}" && -e "$MIG_ROOT/.copied" ]] && printf '%s\n' "$START_DURING_COPY"
+    true ;;
   inspect) echo helper-image ;;
   run)
     shift
@@ -104,6 +109,7 @@ case "$1" in
         *) shift ;;
       esac
     done
+    [[ "$ACTION" != migrate || "$APPLY" != true ]] || touch "$MIG_ROOT/.copied"
     SV_ROOT="$MIG_ROOT" exec python3 "$@" ;;
 esac
 STUB
@@ -119,7 +125,20 @@ mig_apply() {
 check "migration: dry run succeeds and changes nothing" mig_dry
 check "migration: refuses while an app is running" mig_running
 check "migration: rejects a malformed rollback time" mig_bad_time
+kept_folders() { find "$WORK/mig/sv/apps/data" -maxdepth 1 -name 'new_atvloadly.pre-migration-*' | wc -l; }
+mig_started_meanwhile() {
+  local db="$WORK/mig/sv/apps/data/new_atvloadly/app.db" before kept
+  before="$(sha256sum < "$db")"
+  kept="$(kept_folders)"
+  sleep 1  # a new migration time, so this run's archive name differs
+  ! START_DURING_COPY=app_new_atvloadly mig --to new_atvloadly --apply 2>"$WORK/mig/err" \
+    && grep -q 'Nothing in the target was changed' "$WORK/mig/err" \
+    && [[ "$(sha256sum < "$db")" == "$before" && "$(kept_folders)" == "$kept" ]]
+}
 check "migration: --apply copies the database into the target" mig_apply
+rm -f "$WORK/mig/sv/.copied"
+printf 'changed' >> "$WORK/mig/sv/apps/data/new_atvloadly/options.json"
+check "migration: an app started during the copy stops it before the swap" mig_started_meanwhile
 
 echo "== Vulnerability scan script (stub trivy and docker)"
 # Stand-ins write a one-finding report, an SBOM and the upstream image's
@@ -199,8 +218,23 @@ for publish in false true; do
 done
 
 echo "== Interface and address detection"
-AUTO_IFACE="$(awk 'NR > 1 && $2 == "00000000" && $8 == "00000000" { print $1; exit }' /proc/net/route)"
+awk '/^default_route_iface\(\) \{/{f=1} f{print} f && /^\}/{exit}' "$ADDON/run-haos.sh" > "$WORK/route.sh"
+# shellcheck source=/dev/null
+AUTO_IFACE="$(source "$WORK/route.sh"; default_route_iface 4)"
 check "auto interface resolves to an existing interface (${AUTO_IFACE:-none})" test -n "$AUTO_IFACE" -a -e "/sys/class/net/$AUTO_IFACE"
+printf 'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\nend0\t0010A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n' > "$WORK/route-v6only"
+printf '00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200       lo\n' > "$WORK/ipv6-route"
+printf 'fe800000000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001     end0\n' >> "$WORK/ipv6-route"
+cp "$WORK/ipv6-route" "$WORK/ipv6-route-none"
+printf '00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000003 00000000 00450003     end0\n' >> "$WORK/ipv6-route"
+check "default route: no IPv4 default in an IPv6-only table" \
+  bash -c "source '$WORK/route.sh'; [[ -z \"\$(default_route_iface 4 '$WORK/route-v6only')\" ]]"
+check "default route: IPv6 ::/0 found, the kernel's lo entry skipped" \
+  bash -c "source '$WORK/route.sh'; [[ \"\$(default_route_iface 6 '$WORK/ipv6-route')\" == end0 ]]"
+check "default route: nothing when neither family has one" \
+  bash -c "source '$WORK/route.sh'; [[ -z \"\$(default_route_iface 6 '$WORK/ipv6-route-none')\" && -z \"\$(default_route_iface 4 /nonexistent)\" ]]"
+check "machine ID is written through mktemp, not a fixed path" \
+  bash -c "grep -q 'mktemp /data/.machine-id.XXXXXX' '$ADDON/run-haos.sh' && ! grep -q '> /data/machine-id.new' '$ADDON/run-haos.sh'"
 awk '/^detect_ingress_host\(\) \{/{f=1} f{print} f && /^\}/{exit}' "$ADDON/run-haos.sh" > "$WORK/detect.sh"
 sed 's/b.hassio./b"lo"/' "$WORK/detect.sh" > "$WORK/detect-lo.sh"
 check "bridge address detection reads an interface address (lo -> 127.0.0.1)" \

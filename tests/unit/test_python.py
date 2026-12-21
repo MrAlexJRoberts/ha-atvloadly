@@ -384,6 +384,25 @@ class TestRenderRuntimeConfig(unittest.TestCase):
             self.assertEqual(code, 1, text)
 
 
+def make_db(path, note):
+    """A real SQLite database holding one note, in rollback-journal mode."""
+    import sqlite3
+    con = sqlite3.connect(path)
+    with con:
+        con.execute('CREATE TABLE notes (note TEXT)')
+        con.executemany('INSERT INTO notes VALUES (?)', [(note,)] + [(f'row {i}' * 20,) for i in range(400)])
+    con.close()
+
+
+def db_note(path):
+    import sqlite3
+    con = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
+    try:
+        return con.execute('SELECT note FROM notes LIMIT 1').fetchone()[0]
+    finally:
+        con.close()
+
+
 class TestMigration(unittest.TestCase):
     """The migration helper, against a throwaway Supervisor data folder."""
     STAMP = '20261217-101500'
@@ -395,7 +414,7 @@ class TestMigration(unittest.TestCase):
         self.src, self.dst = self.base / 'local_atvloadly', self.base / 'd37_atvloadly'
         for d in (self.src / 'PlumeImpactor' / 'lib', self.src / 'tmp', self.src / 'ipa' / '3', self.dst, self.root / 'share'):
             d.mkdir(parents=True)
-        (self.src / 'app.db').write_bytes(migrate.SQLITE_HEADER + b'source database')
+        make_db(self.src / 'app.db', 'source database')
         (self.src / 'app.db-wal').write_bytes(b'source wal')
         (self.src / 'settings.json').write_text('{"source": true}')
         (self.src / 'options.json').write_text('{"from": "source"}')
@@ -403,23 +422,28 @@ class TestMigration(unittest.TestCase):
         (self.src / 'PlumeImpactor' / 'lib' / 'libx.so').write_bytes(b'rebuilt on start')
         (self.src / 'tmp' / 'upload').write_bytes(b'work in progress')
         os.chmod(self.src / 'settings.json', 0o600)
-        (self.dst / 'app.db').write_bytes(migrate.SQLITE_HEADER + b'fresh target database')
+        make_db(self.dst / 'app.db', 'fresh target database')
         (self.dst / 'app.db-wal').write_bytes(b'stale target wal')
         (self.dst / 'options.json').write_text('{"from": "target"}')
         self.outside = self.root / 'outside.txt'
         self.outside.write_text('precious')
 
     def run_helper(self, apply=True, action='migrate', stamp=STAMP):
-        env = {'SV_ROOT': str(self.root), 'FROM': 'local_atvloadly', 'TO': 'd37_atvloadly',
-               'APPLY': 'true' if apply else 'false', 'ACTION': action, 'STAMP': stamp}
+        """Run the helper as the script does: --apply runs migrate, then swap."""
+        actions = ['migrate', 'swap'] if action == 'migrate' and apply else [action]
         out = io.StringIO()
         old_umask = os.umask(0o022)  # the helper must not depend on the caller's umask
         try:
             with redirect_stdout(out), redirect_stderr(out):
-                code = migrate.main(env)
+                for step in actions:
+                    env = {'SV_ROOT': str(self.root), 'FROM': 'local_atvloadly', 'TO': 'd37_atvloadly',
+                           'APPLY': 'true' if apply else 'false', 'ACTION': step, 'STAMP': stamp}
+                    code = migrate.main(env)
+                    if code:
+                        break
         finally:
             os.umask(old_umask)
-        self.output = out.getvalue()
+            self.output = out.getvalue()
         return code
 
     def snapshot(self, path):
@@ -435,7 +459,8 @@ class TestMigration(unittest.TestCase):
     def test_apply_replaces_the_target_and_keeps_its_options(self):
         source_before = self.snapshot(self.src)
         self.assertEqual(self.run_helper(), 0)
-        self.assertEqual((self.dst / 'app.db').read_bytes(), migrate.SQLITE_HEADER + b'source database')
+        self.assertEqual(db_note(self.dst / 'app.db'), 'source database')
+        self.assertIn('app.db passes SQLite quick_check', self.output)
         # Replaced, not merged: the target's own WAL is gone with its database.
         self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'source wal')
         self.assertEqual((self.dst / 'options.json').read_text(), '{"from": "target"}')
@@ -539,6 +564,138 @@ class TestMigration(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.base.iterdir()), ['d37_atvloadly', 'local_atvloadly'])
         with self.assertRaises(migrate.Refused):
             self.run_helper(action='remove-old')
+
+
+    def test_refuses_a_corrupt_database(self):
+        path = self.src / 'app.db'
+        data = bytearray(path.read_bytes())
+        page = int.from_bytes(data[16:18], 'big')
+        data[page * 2:page * 2 + 64] = b'\xff' * 64  # damage a b-tree page, keep the header
+        path.write_bytes(bytes(data))
+        (self.src / 'app.db-wal').unlink()
+        with self.assertRaises(migrate.Refused) as cm:
+            self.run_helper()
+        self.assertIn('app.db failed its integrity check', str(cm.exception))
+        self.assertEqual(db_note(self.dst / 'app.db'), 'fresh target database')
+        self.assertEqual(sorted(p.name for p in self.base.iterdir()), ['d37_atvloadly', 'local_atvloadly'])
+
+    def test_a_copy_that_differs_from_the_source_is_caught(self):
+        real = migrate.copy_tree
+
+        def tampered(src, staging, entries):
+            digests = real(src, staging, entries)
+            with open(os.path.join(staging, 'settings.json'), 'r+b') as f:
+                f.write(b'X')  # same size, different content
+            return digests
+
+        with mock.patch.object(migrate, 'copy_tree', tampered):
+            with self.assertRaises(migrate.Refused) as cm:
+                self.run_helper()
+        self.assertIn('copy check failed for settings.json', str(cm.exception))
+        self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'stale target wal')
+
+    def test_apply_copies_first_and_swaps_separately(self):
+        # The script checks again that both apps are stopped between the two.
+        env = {'SV_ROOT': str(self.root), 'FROM': 'local_atvloadly', 'TO': 'd37_atvloadly',
+               'APPLY': 'true', 'ACTION': 'migrate', 'STAMP': self.STAMP}
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(migrate.main(env), 0)
+        self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'stale target wal')
+        staging = self.base / f'd37_atvloadly.migrating-{self.STAMP}'
+        self.assertEqual((staging / 'app.db-wal').read_bytes(), b'source wal')
+        self.assertFalse((staging / 'options.json').exists())
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(migrate.main({**env, 'ACTION': 'swap'}), 0)
+        self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'source wal')
+        self.assertEqual((self.dst / 'options.json').read_text(), '{"from": "target"}')
+        with self.assertRaises(migrate.Refused):
+            migrate.main({**env, 'ACTION': 'swap'})
+
+    def test_script_rechecks_the_apps_before_the_swap(self):
+        text = (ROOT / 'scripts' / 'migrate-local-to-repo.sh').read_text()
+        tail = text[text.index('\nIN_HELPER\n}\n'):]
+        self.assertRegex(tail, r'helper migrate\n(.*\n)*.*if ! apps_stopped; then\n(.*\n)*.*helper swap\n')
+
+    def interrupted_swap(self):
+        """The state a kill between the two renames of the swap leaves: the
+        target moved to .pre-migration-<time>, the verified copy still in
+        .migrating-<time>, and no target folder at all."""
+        self.assertEqual(self.run_helper(), 0)
+        os.rename(self.dst, self.base / f'd37_atvloadly.migrating-{self.STAMP}')
+        self.assertFalse(os.path.lexists(self.dst))
+
+    def test_interrupted_swap_points_to_rollback(self):
+        self.interrupted_swap()
+        with self.assertRaises(migrate.Refused) as cm:
+            self.run_helper()
+        self.assertIn('--rollback', str(cm.exception))
+
+    def test_rollback_after_an_interrupted_swap(self):
+        # HA-03: the run above tells the user to --rollback; that must work.
+        self.interrupted_swap()
+        source_before = self.snapshot(self.src)
+        self.assertEqual(self.run_helper(action='rollback'), 0)
+        self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'stale target wal')
+        self.assertEqual((self.dst / 'options.json').read_text(), '{"from": "target"}')
+        self.assertFalse(os.path.lexists(self.base / f'd37_atvloadly.pre-migration-{self.STAMP}'))
+        self.assertEqual(self.snapshot(self.src), source_before)
+        self.assertIn('nothing to keep', self.output)
+        # The migration can then run again, and clears the old staging folder.
+        self.assertEqual(self.run_helper(stamp='20261217-111500'), 0)
+        self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'source wal')
+        self.assertEqual([n.name for n in self.base.iterdir() if '.migrating-' in n.name], [])
+
+    def test_rollback_interrupted_between_its_renames(self):
+        self.assertEqual(self.run_helper(), 0)
+        os.rename(self.dst, self.base / f'd37_atvloadly.migrated-{self.STAMP}')
+        self.assertEqual(self.run_helper(action='rollback'), 0)
+        self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'stale target wal')
+        self.assertEqual((self.base / f'd37_atvloadly.migrated-{self.STAMP}' / 'app.db-wal').read_bytes(), b'source wal')
+
+    def test_rollback_with_a_missing_target_needs_a_plain_folder(self):
+        self.interrupted_swap()
+        old = self.base / f'd37_atvloadly.pre-migration-{self.STAMP}'
+        os.rename(old, self.root / 'moved-away')
+        old.symlink_to(self.root / 'moved-away')
+        with self.assertRaises(migrate.Refused):
+            self.run_helper(action='rollback')
+        self.assertFalse(os.path.lexists(self.dst))
+        self.assertTrue(old.is_symlink())
+
+    def test_rollback_with_a_missing_target_names_other_runs(self):
+        self.interrupted_swap()
+        with self.assertRaises(migrate.Refused) as cm:
+            self.run_helper(action='rollback', stamp='20261201-000000')
+        self.assertIn(f'd37_atvloadly.pre-migration-{self.STAMP}', str(cm.exception))
+        self.assertFalse(os.path.lexists(self.dst))
+
+    def test_rollback_refuses_a_target_that_is_not_a_folder(self):
+        self.interrupted_swap()
+        self.dst.write_text('not a folder')
+        with self.assertRaises(migrate.Refused):
+            self.run_helper(action='rollback')
+        self.assertEqual(self.dst.read_text(), 'not a folder')
+        self.assertTrue((self.base / f'd37_atvloadly.pre-migration-{self.STAMP}').is_dir())
+
+    def test_remove_old_refuses_while_the_target_is_missing(self):
+        # The pre-migration folder is then the only copy of the target's data.
+        self.interrupted_swap()
+        with self.assertRaises(migrate.Refused) as cm:
+            self.run_helper(action='remove-old')
+        self.assertIn('--rollback', str(cm.exception))
+        self.assertTrue((self.base / f'd37_atvloadly.pre-migration-{self.STAMP}').is_dir())
+
+    def test_one_run_at_a_time(self):
+        import fcntl
+        fd = os.open(self.base, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        before = self.snapshot(self.root)
+        for action in ('migrate', 'rollback', 'remove-old'):
+            with self.assertRaises(migrate.Refused) as cm:
+                self.run_helper(action=action)
+            self.assertIn('another run', str(cm.exception))
+        self.assertEqual(self.snapshot(self.root), before)
 
 
 class TestMcpCheck(unittest.TestCase):

@@ -72,13 +72,33 @@ log "${ATV_HAOS_VERSION:-dev} secure-Ingress maintenance starting"
 get_str() { jq -er --arg k "$1" --arg d "$2" 'if has($k) then .[$k] | select(type=="string") else $d end' /data/options.json; }
 get_bool() { jq -er --arg k "$1" --argjson d "$2" 'if has($k) then .[$k] | select(type=="boolean") | tostring else $d | tostring end' /data/options.json; }
 get_int() { jq -er --arg k "$1" --argjson d "$2" 'if has($k) then .[$k] | select(type=="number" and floor==.) else $d end' /data/options.json; }
+USE_IPV4="$(get_bool avahi_ipv4 true)"
+USE_IPV6="$(get_bool avahi_ipv6 true)"
+[[ "$USE_IPV4" == true || "$USE_IPV6" == true ]] || fail 'Both discovery families disabled'
+# The interface carrying the default route of one address family, from the
+# host network namespace's routing table, or nothing. 4 reads /proc/net/route,
+# 6 reads /proc/net/ipv6_route (::/0, skipping lo, which carries the kernel's
+# unreachable default).
+default_route_iface() {  # default_route_iface 4|6 [routing table file]
+  if [[ "$1" == 4 ]]; then
+    awk 'NR > 1 && $2 == "00000000" && $8 == "00000000" { print $1; exit }' "${2:-/proc/net/route}" 2>/dev/null
+  else
+    awk '$1 == "00000000000000000000000000000000" && $2 == "00" && $10 != "lo" { print $10; exit }' \
+      "${2:-/proc/net/ipv6_route}" 2>/dev/null
+  fi
+}
 IFACE="$(get_str network_interface auto)" || fail 'Invalid interface option'
 if [[ "$IFACE" == auto ]]; then
-  # Follow the interface that carries the IPv4 default route (host network
-  # namespace, so this is the HAOS host's routing table).
-  IFACE="$(awk 'NR > 1 && $2 == "00000000" && $8 == "00000000" { print $1; exit }' /proc/net/route)"
-  [[ -n "$IFACE" ]] || fail 'network_interface is auto but no IPv4 default route was found'
-  log "network_interface auto: using default-route interface $IFACE"
+  # Follow the interface that carries the default route, trying the family
+  # used for discovery first: IPv4 unless only IPv6 discovery is on.
+  families=(4 6)
+  [[ "$USE_IPV4" == true ]] || families=(6 4)
+  for family in "${families[@]}"; do
+    IFACE="$(default_route_iface "$family")"
+    [[ -z "$IFACE" ]] || break
+  done
+  [[ -n "$IFACE" ]] || fail 'network_interface is auto but there is no default route (IPv4 or IPv6); set network_interface to the LAN interface, such as enp1s0 or end0'
+  log "network_interface auto: using default-route interface $IFACE (IPv$family)"
 fi
 [[ "$IFACE" =~ ^[A-Za-z0-9_.:-]+$ ]] || fail 'Invalid interface characters'
 [[ -e "/sys/class/net/$IFACE" ]] || fail "Interface $IFACE does not exist"
@@ -86,9 +106,6 @@ fi
 # has no TCP port.
 PORT="$(get_int service_port 5533)" || fail 'Invalid service_port'
 (( PORT >= 1024 && PORT <= 65535 && PORT != 18099 )) || fail 'service_port must be 1024-65535 and differ from 18099'
-USE_IPV4="$(get_bool avahi_ipv4 true)"
-USE_IPV6="$(get_bool avahi_ipv6 true)"
-[[ "$USE_IPV4" == true || "$USE_IPV6" == true ]] || fail 'Both discovery families disabled'
 # atvloadly only browses mDNS (it never publishes services), so publishing is
 # off by default. With host networking Avahi would otherwise announce the HAOS
 # hostname alongside the host's own responder.
@@ -147,11 +164,16 @@ for keydir in /data/keys /data/signing /data/certs /data/certificates; do
   fi
 done
 
-# Persistent D-Bus ID repair retained from tested v0.4.3.
+# Persistent D-Bus ID repair retained from tested v0.4.3. The new ID goes to a
+# fresh file that mktemp creates (never an existing path or a link left in
+# /data, for example by a restored backup) and is renamed into place; the
+# symlink check above has already covered /data/machine-id itself.
+rm -f /data/machine-id.new  # left by versions before 0.7.0
 if ! dbus-uuidgen --get=/data/machine-id >/dev/null 2>&1; then
   log 'Generating D-Bus machine ID'
-  dbus-uuidgen > /data/machine-id.new
-  mv -f /data/machine-id.new /data/machine-id
+  machine_id_new="$(mktemp /data/.machine-id.XXXXXX)" || fail 'Cannot create a file in /data'
+  dbus-uuidgen > "$machine_id_new" || { rm -f "$machine_id_new"; fail 'dbus-uuidgen failed'; }
+  mv -f -- "$machine_id_new" /data/machine-id
 fi
 chmod 0600 /data/machine-id
 install -m 0644 /data/machine-id /etc/machine-id

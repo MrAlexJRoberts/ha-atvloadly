@@ -26,7 +26,7 @@ A free Apple account signs apps for 7 days, allows 3 sideloaded apps per device 
 
 | Option | Default | Notes |
 |---|---|---|
-| `network_interface` | `auto` | Interface for Apple TV discovery. `auto` uses the interface that carries the IPv4 default route; or enter a name such as `enp1s0` or `end0`. |
+| `network_interface` | `auto` | Interface for Apple TV discovery. `auto` uses the interface that carries the default route: IPv4 first, or IPv6 first if only IPv6 discovery is on, then the other. If the host has no default route, enter a name such as `enp1s0` or `end0`. |
 | `service_port` | `5533` | Port of the MCP listener on the host loopback, used only when `mcp_enabled` is on. 1024–65535, not 18099. atvloadly itself has no TCP port. |
 | `avahi_ipv4` / `avahi_ipv6` | on / on | mDNS address families. At least one must be on. |
 | `avahi_publish_addresses` | off | Lets Avahi publish this host's addresses. Not needed; when on it can clash with the HAOS hostname ("Host name conflict" in the log). |
@@ -84,12 +84,13 @@ If you ran this app as a local install (built from `/addons/local`, slug `local_
 
 What `--apply` does:
 
-- It refuses if either app is running, or if the source holds a symlink pointing outside it or a device file. It skips sockets and the folders atvloadly rebuilds on start.
+- It refuses if either app is running, if another run of the script is working, if there isn't room for the archive and the copy, or if the source holds a symlink pointing outside it or a device file. It skips sockets and the folders atvloadly rebuilds on start.
 - It archives the source to `/share/atvloadly-migration/local_atvloadly-<time>.tar.gz`.
-- It copies the source into a new folder, keeps the target's own configuration, checks the copy, and only then swaps it in. The old target folder is kept.
+- It copies the source into a new folder and checks the copy: every file against the source's SHA-256, and the database with SQLite's `quick_check`.
+- It checks again that both apps are still stopped, keeps the target's own configuration, and only then swaps the copy in. The old target folder is kept.
 - The source is never changed.
 
-To undo it, stop the app and run the script with `--rollback <time>`, using the time the migration printed. Once you're happy, `--remove-old <time>` deletes the folders it kept.
+To undo it, stop the app and run the script with `--rollback <time>`, using the time the migration printed. That also works if a run was interrupted halfway through the swap and the target folder is missing, which the script tells you about. Once you're happy, `--remove-old <time>` deletes the folders it kept. It refuses while the target folder is missing, because the kept folder is then the only copy.
 
 **The archive holds everything needed to act as your Apple account on these devices.** The script makes it readable by root only, but other apps that map `/share` run as root, and the Samba app shares `/share` on your network. Delete it once you no longer need it, or move it somewhere private.
 
