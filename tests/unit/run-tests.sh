@@ -39,8 +39,12 @@ C=(curl -s --noproxy '*' --max-time 5)
 echo "== Static checks"
 check "shellcheck run-haos.sh" shellcheck -s bash "$ADDON/run-haos.sh"
 check "shellcheck healthcheck.sh" shellcheck -s bash "$ADDON/healthcheck.sh"
-check "shellcheck patch-upstream-entrypoint.sh" shellcheck -s sh "$ADDON/patch-upstream-entrypoint.sh"
-check "run-haos.sh clears atvloadly's MCP and listen-address environment overrides" grep -qx 'unset MCP_ENABLED MCP_TOKEN LISTEN_ADDR' "$ADDON/run-haos.sh"
+check "shellcheck check-upstream-entrypoint.sh" shellcheck -s sh "$ADDON/check-upstream-entrypoint.sh"
+check "run-haos.sh clears atvloadly's environment overrides before the launch" grep -qx 'unset MCP_ENABLED MCP_TOKEN LISTEN_ADDR CONFIG_FILE' "$ADDON/run-haos.sh"
+check "run-haos.sh starts upstream's entrypoint with the runtime config and the socket" \
+  bash -c "grep -A1 -x 'CONFIG_FILE=/run/atvloadly-secure-config.yaml LISTEN_ADDR=\"unix:\$BACKEND_SOCKET\" SERVICE_PORT=\"\$PORT\" \\\\' '$ADDON/run-haos.sh' | grep -qx '  /entrypoint.sh &'"
+check "nothing proxies to or probes a backend TCP port" \
+  bash -c "! grep -En 'BACKEND_PORT|backend-port|127\.0\.0\.1:\{\{|http://127\.0\.0\.1' '$ADDON'/run-haos.sh '$ADDON'/healthcheck.sh '$ADDON'/*.template '$ADDON'/*.py"
 check "shellcheck repository scripts" bash -c "shellcheck -s bash '$ROOT'/scripts/*.sh '$ROOT'/tests/unit/*.sh '$ROOT'/tests/integration/*.sh"
 check "config.yaml parses" python3 -I -c "import yaml,sys; yaml.safe_load(open(sys.argv[1]))" "$ADDON/config.yaml"
 check "translations parse" python3 -I -c "import yaml,sys; yaml.safe_load(open(sys.argv[1]))" "$ADDON/translations/en.yaml"
@@ -56,6 +60,14 @@ helpers_copied() {
   return "$missing"
 }
 check "every helper the start script uses is copied into the image" helpers_copied
+templates_copied() {
+  local name missing=0
+  while IFS= read -r name; do
+    grep -q "^COPY .*$name.* /etc/atvloadly/" "$ADDON/Dockerfile" && [[ -f "$ADDON/$name" ]] || { echo "not in the image: $name"; missing=1; }
+  done < <(grep -ohE '/etc/atvloadly/[A-Za-z0-9._-]+' "$ADDON/run-haos.sh" | xargs -n1 basename | sort -u)
+  return "$missing"
+}
+check "every Nginx template the start script uses is copied into the image" templates_copied
 check "package-local.sh builds the local tarball" bash -c "out=\$(bash '$ROOT/scripts/package-local.sh' '$WORK/pkg') && [[ -s \"\${out##*  }\" ]]"
 check "version is not hard-coded in run-haos.sh" bash -c "! grep -Eq 'v[0-9]+\.[0-9]+\.[0-9]+ secure-Ingress' '$ADDON/run-haos.sh'"
 check "CHANGELOG starts with $VERSION" bash -c "grep -m1 '^## ' '$ADDON/CHANGELOG.md' | grep -q '^## $VERSION '"
@@ -137,27 +149,32 @@ scan_down() {
 check "scan: report, SBOM and origin summary from the scanner's output" scan_ok
 check "scan: a scanner failure is reported as an error but does not fail the step" scan_down
 
-echo "== Upstream entrypoint rewrite"
-for variant in upstream-v0.8.9 upstream-v0.9.1 upstream-v0.9.3; do
-  out="$WORK/entrypoint-$variant.sh"
-  if sh "$ADDON/patch-upstream-entrypoint.sh" "$FIXTURES/entrypoint-$variant.sh" "$out" \
-     && grep -q '^exec /usr/bin/atvloadly server .* -c /run/atvloadly-secure-config.yaml' "$out" \
-     && diff <(grep -v '^exec /usr/bin/atvloadly server ' "$FIXTURES/entrypoint-$variant.sh" | grep -v '^/usr/bin/atvloadly server ') \
-             <(grep -v '^exec /usr/bin/atvloadly server ' "$out") >/dev/null; then
-    ok "entrypoint ($variant): only the server line changes, to exec with the runtime config"
-  else
-    bad "entrypoint ($variant)"
-  fi
-done
-printf '#!/bin/sh\n/usr/bin/atvloadly server -p 80 -c /data/other.yaml\n' > "$WORK/ep-other.sh"
-check "entrypoint with another config path fails the build" bash -c "! sh '$ADDON/patch-upstream-entrypoint.sh' '$WORK/ep-other.sh' '$WORK/ep-other.out' 2>/dev/null"
-printf '#!/bin/sh\nexec /usr/bin/atvloadly server -p 80 -c "${CONFIG_FILE:-/data/other.yaml}"\n' > "$WORK/ep-other-env.sh"
-check "entrypoint with another CONFIG_FILE default fails the build" bash -c "! sh '$ADDON/patch-upstream-entrypoint.sh' '$WORK/ep-other-env.sh' '$WORK/ep-other-env.out' 2>/dev/null"
-printf '#!/bin/sh\nexec /usr/bin/atvloadly server -p 80 -c "${CONFIG_FILE:-/data/config.yaml}" --listen-addr 0.0.0.0\n' > "$WORK/ep-listen.sh"
-check "entrypoint that sets its own listen address fails the build" bash -c "! sh '$ADDON/patch-upstream-entrypoint.sh' '$WORK/ep-listen.sh' '$WORK/ep-listen.out' 2>/dev/null"
-printf '#!/bin/sh\n/usr/bin/atvloadly server -c /data/config.yaml\n/usr/bin/atvloadly server -c /data/config.yaml\n' > "$WORK/ep-two.sh"
-check "entrypoint with two server lines fails the build" bash -c "! sh '$ADDON/patch-upstream-entrypoint.sh' '$WORK/ep-two.sh' '$WORK/ep-two.out' 2>/dev/null"
-check "Dockerfile runs the entrypoint patch script" grep -q 'patch-upstream-entrypoint.sh /entrypoint.sh /entrypoint-haos-secure.sh' "$ADDON/Dockerfile"
+echo "== Upstream entrypoint contract"
+EP_CHECK="$ADDON/check-upstream-entrypoint.sh"
+check "entrypoint (upstream v0.9.3) meets the contract" sh "$EP_CHECK" "$FIXTURES/entrypoint-upstream-v0.9.3.sh"
+check "entrypoint (upstream v0.9.1, no CONFIG_FILE) fails the build" bash -c "! sh '$EP_CHECK' '$FIXTURES/entrypoint-upstream-v0.9.1.sh' 2>/dev/null"
+ep_variant() {  # ep_variant <name> <sed expression or "prepend:<line>" or "append:<line>">
+  local out="$WORK/ep-$1.sh"
+  case "$2" in
+    prepend:*) { printf '%s\n' "${2#prepend:}"; cat "$FIXTURES/entrypoint-upstream-v0.9.3.sh"; } > "$out" ;;
+    append:*) { cat "$FIXTURES/entrypoint-upstream-v0.9.3.sh"; printf '%s\n' "${2#append:}"; } > "$out" ;;
+    *) sed -e "$2" "$FIXTURES/entrypoint-upstream-v0.9.3.sh" > "$out" ;;
+  esac
+  cmp -s "$out" "$FIXTURES/entrypoint-upstream-v0.9.3.sh" && { echo "variant $1 did not change the fixture"; return 1; }
+  ! sh "$EP_CHECK" "$out" 2>/dev/null
+}
+check "entrypoint without exec fails the build" ep_variant noexec 's#^exec /usr/bin/atvloadly#/usr/bin/atvloadly#'
+check "entrypoint with another CONFIG_FILE default fails the build" ep_variant otherdefault 's#CONFIG_FILE:-/data/config.yaml#CONFIG_FILE:-/data/other.yaml#'
+check "entrypoint with a fixed config path fails the build" ep_variant fixed 's#"${CONFIG_FILE:-/data/config.yaml}"#/data/config.yaml#'
+check "entrypoint that passes its own listen address fails the build" ep_variant listen 's#\(CONFIG_FILE:-/data/config.yaml}"\)#\1 --listen-addr 0.0.0.0#'
+check "entrypoint that passes --debug fails the build" ep_variant debug 's#\(CONFIG_FILE:-/data/config.yaml}"\)#\1 --debug#'
+check "entrypoint that passes a second config fails the build" ep_variant twoconfigs 's#server -p#server -c /data/x.yaml -p#'
+check "entrypoint that sets CONFIG_FILE fails the build" ep_variant setconfig 'prepend:CONFIG_FILE=/data/config.yaml'
+check "entrypoint that exports LISTEN_ADDR fails the build" ep_variant setlisten 'prepend:export LISTEN_ADDR=0.0.0.0'
+check "entrypoint that defaults MCP_TOKEN fails the build" ep_variant setmcp 'prepend:: "${MCP_TOKEN:=x}"'
+check "entrypoint with two server lines fails the build" ep_variant twoservers 'append:/usr/bin/atvloadly server -c /data/config.yaml'
+check "Dockerfile checks the upstream entrypoint" grep -q 'check-upstream-entrypoint.sh /entrypoint.sh' "$ADDON/Dockerfile"
+check "no derived entrypoint is built or run" bash -c "! grep -rq 'entrypoint-haos-secure' '$ADDON'"
 
 echo "== Avahi configuration edit"
 awk '/^grep -qx .\\\[server\\\]. "\$AVAHI_CONF"/{f=1;next} /^log "Avahi: interface/{f=0} f' "$ADDON/run-haos.sh" > "$WORK/avahi-block.sh"
@@ -210,18 +227,36 @@ mkdir -p "$WORK/www/assets"
 cp "$FIXTURES/stub-bundle.js" "$WORK/www/assets/index.js"
 printf '<!doctype html><html><head><script type="module" src="./assets/index.js"></script></head><body></body></html>\n' > "$WORK/www/index.html"
 printf '{"href":"/","path":"/apps/1/icon"}\n' > "$WORK/www/api.json"
+# The backend socket directory as run-haos.sh makes it: root:www-data 2750.
+# The workers (www-data) must also be able to pass through $WORK.
+chmod 0711 "$WORK"
+mkdir -m 0750 "$WORK/backend"; chown root:www-data "$WORK/backend"; chmod 2750 "$WORK/backend"
+SOCK="$WORK/backend/atvloadly.sock"
+MCP_TEST_PORT=15533
 # Render exactly as run-haos.sh does, listening on loopback for the test.
-sed -e "s/{{BACKEND_PORT}}/5533/g" -e "s/{{INGRESS_LISTEN}}/127.0.0.1:18099/g" \
-  "$ADDON/ingress-nginx.conf.template" > "$WORK/nginx.conf"
-check "no unrendered placeholders" bash -c "! grep -q '{{' '$WORK/nginx.conf'"
-# Test-only changes: admit the local test client, and keep pid/temp paths private.
-sed -i -e 's/allow 172.30.32.2;/allow 127.0.0.1;/' \
-       -e "s#pid /run/nginx-atvloadly.pid;#pid $WORK/nginx.pid;#" \
-       -e "s#/run/nginx-atvloadly/#$WORK/spool/#g" "$WORK/nginx.conf"
+render_nginx() {  # render_nginx on|off
+  sed -e "s#{{BACKEND_SOCKET}}#$SOCK#g" -e "s/{{INGRESS_LISTEN}}/127.0.0.1:18099/g" \
+    "$ADDON/ingress-nginx.conf.template" > "$WORK/nginx.conf"
+  if [[ "$1" == on ]]; then
+    sed -e "s/{{MCP_LISTEN}}/127.0.0.1:$MCP_TEST_PORT/g" "$ADDON/mcp-nginx.conf.template" > "$WORK/nginx-mcp.conf"
+  else
+    printf '# MCP is off: no MCP listener.\n' > "$WORK/nginx-mcp.conf"
+  fi
+  ! grep -q '{{' "$WORK/nginx.conf" "$WORK/nginx-mcp.conf" || return 1
+  # Test-only changes: admit the local test client, and keep pid/temp/include paths private.
+  sed -i -e 's/allow 172.30.32.2;/allow 127.0.0.1;/' \
+         -e "s#pid /run/nginx-atvloadly.pid;#pid $WORK/nginx.pid;#" \
+         -e "s#include /run/atvloadly-nginx-mcp.conf;#include $WORK/nginx-mcp.conf;#" \
+         -e "s#/run/nginx-atvloadly/#$WORK/spool/#g" "$WORK/nginx.conf"
+}
+check "rendered config has no placeholders (MCP off)" render_nginx off
+check "Ingress proxy passes to the Unix socket" grep -q "server unix:$SOCK;" "$WORK/nginx.conf"
 mkdir -p "$WORK/spool/proxy_temp" "$WORK/spool/client_temp"; chown -R www-data:www-data "$WORK/spool" 2>/dev/null
 check "nginx -t accepts rendered config" nginx -t -c "$WORK/nginx.conf"
-python3 -I "$FIXTURES/stub-backend.py" "$WORK/www" 5533 & PIDS+=($!)
-sleep 1
+python3 -I "$FIXTURES/stub-backend.py" "$WORK/www" "$SOCK" & PIDS+=($!)
+for _ in $(seq 1 50); do [[ -S "$SOCK" ]] && break; sleep 0.1; done
+check "stub socket gets the directory's group (setgid) and mode 0660" \
+  bash -c "[[ \"\$(stat -c '%U:%G %a' '$SOCK')\" == 'root:www-data 660' ]]"
 nginx -c "$WORK/nginx.conf" </dev/null >/dev/null 2>"$WORK/nginx.err"
 sleep 0.5
 IP='/api/hassio_ingress/AbC123_tok'
@@ -229,7 +264,7 @@ IP='/api/hassio_ingress/AbC123_tok'
 # pass JavaScript through byte for byte: rewriting "/api/..." here would double
 # the Ingress path for the API client, which resolves it against "./".
 "${C[@]}" -H "X-Ingress-Path: $IP" -o "$WORK/served.js" http://127.0.0.1:18099/assets/index.js
-cmp -s "$WORK/served.js" "$FIXTURES/stub-bundle.js" && ok "JavaScript passes through unchanged" || bad "JavaScript was rewritten"
+cmp -s "$WORK/served.js" "$FIXTURES/stub-bundle.js" && ok "JavaScript passes through unchanged, over the socket" || bad "JavaScript was rewritten or not served"
 HTML="$("${C[@]}" -H "X-Ingress-Path: $IP" http://127.0.0.1:18099/index.html)"
 [[ "$(grep -o 'haos-atv-fluid-layout' <<<"$HTML" | wc -l)" == 1 ]] && ok "layout style injected once into HTML" || bad "layout style injection"
 [[ "$HTML" == *'src="./assets/index.js"'* && "$HTML" != *"$IP"* ]] && ok "HTML asset path left relative" || bad "HTML asset path"
@@ -241,8 +276,9 @@ printf 'const u="/apps/1/icon";\n' > "$WORK/bad.js"
 check "integration checker flags a root-absolute URL" bash -c "! python3 -I '$ROOT/tests/integration/ingress_check.py' --scan '$WORK/bad.js' --ingress-path '$IP' >/dev/null"
 for p in /mcp /MCP /mcp/ /Mcp/x //mcp /m%63p /x/../mcp /mcp?x=1; do
   code="$("${C[@]}" --path-as-is -o /dev/null -w '%{http_code}' -H "X-Ingress-Path: $IP" "http://127.0.0.1:18099$p")"
-  [[ "$code" == 404 ]] && ok "MCP blocked: $p" || bad "MCP not blocked: $p -> $code"
+  [[ "$code" == 404 ]] && ok "MCP blocked on Ingress: $p" || bad "MCP not blocked on Ingress: $p -> $code"
 done
+check "MCP off: nothing listens on the MCP port" bash -c "! (exec 3<>/dev/tcp/127.0.0.1/$MCP_TEST_PORT) 2>/dev/null"
 OTHER_IP="$(python3 -I -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.connect(("192.0.2.123",9)); print(s.getsockname()[0])' 2>/dev/null)"
 if [[ -n "$OTHER_IP" && "$OTHER_IP" != 127.* ]]; then
   check "listener bound to the rendered address only (refused on $OTHER_IP)" \
@@ -250,41 +286,92 @@ if [[ -n "$OTHER_IP" && "$OTHER_IP" != 127.* ]]; then
 fi
 check "bash /dev/tcp readiness probe connects to the listener" bash -c '(exec 3<>/dev/tcp/127.0.0.1/18099) 2>/dev/null'
 
+echo "== MCP-only listener"
+check "rendered config has no placeholders (MCP on)" render_nginx on
+check "nginx -t accepts the config with the MCP listener" nginx -t -c "$WORK/nginx.conf"
+kill -HUP "$(cat "$WORK/nginx.pid")"
+for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$MCP_TEST_PORT") 2>/dev/null && break; sleep 0.1; done
+M="http://127.0.0.1:$MCP_TEST_PORT"
+mcp_seen() {  # mcp_seen <curl args...>: prints the path the backend received, or the HTTP status
+  local out
+  out="$("${C[@]}" --path-as-is -w '\n%{http_code}' "$@")" || { echo curl-failed; return; }
+  if [[ "${out##*$'\n'}" == 200 ]]; then
+    python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["marker"], d["method"], d["path"], d["auth"])' "${out%$'\n'*}"
+  else
+    echo "${out##*$'\n'}"
+  fi
+}
+[[ "$(mcp_seen "$M/mcp")" == 'MCP-REACHED GET /mcp False' ]] && ok "MCP port: GET /mcp reaches the backend as /mcp" || bad "MCP port: GET /mcp -> $(mcp_seen "$M/mcp")"
+[[ "$(mcp_seen "$M/mcp?session=1")" == 'MCP-REACHED GET /mcp?session=1 False' ]] && ok "MCP port: query string passed on" || bad "MCP port: /mcp?session=1"
+[[ "$(mcp_seen -X POST -H 'Authorization: Bearer x' -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0"}' "$M/mcp")" == 'MCP-REACHED POST /mcp True' ]] \
+  && ok "MCP port: POST /mcp passes the body and the Authorization header" || bad "MCP port: POST /mcp"
+for p in / /index.html /api/version /api/accounts /healthcheck /MCP /Mcp /mcp/ /mcp/x //mcp /m%63p /%6Dcp /x/../mcp /mcp/../api/version /mcp%2f /mcp%3Fx /mcp/%2e%2e/api/version '/mcp;x' /mcp.json; do
+  got="$(mcp_seen "$M$p")"
+  [[ "$got" == 404 ]] && ok "MCP port: $p -> 404" || bad "MCP port: $p -> $got"
+done
+got="$(mcp_seen -H 'Host: 127.0.0.1' -H 'X-Original-URL: /api/accounts' "$M/mcp")"
+[[ "$got" == 'MCP-REACHED GET /mcp False' ]] && ok "MCP port: rewrite headers do not change the path" || bad "MCP port: rewrite headers -> $got"
+check "MCP port is bound to loopback only" bash -c "[[ -z '$OTHER_IP' || '$OTHER_IP' == 127.* ]] || ! (exec 3<>/dev/tcp/$OTHER_IP/$MCP_TEST_PORT) 2>/dev/null"
+for p in /mcp /MCP /mcp/; do
+  code="$("${C[@]}" --path-as-is -o /dev/null -w '%{http_code}' -H "X-Ingress-Path: $IP" "http://127.0.0.1:18099$p")"
+  [[ "$code" == 404 ]] && ok "MCP on: still blocked on Ingress: $p" || bad "MCP on: not blocked on Ingress: $p -> $code"
+done
+kill "$(cat "$WORK/nginx.pid")" 2>/dev/null; sleep 0.3
+
 echo "== Health check (temporary sockets under /run)"
 HC_OK=true
-for f in /run/atvloadly-backend-port /run/atvloadly-ingress-host /run/atvloadly-secure-config.yaml /run/atvloadly-http-health /run/avahi-daemon/socket /run/dbus/system_bus_socket; do
+for f in /run/atvloadly-backend /run/atvloadly-mcp-port /run/atvloadly-ingress-host /run/atvloadly-secure-config.yaml /run/atvloadly-http-health /run/avahi-daemon/socket /run/dbus/system_bus_socket; do
   [[ -e "$f" ]] && { echo "SKIP  health check: $f already exists on this machine"; HC_OK=false; }
 done
 if [[ "$HC_OK" == true ]]; then
   [[ -d /run/avahi-daemon ]] || { mkdir -p /run/avahi-daemon; CREATED+=(/run/avahi-daemon); }
   [[ -d /run/dbus ]] || { mkdir -p /run/dbus; CREATED+=(/run/dbus); }
-  CREATED+=(/run/atvloadly-backend-port /run/atvloadly-ingress-host /run/atvloadly-secure-config.yaml /run/avahi-daemon/socket /run/dbus/system_bus_socket)
+  mkdir -p /run/atvloadly-backend
+  CREATED+=(/run/atvloadly-backend /run/atvloadly-mcp-port /run/atvloadly-ingress-host /run/atvloadly-secure-config.yaml /run/atvloadly-http-health /run/avahi-daemon/socket /run/dbus/system_bus_socket)
   python3 -I - <<'PY' & PIDS+=($!)
 import socket, time
 socks = []
-for path in ('/run/avahi-daemon/socket', '/run/dbus/system_bus_socket'):
+for path in ('/run/avahi-daemon/socket', '/run/dbus/system_bus_socket', '/run/atvloadly-backend/atvloadly.sock'):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind(path); s.listen(8); socks.append(s)
+s = socket.socket(); s.bind(('127.0.0.1', 18099)); s.listen(8); socks.append(s)
 time.sleep(30)
 PY
   sleep 0.5
   touch /run/atvloadly-secure-config.yaml
-  printf '5533\n' > /run/atvloadly-backend-port
   printf '127.0.0.1\n' > /run/atvloadly-ingress-host
+  record() { printf '%s %s %s\n' "$(( EPOCHSECONDS + $1 ))" "$(( EPOCHSECONDS + $2 ))" "$3" > /run/atvloadly-http-health; }
+  record 0 60 'healthy: healthy'
   check "healthcheck passes with all listeners up" bash "$ADDON/healthcheck.sh"
-  printf '5534\n' > /run/atvloadly-backend-port
-  check "healthcheck fails when the backend port is not listening" bash -c "! bash '$ADDON/healthcheck.sh'"
+  mv /run/atvloadly-backend/atvloadly.sock /run/atvloadly-backend/moved.sock
+  check "healthcheck fails when the backend socket is gone" bash -c "! bash '$ADDON/healthcheck.sh'"
   check "healthcheck names the failed component" \
-    bash -c "bash '$ADDON/healthcheck.sh' 2>&1 >/dev/null | grep -q 'atvloadly backend 127.0.0.1:5534'"
-  printf '5533\n' > /run/atvloadly-backend-port
-  [[ -e /run/atvloadly-http-health ]] || CREATED+=(/run/atvloadly-http-health)
-  printf 'failing 2/3: no answer within 10s\n' > /run/atvloadly-http-health
-  check "healthcheck reports a failing HTTP check" \
-    bash -c "bash '$ADDON/healthcheck.sh' 2>&1 >/dev/null | grep -q 'atvloadly HTTP check failing 2/3'"
-  check "healthcheck --sockets-only ignores the HTTP state" bash "$ADDON/healthcheck.sh" --sockets-only
-  printf 'expired: some enabled apps have expired signatures\n' > /run/atvloadly-http-health
+    bash -c "bash '$ADDON/healthcheck.sh' 2>&1 >/dev/null | grep -q 'atvloadly backend socket /run/atvloadly-backend/atvloadly.sock'"
+  mv /run/atvloadly-backend/moved.sock /run/atvloadly-backend/atvloadly.sock
+  printf '18792\n' > /run/atvloadly-mcp-port
+  check "healthcheck fails when the MCP listener is down" \
+    bash -c "bash '$ADDON/healthcheck.sh' 2>&1 >/dev/null | grep -q 'MCP listener 127.0.0.1:18792'"
+  printf '18099\n' > /run/atvloadly-mcp-port
+  check "healthcheck rejects an invalid MCP port record" bash -c "! bash '$ADDON/healthcheck.sh'"
+  rm -f /run/atvloadly-mcp-port
+  record -100 60 'failing 2/3: no answer within 10s'
+  check "one failure policy: a counted HTTP failure is left to the start script" bash "$ADDON/healthcheck.sh"
+  record -100 -5 'failing 1/3: no answer within 10s'
+  check "healthcheck fails when the HTTP record is overdue" \
+    bash -c "bash '$ADDON/healthcheck.sh' 2>&1 >/dev/null | grep -q 'record overdue by [0-9]*s (last: failing 1/3'"
+  check "healthcheck --sockets-only ignores the HTTP record" bash "$ADDON/healthcheck.sh" --sockets-only
+  record -400 -1 'healthy: healthy'
+  check "a healthy record that is overdue fails too" bash -c "! bash '$ADDON/healthcheck.sh'"
+  record 0 20 'pending: no HTTP check yet'
+  check "a pending record within its time passes" bash "$ADDON/healthcheck.sh"
+  record 0 300 'expired: some enabled apps have expired signatures'
   check "healthcheck passes when apps have expired" bash "$ADDON/healthcheck.sh"
+  printf 'healthy: an old-format record\n' > /run/atvloadly-http-health
+  check "healthcheck fails on a malformed record" \
+    bash -c "bash '$ADDON/healthcheck.sh' 2>&1 >/dev/null | grep -q 'record malformed'"
   rm -f /run/atvloadly-http-health
-  rm -f /run/atvloadly-backend-port
+  check "healthcheck fails without the HTTP record" bash -c "! bash '$ADDON/healthcheck.sh'"
+  record 0 60 'healthy: healthy'
+  rm -f /run/atvloadly-ingress-host
   check "healthcheck fails without runtime state" bash -c "! bash '$ADDON/healthcheck.sh'"
 fi
 

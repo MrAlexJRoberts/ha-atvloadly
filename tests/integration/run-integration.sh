@@ -14,9 +14,14 @@
 # address 172.30.32.2 (and one at 172.30.32.3, which must be refused). The
 # client is the app image itself, so nothing else is pulled.
 #
-# Before that, a start without a hassio interface must fail. A second start on
-# the same data turns MCP on with a token and checks that it needs the token
-# and stays off the Ingress path.
+# Before that, a start without a hassio interface must fail. The first start
+# has a hostile saved config and environment (listen on all interfaces, MCP on)
+# that must change nothing. atvloadly must serve only on its private Unix
+# socket: a container sharing the app's network namespace, as every
+# host-network process on HAOS does, must not reach it. A second start on the
+# same data turns MCP on with a token and checks that only /mcp is reachable,
+# on 127.0.0.1:5533, that it needs the token, and that it stays off the
+# Ingress path.
 set -euo pipefail
 
 IMAGE="${1:?usage: run-integration.sh <image>}"
@@ -26,6 +31,7 @@ APP="atv-it-app-$$"
 APP_IP=172.30.32.10
 INGRESS_PATH=/api/hassio_ingress/CItoken
 MCP_TOKEN=ci-token-0123456789abcdef
+SOCK=/run/atvloadly-backend/atvloadly.sock
 DATA="$(mktemp -d)"
 FAILED=0
 
@@ -41,7 +47,7 @@ cleanup() {
     log "App log (last 200 lines)"
     docker logs --tail 200 "$APP" 2>&1 || true
   fi
-  docker rm -f "$APP" "$APP-nobridge" >/dev/null 2>&1 || true
+  docker rm -f "$APP" "$APP-nobridge" "$APP-neighbour" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
   # The app runs as root and locks down /data, so hand it back before removing.
   docker run --rm -v "$DATA:/data" --entrypoint chown "$IMAGE" -R "$(id -u):$(id -g)" /data >/dev/null 2>&1 || true
@@ -74,8 +80,9 @@ JSON
 
 # Like the Supervisor, start a new container each time, on the same data. The
 # app's interface is named hassio, as the bridge is on a Home Assistant host.
+# Extra arguments go to docker run.
 start_app() {
-  docker run -d --name "$APP" -v "$DATA:/data" \
+  docker run -d --name "$APP" -v "$DATA:/data" "$@" \
     --network "name=$NET,ip=$APP_IP,driver-opt=com.docker.network.endpoint.ifname=hassio" "$IMAGE" >/dev/null
   local ready=false running
   for _ in $(seq 1 120); do
@@ -100,15 +107,30 @@ stop_app() {
   elapsed=$(( $(date +%s) - start ))
   code="$(docker inspect --format '{{.State.ExitCode}}' "$APP")"
   if (( elapsed < 20 )); then pass "docker stop finished in ${elapsed}s"; else fail "docker stop took ${elapsed}s"; fi
+  [[ "$code" == 0 ]] && pass "stop exit status 0" || fail "stop exit status $code"
   app_log_has 'Shutdown completed after Supervisor stop request' \
-    && pass "clean shutdown logged (exit code $code)" || fail "no clean shutdown message (exit code $code)"
+    && pass "clean shutdown logged" || fail "no clean shutdown message"
 }
 
-# Result of an MCP initialize request to the backend, from inside the app (the
-# backend only listens on the app's loopback): "initialized", an HTTP status,
-# or why a 200 response was not a valid initialize result. See mcp_check.py.
+# One GET with the path exactly as given: in the app (target is the backend
+# socket or a loopback port) or, with "neighbour", from a container sharing
+# the app's network namespace but not its filesystem, as a host-network
+# process on HAOS would. Prints the status or "error: <reason>".
+raw_get() {  # raw_get [neighbour] <target> <path>
+  if [[ "$1" == neighbour ]]; then
+    shift
+    docker run --rm -i --network "container:$APP" --entrypoint python3 "$IMAGE" -I - "$@" < "$HERE/raw_get.py"
+  else
+    docker exec -i "$APP" python3 -I - "$@" < "$HERE/raw_get.py"
+  fi
+}
+
+# Result of an MCP initialize request to 127.0.0.1:5533/mcp from a container
+# sharing the app's network namespace, as an MCP client on the HAOS host would
+# send it: "initialized", an HTTP status, "request failed: ..." or why a 200
+# response was not a valid initialize result. See mcp_check.py.
 mcp_probe() {  # mcp_probe [token]
-  docker exec -i -e TOKEN="${1:-}" "$APP" python3 -I - < "$HERE/mcp_check.py"
+  docker run --rm -i --network "container:$APP" -e TOKEN="${1:-}" --entrypoint python3 "$IMAGE" -I - < "$HERE/mcp_check.py"
 }
 
 log "Fail closed without the hassio bridge"
@@ -130,8 +152,22 @@ else
   printf '%s\n' "$nobridge_log" | tail -20
 fi
 
+log "Hostile saved config and environment"
+# The saved config asks for every interface and MCP without the app option;
+# the environment tries atvloadly's own overrides. None of it may apply.
+docker run --rm -v "$DATA:/data" --entrypoint python3 "$IMAGE" -I -c '
+import yaml
+with open("/keep/config.yaml") as f:
+    cfg = yaml.safe_load(f) or {}
+cfg.setdefault("server", {})["listen_addr"] = "0.0.0.0"
+cfg["mcp"] = {"enabled": True, "token": "saved-token-0123456789abcdef"}
+with open("/data/config.yaml", "w") as f:
+    yaml.safe_dump(cfg, f)
+'
+saved_before="$(docker run --rm -v "$DATA:/data" --entrypoint sha256sum "$IMAGE" /data/config.yaml)"
+
 log "Start $IMAGE"
-start_app
+start_app -e LISTEN_ADDR=0.0.0.0 -e CONFIG_FILE=/data/config.yaml -e MCP_ENABLED=true -e MCP_TOKEN=env-token-0123456789abcdef
 
 log "Startup decisions"
 app_log_has "Starting Ingress proxy on $APP_IP:18099 " \
@@ -149,17 +185,54 @@ app_log_has 'network_interface auto: using default-route interface' \
 docker exec "$APP" python3 -I -c '
 import yaml, sys
 cfg = yaml.safe_load(open("/run/atvloadly-secure-config.yaml"))
-assert cfg["server"]["listen_addr"] == "127.0.0.1", cfg["server"]
+assert cfg["server"]["listen_addr"] == "unix:/run/atvloadly-backend/atvloadly.sock", cfg["server"]
 assert cfg["mcp"]["enabled"] is False, cfg.get("mcp")
-' && pass "runtime config forces loopback and mcp.enabled false" || fail "runtime config"
-docker exec "$APP" sh -c 'grep -q "^exec /usr/bin/atvloadly server .* -c /run/atvloadly-secure-config.yaml" /entrypoint-haos-secure.sh' \
-  && pass "patched entrypoint execs the server with the runtime config" || fail "patched entrypoint"
-health="$(docker exec "$APP" python3 -I /usr/local/share/atvloadly/http-health.py 5533 2>&1)" && rc=0 || rc=$?
-[[ "$rc" == 0 && "$health" == healthy ]] && pass "HTTP check: upstream /healthcheck answers healthy" \
+' && pass "runtime config: private socket and mcp.enabled false, despite the saved config" || fail "runtime config"
+saved_after="$(docker exec "$APP" sha256sum /data/config.yaml)"
+[[ "$saved_after" == "$saved_before" ]] && pass "saved /data/config.yaml left unchanged" || fail "saved /data/config.yaml was changed"
+app_log_has 'atvloadly isolation verified: Unix socket only' \
+  && pass "startup verified the isolation (server command line, socket, no TCP listener)" || fail "startup isolation check not logged"
+# The same check again, independently of the start script.
+docker exec "$APP" sh -c 'for p in /proc/[0-9]*; do [ "$(readlink "$p/exe")" = /usr/bin/atvloadly ] && echo "${p#/proc/}"; done' > "$DATA.pids" || true
+if [[ "$(wc -l < "$DATA.pids")" == 1 ]] \
+   && docker exec "$APP" python3 -I /usr/local/share/atvloadly/check-backend.py "$(cat "$DATA.pids")" "$SOCK"; then
+  pass "one atvloadly process: runtime config, socket root:www-data 0660, no TCP listener"
+else
+  fail "atvloadly process isolation ($(wc -l < "$DATA.pids") process(es))"
+fi
+rm -f "$DATA.pids"
+health="$(docker exec "$APP" python3 -I /usr/local/share/atvloadly/http-health.py "$SOCK" 2>&1)" && rc=0 || rc=$?
+[[ "$rc" == 0 && "$health" == healthy ]] && pass "HTTP check over the socket: upstream /healthcheck answers healthy" \
   || fail "HTTP check: exit $rc, $health (has upstream's /healthcheck changed?)"
-status="$(mcp_probe)" || status=error
-[[ "$status" == 404 ]] && pass "MCP off: backend returns 404 for /mcp" || fail "MCP off: backend returned $status for /mcp"
+version="$(docker exec "$APP" python3 -I /usr/local/share/atvloadly/http-health.py --version "$SOCK" 2>&1)" \
+  && pass "readiness: /api/version answers atvloadly's JSON ($version)" || fail "readiness check: $version"
+status="$(raw_get "$SOCK" /mcp)"
+[[ "$status" == 404 ]] && pass "MCP off: the backend itself returns 404 for /mcp" || fail "MCP off: backend returned $status for /mcp"
+status="$(mcp_probe)"
+[[ "$status" == "request failed: "* ]] && pass "MCP off: nothing listens on 127.0.0.1:5533 ($status)" || fail "MCP off: 127.0.0.1:5533 answered $status"
 ! app_log_has 'MCP endpoint enabled' && pass "MCP off: upstream did not start the MCP endpoint" || fail "MCP off: upstream started the MCP endpoint"
+
+log "Isolation from the host network"
+# A container sharing the app's network namespace, but not its filesystem,
+# stands in for Home Assistant Core and other host-network processes.
+for target in 127.0.0.1:5533 "$APP_IP:5533" "$SOCK"; do
+  status="$(raw_get neighbour "$target" /api/version)"
+  [[ "$status" == error:* ]] && pass "host-network neighbour cannot reach the backend at $target ($status)" \
+    || fail "host-network neighbour reached $target: $status"
+done
+listeners="$(docker run --rm --network "container:$APP" --entrypoint python3 "$IMAGE" -I -c '
+import socket
+for name in ("tcp", "tcp6"):
+    try:
+        lines = open(f"/proc/net/{name}").read().splitlines()[1:]
+    except FileNotFoundError:
+        continue
+    for line in lines:
+        f = line.split()
+        if f[3] == "0A":
+            print(name, f[1])
+')" || listeners="(could not list: exit $?)"
+printf 'TCP listeners in the app network namespace:\n%s\n' "${listeners:-  (none)}"
 
 log "Ingress proxy, as the Supervisor (172.30.32.2)"
 if client 172.30.32.2 /checks/ingress_check.py --base "http://$APP_IP:18099" --ingress-path "$INGRESS_PATH"; then
@@ -214,9 +287,11 @@ start_app
 docker exec -e TOKEN="$MCP_TOKEN" "$APP" python3 -I -c '
 import os, yaml
 cfg = yaml.safe_load(open("/run/atvloadly-secure-config.yaml"))
-assert cfg["server"]["listen_addr"] == "127.0.0.1", cfg["server"]
+assert cfg["server"]["listen_addr"] == "unix:/run/atvloadly-backend/atvloadly.sock", cfg["server"]
 assert cfg["mcp"]["enabled"] is True and cfg["mcp"]["token"] == os.environ["TOKEN"], "mcp settings"
-' && pass "runtime config enables MCP with the token, still on loopback" || fail "runtime config with MCP token"
+' && pass "runtime config enables MCP with the token, still on the private socket" || fail "runtime config with MCP token"
+app_log_has 'atvloadly isolation verified: Unix socket only' \
+  && pass "startup verified the isolation with MCP on" || fail "startup isolation check not logged with MCP on"
 app_log_has 'MCP endpoint enabled' && pass "upstream started the MCP endpoint" || fail "upstream did not start the MCP endpoint"
 ! app_log_has "$MCP_TOKEN" && pass "token does not appear in the log" || fail "token appears in the log"
 # No process's command line or environment carries the token (this check's own
@@ -240,6 +315,13 @@ status="$(mcp_probe wrong-token-0123456789)" || status=error
 [[ "$status" == 401 ]] && pass "MCP with a wrong token: 401" || fail "MCP with a wrong token: $status"
 status="$(mcp_probe "$MCP_TOKEN")" || status=error
 [[ "$status" == initialized ]] && pass "MCP with the token: initialize returns atvloadly's server info" || fail "MCP with the token: $status"
+# The MCP port passes /mcp and nothing else, whatever the spelling.
+for p in /api/version /api/accounts /healthcheck / /MCP /mcp/ /mcp/x //mcp /m%63p /x/../mcp /mcp/../api/version /mcp/%2e%2e/api/version; do
+  status="$(raw_get neighbour 127.0.0.1:5533 "$p")"
+  [[ "$status" == 404 ]] && pass "MCP port: $p -> 404" || fail "MCP port: $p -> $status"
+done
+status="$(raw_get neighbour "$APP_IP:5533" /mcp)"
+[[ "$status" == error:* ]] && pass "MCP port is on loopback only ($APP_IP:5533: $status)" || fail "MCP port reachable on $APP_IP: $status"
 if client 172.30.32.2 /checks/ingress_check.py --base "http://$APP_IP:18099" --ingress-path "$INGRESS_PATH"; then
   pass "Ingress checks with MCP on (/mcp still blocked)"
 else

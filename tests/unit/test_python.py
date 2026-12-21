@@ -32,9 +32,11 @@ render = load('render_runtime_config', ROOT / 'atvloadly' / 'render-runtime-conf
 ingress = load('ingress_check', ROOT / 'tests' / 'integration' / 'ingress_check.py')
 mcp_check = load('mcp_check', ROOT / 'tests' / 'integration' / 'mcp_check.py')
 http_health = load('http_health', ROOT / 'atvloadly' / 'http-health.py')
+check_backend = load('check_backend', ROOT / 'atvloadly' / 'check-backend.py')
 trivy_report = load('trivy_report', ROOT / 'scripts' / 'trivy_report.py')
 
 NEW_DIGEST = 'sha256:' + 'a' * 64
+SOCKET = '/run/atvloadly-backend/atvloadly.sock'
 
 
 def load_migration_helper():
@@ -268,17 +270,17 @@ class TestRenderRuntimeConfig(unittest.TestCase):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
 
-    def run_main(self, source_text, mcp='false', token=None):
+    def run_main(self, source_text, mcp='false', token=None, listen_socket=SOCKET):
         src, dst = self.tmp / 'config.yaml', self.tmp / 'runtime.yaml'
         src.write_text(source_text, encoding='utf-8')
         env = dict(os.environ)
         env.pop('ATV_MCP_TOKEN', None)
         if token is not None:
             env['ATV_MCP_TOKEN'] = token
-        err = io.StringIO()
-        with mock.patch.dict(os.environ, env, clear=True), redirect_stderr(err):
-            code = render.main([str(src), str(dst), '--mcp-enabled', mcp])
-        self.stderr = err.getvalue()
+        err, out = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), redirect_stderr(err), redirect_stdout(out):
+            code = render.main([str(src), str(dst), '--listen-socket', listen_socket, '--mcp-enabled', mcp])
+        self.stderr, self.stdout = err.getvalue(), out.getvalue()
         return code, src, dst
 
     def runtime_mcp(self, source_text, mcp, token=None):
@@ -287,13 +289,15 @@ class TestRenderRuntimeConfig(unittest.TestCase):
         self.assertEqual(code, 0)
         return yaml.safe_load(dst.read_text())['mcp']
 
-    def test_forces_loopback_and_sets_mcp_keeping_other_keys(self):
+    def test_forces_the_socket_and_sets_mcp_keeping_other_keys(self):
         import yaml
         code, src, dst = self.run_main(
-            'server:\n  work_dir: /data\n  listen_addr: 0.0.0.0\nlog:\n  log_file: /data/app.log\nmcp:\n  token: keep-me\n', 'false')
+            'server:\n  work_dir: /data\n  listen_addr: 0.0.0.0\n  port: 80\nlog:\n  log_file: /data/app.log\n'
+            'mcp:\n  token: keep-me\n', 'false')
         self.assertEqual(code, 0)
+        self.assertEqual(self.stdout, 'mcp=off\n')
         cfg = yaml.safe_load(dst.read_text())
-        self.assertEqual(cfg['server'], {'work_dir': '/data', 'listen_addr': '127.0.0.1'})
+        self.assertEqual(cfg['server'], {'work_dir': '/data', 'listen_addr': f'unix:{SOCKET}', 'port': 80})
         self.assertEqual(cfg['log'], {'log_file': '/data/app.log'})
         self.assertEqual(cfg['mcp'], {'token': 'keep-me', 'enabled': False})
         self.assertEqual(stat.S_IMODE(os.stat(dst).st_mode), 0o600)
@@ -305,6 +309,8 @@ class TestRenderRuntimeConfig(unittest.TestCase):
         for token in (None, '', 'short-token', 'has spaces in the middle'):
             self.assertIs(self.runtime_mcp('server:\n  work_dir: /data\n', 'true', token)['enabled'], False, token)
             self.assertIn('MCP stays off', self.stderr)
+            # The caller opens the MCP listener only on mcp=on.
+            self.assertEqual(self.stdout, 'mcp=off\n')
 
     def test_mcp_enabled_with_token_option(self):
         token = 'ci-token-0123456789abcdef'
@@ -312,6 +318,7 @@ class TestRenderRuntimeConfig(unittest.TestCase):
         self.assertEqual(mcp, {'token': token, 'enabled': True})
         self.assertIn('MCP enabled', self.stderr)
         self.assertNotIn(token, self.stderr)
+        self.assertEqual(self.stdout, 'mcp=on\n')
 
     def test_mcp_enabled_with_token_in_persisted_config(self):
         mcp = self.runtime_mcp('mcp:\n  token: token-set-in-config-0123\n', 'true', '')
@@ -360,7 +367,16 @@ class TestRenderRuntimeConfig(unittest.TestCase):
         for text in ('', 'server:\n', 'server: null\n'):
             code, _, dst = self.run_main(text)
             self.assertEqual(code, 0, text)
-            self.assertEqual(yaml.safe_load(dst.read_text())['server']['listen_addr'], '127.0.0.1')
+            self.assertEqual(yaml.safe_load(dst.read_text())['server']['listen_addr'], f'unix:{SOCKET}')
+
+    def test_rejects_an_unsafe_socket_path(self):
+        for path in ('relative.sock', '/run/a b.sock', '/run/../etc/x.sock', '/run//x.sock', '/run/./x.sock',
+                     '/run/x.sock\n', '/' + 'a' * 120, '/run/$(id).sock', ''):
+            code, _, dst = self.run_main('server:\n  work_dir: /data\n', listen_socket=path)
+            self.assertEqual(code, 1, path)
+            self.assertIn('invalid listen socket path', self.stderr)
+            self.assertFalse(dst.exists(), path)
+            self.assertEqual(self.stdout, '')
 
     def test_rejects_invalid_config(self):
         for text in ('- a\n- list\n', 'server: [1, 2]\n', 'server: {\n'):
@@ -554,43 +570,38 @@ class TestMcpCheck(unittest.TestCase):
 
 
 class TestHttpHealth(unittest.TestCase):
-    """http-health.py against upstream's /healthcheck answers (stub backend)."""
+    """http-health.py over a Unix socket against upstream's answers (stub backend)."""
 
     def setUp(self):
-        import socket
         import subprocess
+        import time
         self.www = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.www)
-        with socket.socket() as s:
-            s.bind(('127.0.0.1', 0))
-            self.port = s.getsockname()[1]
+        self.sock = str(self.www / 'backend.sock')
         self.server = subprocess.Popen([sys.executable, '-I', str(ROOT / 'tests' / 'fixtures' / 'stub-backend.py'),
-                                        str(self.www), str(self.port)])
+                                        str(self.www), self.sock])
         self.addCleanup(self.server.wait)
         self.addCleanup(self.server.kill)
-        import time
         for _ in range(50):
-            try:
-                socket.create_connection(('127.0.0.1', self.port), timeout=1).close()
+            if os.path.exists(self.sock):
                 break
-            except OSError:
-                time.sleep(0.1)
+            time.sleep(0.1)
 
     def mode(self, mode):
         (self.www / 'healthcheck.mode').write_text(mode)
 
     def test_healthy(self):
-        self.assertEqual(http_health.probe(self.port, 5), (http_health.OK, 'healthy'))
+        self.assertEqual(http_health.probe(self.sock, 5), (http_health.OK, 'healthy'))
 
     def test_expired_apps_are_not_a_failure(self):
         self.mode('expired')
-        code, text = http_health.probe(self.port, 5)
+        code, text = http_health.probe(self.sock, 5)
         self.assertEqual(code, http_health.EXPIRED)
         self.assertIn('expired', text)
 
     def test_database_error_is_a_failure(self):
         self.mode('dberror')
-        code, text = http_health.probe(self.port, 5)
+        code, text = http_health.probe(self.sock, 5)
         self.assertEqual(code, http_health.FAILED)
         self.assertIn('database error', text)
 
@@ -598,17 +609,45 @@ class TestHttpHealth(unittest.TestCase):
         import time
         self.mode('hang')
         start = time.monotonic()
-        code, text = http_health.probe(self.port, 1)
+        code, text = http_health.probe(self.sock, 1)
         self.assertEqual(code, http_health.FAILED)
         self.assertIn('no answer within 1s', text)
-        self.assertLess(time.monotonic() - start, 3)
+        self.assertLess(time.monotonic() - start, 2)
+
+    def test_timeout_covers_the_whole_request(self):
+        # One byte a second never trips a per-read timeout; the deadline must.
+        import time
+        self.mode('drip')
+        start = time.monotonic()
+        code, text = http_health.probe(self.sock, 2.5)
+        self.assertEqual((code, text), (http_health.FAILED, 'no answer within 2.5s'))
+        self.assertLess(time.monotonic() - start, 3.5)
+
+    def test_redirects_are_not_followed(self):
+        self.mode('redirect')
+        code, text = http_health.probe(self.sock, 5)
+        self.assertEqual(code, http_health.UNKNOWN)
+        self.assertIn('answered 302', text)
+
+    def test_reads_a_bounded_body(self):
+        self.mode('huge')
+        with mock.patch.object(http_health.http.client.HTTPResponse, 'read',
+                               autospec=True, side_effect=http_health.http.client.HTTPResponse.read) as read:
+            code, _ = http_health.probe(self.sock, 5)
+        self.assertEqual(code, http_health.UNKNOWN)
+        self.assertEqual([c.args[1:] for c in read.call_args_list], [(http_health.MAX_BODY,)])
 
     def test_connection_refused_is_a_failure(self):
         self.server.kill()
         self.server.wait()
-        code, text = http_health.probe(self.port, 2)
+        code, text = http_health.probe(self.sock, 2)
         self.assertEqual(code, http_health.FAILED)
         self.assertIn('request failed', text)
+
+    def test_missing_socket_is_a_failure(self):
+        code, text = http_health.probe(str(self.www / 'nothing.sock'), 2)
+        self.assertEqual(code, http_health.FAILED)
+        self.assertIn('No such file', text)
 
     def test_other_answers(self):
         self.assertEqual(http_health.classify(404, b'Cannot GET /healthcheck')[0], http_health.UNKNOWN)
@@ -616,16 +655,132 @@ class TestHttpHealth(unittest.TestCase):
         self.assertEqual(http_health.classify(500, b'<html>oops</html>')[0], http_health.FAILED)
         self.assertEqual(http_health.classify(503, b'not json')[0], http_health.FAILED)
 
+    def test_version(self):
+        self.assertEqual(http_health.probe_version(self.sock, 5), (http_health.OK, 'v0.9.3'))
+
+    def test_version_needs_atvloadlys_answer(self):
+        bad = [(200, b'<html>proxy page</html>'), (200, b'{"code":200,"msg":"success","data":"v0.9.3"}'),
+               (200, b'{"code":-1,"data":{"version":"v0.9.3"}}'), (200, b'{"code":200,"data":{"version":""}}'),
+               (200, b'{"code":200,"data":{"version":"latest"}}'), (502, b'Bad Gateway'), (200, b'[]')]
+        for status, body in bad:
+            self.assertEqual(http_health.classify_version(status, body)[0], http_health.FAILED, body)
+        for version in ('v0.9.3', '0.9.3', 'v0.10.0-rc.1', '1.2'):
+            body = json.dumps({'code': 200, 'msg': 'success', 'data': {'version': version}}).encode()
+            self.assertEqual(http_health.classify_version(200, body), (http_health.OK, version))
+
     def test_command_line_exit_codes(self):
         import subprocess
-        script = [sys.executable, '-I', str(ROOT / 'atvloadly' / 'http-health.py'), str(self.port), '5']
-        self.assertEqual(subprocess.run(script, capture_output=True).returncode, 0)
+        script = [sys.executable, '-I', str(ROOT / 'atvloadly' / 'http-health.py')]
+        self.assertEqual(subprocess.run(script + [self.sock, '5'], capture_output=True).returncode, 0)
         self.mode('expired')
-        self.assertEqual(subprocess.run(script, capture_output=True).returncode, 3)
+        self.assertEqual(subprocess.run(script + [self.sock, '5'], capture_output=True).returncode, 3)
         self.mode('dberror')
-        result = subprocess.run(script, capture_output=True, text=True)
+        result = subprocess.run(script + [self.sock, '5'], capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn('database error', result.stdout)
+        result = subprocess.run(script + ['--version', self.sock, '0.500'], capture_output=True, text=True)
+        self.assertEqual((result.returncode, result.stdout), (0, 'v0.9.3\n'))
+        for bad in (['5533'], [self.sock, '0'], [self.sock, 'x'], [], ['--version']):
+            self.assertEqual(subprocess.run(script + bad, capture_output=True).returncode, 2, bad)
+
+
+@unittest.skipUnless(os.geteuid() == 0, 'needs root: changes ownership and switches user')
+class TestCheckBackend(unittest.TestCase):
+    """check-backend.py against a stand-in server process (root only)."""
+
+    def setUp(self):
+        import grp
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        os.chmod(self.tmp, 0o711)
+        self.dir = self.tmp / 'backend'
+        self.dir.mkdir(mode=0o750)
+        os.chown(self.dir, 0, grp.getgrnam('www-data').gr_gid)
+        os.chmod(self.dir, 0o2750)
+        self.sock = str(self.dir / 'atvloadly.sock')
+        self.config = str(self.tmp / 'runtime.yaml')
+
+    def server(self, *, tcp=False, env_extra=None, args=None, mode=0o660):
+        """A process shaped like the server: a Unix listener at self.sock, and a TCP one if asked."""
+        import subprocess
+        import time
+        code = ('import os, socket, sys, time\n'
+                's = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); os.chmod(sys.argv[1], int(sys.argv[2], 8))\n'
+                'if sys.argv[3] == "tcp":\n'
+                '    t = socket.socket(); t.bind(("127.0.0.1", 0)); t.listen()\n'
+                'print("up", flush=True); time.sleep(60)\n')
+        env = {'PATH': '/usr/bin:/bin', 'LISTEN_ADDR': f'unix:{self.sock}', 'CONFIG_FILE': self.config,
+               **(env_extra or {})}
+        script = self.tmp / 'server.py'
+        script.write_text(code)
+        argv = [sys.executable, '-I', str(script), self.sock, f'{mode:o}', 'tcp' if tcp else 'unix']
+        argv += args if args is not None else ['server', '-p', '5533', '-c', self.config]
+        proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        proc.stdout.readline()
+        time.sleep(0.1)
+        return proc.pid
+
+    def problems(self, pid):
+        server = os.path.realpath(sys.executable)
+        with mock.patch.object(check_backend, 'SERVER', server), \
+             mock.patch.object(check_backend, 'RUNTIME_CONFIG', self.config):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                code = check_backend.main([str(pid), self.sock])
+        return code, err.getvalue().splitlines()
+
+    def test_isolated_server_passes(self):
+        self.assertEqual(self.problems(self.server()), (0, []))
+
+    def test_tcp_listener_is_reported(self):
+        code, problems = self.problems(self.server(tcp=True))
+        self.assertEqual(code, 1)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertRegex(problems[0], r'^atvloadly is listening on TCP \(tcp 0100007F:[0-9A-F]{4}\)$')
+
+    def test_listen_addr_and_mcp_environment_are_reported(self):
+        code, problems = self.problems(self.server(env_extra={'LISTEN_ADDR': '0.0.0.0', 'MCP_TOKEN': 'x'}))
+        self.assertEqual(code, 1)
+        self.assertTrue(any('LISTEN_ADDR is 0.0.0.0' in p for p in problems), problems)
+        self.assertTrue(any('MCP_TOKEN' in p for p in problems), problems)
+
+    def test_command_line_is_checked(self):
+        code, problems = self.problems(self.server(args=['server', '-c', '/data/config.yaml', '--listen-addr', 'x']))
+        self.assertEqual(code, 1)
+        self.assertTrue(any("['/data/config.yaml']" in p for p in problems), problems)
+        self.assertTrue(any('--listen-addr' in p for p in problems), problems)
+
+    def test_another_executable_is_reported(self):
+        pid = self.server()
+        with mock.patch.object(check_backend, 'RUNTIME_CONFIG', self.config):
+            problems = check_backend.process_problems(pid, self.sock)
+        self.assertTrue(any(p.endswith(', not /usr/bin/atvloadly') for p in problems), problems)
+
+    def test_socket_mode_and_access(self):
+        pid = self.server(mode=0o666)
+        code, problems = self.problems(pid)
+        self.assertEqual(code, 1)
+        self.assertTrue(any('666' in p for p in problems), problems)
+        # The directory still keeps everyone but root and www-data out.
+        self.assertFalse(any('nobody can connect' in p for p in problems), problems)
+        os.chmod(self.dir, 0o2755)
+        code, problems = self.problems(pid)
+        self.assertTrue(any('nobody can connect' in p for p in problems), problems)
+
+    def test_www_data_without_access_is_reported(self):
+        pid = self.server(mode=0o600)
+        code, problems = self.problems(pid)
+        self.assertEqual(code, 1)
+        self.assertTrue(any('www-data (Nginx) cannot connect' in p for p in problems), problems)
+
+    def test_missing_socket_is_reported(self):
+        pid = self.server()
+        os.unlink(self.sock)
+        code, problems = self.problems(pid)
+        self.assertEqual(code, 1)
+        self.assertTrue(any('No such file' in p for p in problems), problems)
 
 
 def trivy_vuln(vid, pkg, installed, severity, layer, fixed=''):

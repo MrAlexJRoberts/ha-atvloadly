@@ -82,8 +82,10 @@ if [[ "$IFACE" == auto ]]; then
 fi
 [[ "$IFACE" =~ ^[A-Za-z0-9_.:-]+$ ]] || fail 'Invalid interface characters'
 [[ -e "/sys/class/net/$IFACE" ]] || fail "Interface $IFACE does not exist"
-PORT="$(get_int service_port 5533)" || fail 'Invalid backend port'
-(( PORT >= 1024 && PORT <= 65535 && PORT != 18099 )) || fail 'Backend port must be 1024-65535 and differ from 18099'
+# service_port is only used for the MCP listener (see below); atvloadly itself
+# has no TCP port.
+PORT="$(get_int service_port 5533)" || fail 'Invalid service_port'
+(( PORT >= 1024 && PORT <= 65535 && PORT != 18099 )) || fail 'service_port must be 1024-65535 and differ from 18099'
 USE_IPV4="$(get_bool avahi_ipv4 true)"
 USE_IPV6="$(get_bool avahi_ipv6 true)"
 [[ "$USE_IPV4" == true || "$USE_IPV6" == true ]] || fail 'Both discovery families disabled'
@@ -155,20 +157,42 @@ chmod 0600 /data/machine-id
 install -m 0644 /data/machine-id /etc/machine-id
 ln -sfn /etc/machine-id /var/lib/dbus/machine-id
 
+# atvloadly serves only on a Unix socket, never on TCP. The socket lives in a
+# directory of this container's own /run (not a Supervisor mount): owned by
+# root, group www-data so the Nginx workers can enter it, closed to everyone
+# else. setgid gives the socket atvloadly creates (as root, mode 0660) the
+# group www-data. Anything left from an earlier start of this container is
+# removed first; a symlink here is removed, never followed.
+BACKEND_DIR=/run/atvloadly-backend
+BACKEND_SOCKET="$BACKEND_DIR/atvloadly.sock"
+rm -rf -- "$BACKEND_DIR"
+mkdir -m 0750 -- "$BACKEND_DIR"
+chown root:www-data -- "$BACKEND_DIR"
+chmod 2750 -- "$BACKEND_DIR"
+[[ ! -L "$BACKEND_DIR" && -d "$BACKEND_DIR" && "$(stat -c '%U:%G %a' -- "$BACKEND_DIR")" == 'root:www-data 2750' ]] \
+  || fail "Cannot create the private backend socket directory $BACKEND_DIR"
+
 # Never modify the persisted upstream configuration. Create a runtime copy
-# and force its listen address to loopback. The upstream entrypoint is patched
-# at build-time to consume THIS runtime copy, not /data/config.yaml.
+# whose listen address is the socket; upstream's entrypoint runs the server
+# from it through CONFIG_FILE (checked when the image is built).
 if [[ ! -f /data/config.yaml ]]; then
   [[ -f /keep/config.yaml ]] || fail 'Upstream default config missing'
   cp /keep/config.yaml /data/config.yaml
 fi
 chmod 0600 /data/config.yaml
 # The token reaches the renderer in its environment only, never on a command
-# line, and is not kept in this shell afterwards.
-ATV_MCP_TOKEN="$ATV_MCP_TOKEN" python3 -I /usr/local/share/atvloadly/render-runtime-config.py \
-  /data/config.yaml /run/atvloadly-secure-config.yaml --mcp-enabled "$ATV_MCP_ENABLED" \
-  || fail 'Cannot write the restrictive runtime config (loopback listener)'
+# line, and is not kept in this shell afterwards. The renderer prints mcp=on
+# only when atvloadly will serve MCP (the option is on and a valid token set).
+MCP_STATE="$(ATV_MCP_TOKEN="$ATV_MCP_TOKEN" python3 -I /usr/local/share/atvloadly/render-runtime-config.py \
+  /data/config.yaml /run/atvloadly-secure-config.yaml --listen-socket "$BACKEND_SOCKET" \
+  --mcp-enabled "$ATV_MCP_ENABLED")" \
+  || fail 'Cannot write the restrictive runtime config (private socket listener)'
 unset ATV_MCP_TOKEN
+case "$MCP_STATE" in
+  mcp=on) MCP_LISTEN=true ;;
+  mcp=off) MCP_LISTEN=false ;;
+  *) fail "Unexpected answer from the runtime config renderer: $MCP_STATE" ;;
+esac
 
 # Supervisor reaches a host-network app's Ingress port at the hassio bridge
 # gateway (normally 172.30.32.1). The proxy listens only there, which keeps
@@ -205,16 +229,29 @@ INGRESS_HOST="$(wait_for_ingress_host)" \
   || fail "No IPv4 address on the hassio bridge after ${INGRESS_WAIT_SECONDS}s. The Ingress proxy only listens there and does not fall back to all interfaces; this app needs Home Assistant OS or a Supervised install."
 INGRESS_LISTEN="$INGRESS_HOST:18099"
 
-# Render Nginx with the chosen loopback port and Ingress listen address.
-[[ -f /etc/atvloadly/ingress-nginx.conf.template ]] || fail 'Ingress proxy config missing'
-sed -e "s/{{BACKEND_PORT}}/$PORT/g" -e "s/{{INGRESS_LISTEN}}/$INGRESS_LISTEN/g" \
+# Render Nginx with the backend socket and the Ingress listen address. With MCP
+# on, the same Nginx also listens on 127.0.0.1:service_port and passes /mcp,
+# and only /mcp, to atvloadly (mcp-nginx.conf.template); with MCP off that
+# port stays closed.
+[[ -f /etc/atvloadly/ingress-nginx.conf.template && -f /etc/atvloadly/mcp-nginx.conf.template ]] \
+  || fail 'Ingress proxy config missing'
+sed -e "s#{{BACKEND_SOCKET}}#$BACKEND_SOCKET#g" -e "s/{{INGRESS_LISTEN}}/$INGRESS_LISTEN/g" \
   /etc/atvloadly/ingress-nginx.conf.template > /run/atvloadly-nginx.conf
-! grep -q '{{' /run/atvloadly-nginx.conf || fail 'Unrendered placeholder in Ingress proxy config'
+if [[ "$MCP_LISTEN" == true ]]; then
+  sed -e "s/{{MCP_LISTEN}}/127.0.0.1:$PORT/g" /etc/atvloadly/mcp-nginx.conf.template > /run/atvloadly-nginx-mcp.conf
+else
+  printf '# MCP is off: no MCP listener.\n' > /run/atvloadly-nginx-mcp.conf
+fi
+! grep -q '{{' /run/atvloadly-nginx.conf /run/atvloadly-nginx-mcp.conf || fail 'Unrendered placeholder in Ingress proxy config'
 nginx -t -c /run/atvloadly-nginx.conf || fail 'Ingress proxy validation failed'
 # Single source of truth for the periodic health check: the values this
 # instance actually used, not options.json as it may read later.
-printf '%s\n' "$PORT" > /run/atvloadly-backend-port
 printf '%s\n' "$INGRESS_HOST" > /run/atvloadly-ingress-host
+if [[ "$MCP_LISTEN" == true ]]; then
+  printf '%s\n' "$PORT" > /run/atvloadly-mcp-port
+else
+  rm -f /run/atvloadly-mcp-port
+fi
 
 AVAHI_CONF=/etc/avahi/avahi-daemon.conf
 [[ -f "$AVAHI_CONF" ]] || fail 'Avahi config missing'
@@ -275,70 +312,101 @@ done
 if port_in_use "$INGRESS_HOST" 18099; then
   fail "Port 18099 on $INGRESS_HOST is already in use by another process; the Ingress proxy needs it"
 fi
+if [[ "$MCP_LISTEN" == true ]] && port_in_use 127.0.0.1 "$PORT"; then
+  fail "Port $PORT on 127.0.0.1 is already in use by another process; choose another service_port for MCP"
+fi
 log "Starting Ingress proxy on $INGRESS_LISTEN (Supervisor 172.30.32.2 only, MCP blocked)"
+[[ "$MCP_LISTEN" == false ]] || log "MCP on: the proxy also passes /mcp, and nothing else, on 127.0.0.1:$PORT"
 nginx -c /run/atvloadly-nginx.conf -g 'daemon off;' &
 NGINX_PID=$!
-# Wait up to 5 seconds for the listener. A bare TCP connect sends no request,
+# Wait up to 5 seconds for the listeners. A bare TCP connect sends no request,
 # so nothing is logged at the configured error_log level.
 NGINX_READY=false
 deadline=$(( $(now_ms) + 5000 ))
 while :; do
   kill -0 "$NGINX_PID" 2>/dev/null || fail 'Ingress proxy (Nginx) exited during startup'
-  if (exec 3<>"/dev/tcp/$INGRESS_HOST/18099") 2>/dev/null; then NGINX_READY=true; break; fi
+  if (exec 3<>"/dev/tcp/$INGRESS_HOST/18099") 2>/dev/null \
+     && { [[ "$MCP_LISTEN" == false ]] || (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; }; then
+    NGINX_READY=true
+    break
+  fi
   (( $(now_ms) < deadline )) || break
   sleep 0.2
 done
 [[ "$NGINX_READY" == true ]] || fail "Ingress proxy not accepting connections on $INGRESS_HOST:18099 after 5s"
 
-if port_in_use 127.0.0.1 "$PORT"; then
-  fail "Port $PORT on 127.0.0.1 is already in use by another process; choose another service_port"
-fi
-log "Starting upstream atvloadly on LOOPBACK ONLY 127.0.0.1:$PORT"
-export SERVICE_PORT="$PORT"
-# atvloadly lets MCP_ENABLED/MCP_TOKEN and LISTEN_ADDR override its config;
-# the runtime config rendered above is the only source of the MCP settings and
-# the (loopback) listen address.
-unset MCP_ENABLED MCP_TOKEN LISTEN_ADDR
+log "Starting upstream atvloadly on its private socket $BACKEND_SOCKET (no TCP listener)"
+# Upstream's own entrypoint, unchanged: it prepares /data and usbmuxd, then
+# execs the server with -c "$CONFIG_FILE". LISTEN_ADDR, which atvloadly reads
+# ahead of its config, names the same socket. MCP_ENABLED and MCP_TOKEN would
+# override the runtime config, so they are never passed. SERVICE_PORT only
+# feeds -p, which a unix: listen address ignores; it must stay positive, as a
+# negative port makes atvloadly listen on a random loopback TCP port.
+unset MCP_ENABLED MCP_TOKEN LISTEN_ADDR CONFIG_FILE
 ulimit -c 0
-/entrypoint-haos-secure.sh &
+CONFIG_FILE=/run/atvloadly-secure-config.yaml LISTEN_ADDR="unix:$BACKEND_SOCKET" SERVICE_PORT="$PORT" \
+  /entrypoint.sh &
 UPSTREAM_PID=$!
 READY_TIMEOUT=75
 log "Waiting up to ${READY_TIMEOUT}s for the upstream API"
 READY=false
+why='no answer yet'
 deadline=$(( $(now_ms) + READY_TIMEOUT * 1000 ))
 while :; do
-  kill -0 "$UPSTREAM_PID" 2>/dev/null || fail 'atvloadly exited during startup'
-  kill -0 "$AVAHI_PID" 2>/dev/null || fail 'Avahi exited during startup'
-  kill -0 "$NGINX_PID" 2>/dev/null || fail 'Ingress proxy (Nginx) exited during startup'
+  for svc in "D-Bus:$DBUS_PID" "Avahi:$AVAHI_PID" "Ingress proxy (Nginx):$NGINX_PID" "atvloadly:$UPSTREAM_PID"; do
+    kill -0 "${svc##*:}" 2>/dev/null || fail "${svc%:*} exited during startup"
+  done
   left=$(( deadline - $(now_ms) ))
   (( left > 0 )) || break
-  # Never let one request run past the deadline.
+  # Never let one request run past the deadline. /api/version must answer with
+  # atvloadly's own JSON, not just any 200.
   max=2; (( left < 2000 )) && max="$(( left / 1000 )).$(printf '%03d' $(( left % 1000 )))"
-  status="$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --connect-timeout 1 --max-time "$max" \
-    "http://127.0.0.1:$PORT/api/version" 2>/dev/null || true)"
-  if [[ "$status" == 200 ]]; then READY=true; break; fi
+  if why="$(python3 -I /usr/local/share/atvloadly/http-health.py --version "$BACKEND_SOCKET" "$max" 2>&1)"; then
+    READY=true
+    break
+  fi
   sleep 1
 done
-[[ "$READY" == true ]] || fail "Upstream API did not answer within ${READY_TIMEOUT}s"
+[[ "$READY" == true ]] || fail "Upstream API did not answer within ${READY_TIMEOUT}s: $why"
+log "atvloadly $why answering on $BACKEND_SOCKET"
+# The server is what upstream's entrypoint exec'd, with the runtime config and
+# socket; the socket is root:www-data 0660 and www-data can connect to it; and
+# the server holds no listening TCP socket. Otherwise stop, never fall back.
+reason="$(python3 -I /usr/local/share/atvloadly/check-backend.py "$UPSTREAM_PID" "$BACKEND_SOCKET" 2>&1)" \
+  || fail "atvloadly is not isolated as expected: ${reason:-no detail}"
+log 'atvloadly isolation verified: Unix socket only (root:www-data 0660), no TCP listener'
 reason="$(/usr/local/bin/atv-healthcheck --sockets-only 2>&1)" || fail "Health check failed at startup: ${reason:-no detail}"
 log 'READY: upstream API, protected proxy and discovery sockets healthy'
 
 # HTTP check of atvloadly itself, which the socket checks cannot see hang:
-# GET /healthcheck every HTTP_INTERVAL seconds, and every HTTP_RETRY seconds
-# while it is failing (atvloadly v0.9.3+ leaves these requests out of its
-# access log). Expired app signatures
-# are reported once, never treated as a failure. The result goes to a state
-# file that the Docker health check reads without making a request itself.
+# GET /healthcheck over the private socket every HTTP_INTERVAL seconds, and
+# every HTTP_RETRY seconds while it is failing (atvloadly v0.9.3+ leaves these
+# requests out of its access log). Expired app signatures are reported once,
+# never treated as a failure; so is an answer this app does not recognise,
+# with one more note if that keeps happening (most likely an upstream change).
+#
+# One failure policy: this loop alone counts HTTP failures and stops the app
+# after three in a row. It records each result, with the time by which the
+# next one is due, in a state file. The Docker health check reads that file
+# without making a request; it does not count failures again, but it does fail
+# when the record is missing or overdue, which means this loop has stopped.
 HTTP_INTERVAL=300
 HTTP_RETRY=60
 HTTP_TIMEOUT=10
 HTTP_FAILURES=0
+HTTP_UNEXPECTED=0
 HTTP_NEXT=$SECONDS
 APP_STATE=''
+# http_state <seconds until the next check> <state: detail>
+# Line format: <written, epoch s> <overdue after, epoch s> <state>: <detail>.
+# The next record can take the wait, one 15 s supervision cycle, the HTTP
+# timeout and a margin for the socket checks.
 http_state() {
-  printf '%s\n' "$*" > /run/atvloadly-http-health.new && mv -f /run/atvloadly-http-health.new /run/atvloadly-http-health
+  local due=$(( EPOCHSECONDS + $1 + 15 + HTTP_TIMEOUT + 30 ))
+  printf '%s %s %s\n' "$EPOCHSECONDS" "$due" "$2" > /run/atvloadly-http-health.new \
+    && mv -f /run/atvloadly-http-health.new /run/atvloadly-http-health
 }
-http_state 'pending: no HTTP check yet'
+http_state 0 'pending: no HTTP check yet'
 
 # Supervision, every 15 seconds. A component that exits stops the app at once.
 # A failing socket check stops it after three in a row, so one slow moment
@@ -365,10 +433,14 @@ while :; do
 
   (( SECONDS >= HTTP_NEXT )) || continue
   rc=0
-  detail="$(python3 -I /usr/local/share/atvloadly/http-health.py "$PORT" "$HTTP_TIMEOUT" 2>&1)" || rc=$?
+  # http-health.py enforces the timeout on the whole request; timeout(1) is a
+  # backstop in case Python itself hangs.
+  detail="$(timeout -k 2 $(( HTTP_TIMEOUT + 5 )) python3 -I /usr/local/share/atvloadly/http-health.py \
+    "$BACKEND_SOCKET" "$HTTP_TIMEOUT" 2>&1)" || rc=$?
+  (( rc != 124 && rc != 137 )) || detail="the HTTP check itself did not finish within $(( HTTP_TIMEOUT + 5 ))s"
   if (( rc != 0 && rc != 3 && rc != 4 )); then
     HTTP_FAILURES=$(( HTTP_FAILURES + 1 ))
-    http_state "failing $HTTP_FAILURES/3: $detail"
+    http_state "$HTTP_RETRY" "failing $HTTP_FAILURES/3: $detail"
     log "HTTP check failed ($HTTP_FAILURES/3): $detail"
     (( HTTP_FAILURES < 3 )) || fail "atvloadly failed 3 HTTP checks in a row: $detail"
     HTTP_NEXT=$(( SECONDS + HTTP_RETRY ))
@@ -382,7 +454,13 @@ while :; do
     3) state=expired ;;
     *) state=unexpected ;;
   esac
-  http_state "$state: $detail"
+  if [[ "$state" == unexpected ]]; then
+    HTTP_UNEXPECTED=$(( HTTP_UNEXPECTED + 1 ))
+    (( HTTP_UNEXPECTED != 3 )) || log "HTTP check: 3 unexpected answers in a row ($detail). atvloadly is running, but its /healthcheck may have changed; this app may need an update."
+  else
+    HTTP_UNEXPECTED=0
+  fi
+  http_state "$HTTP_INTERVAL" "$state: $detail"
   if [[ "$state" != "$APP_STATE" ]]; then
     case "$state" in
       healthy) log 'HTTP check: atvloadly is answering and reports no expired apps' ;;

@@ -1,7 +1,9 @@
-# Rendered at app startup: {{BACKEND_PORT}} is the loopback backend port and
-# {{INGRESS_LISTEN}} is the Ingress listen address (normally the hassio bridge
-# gateway, 172.30.32.1:18099, so TCP/18099 is not reachable from the LAN).
-# Only the Supervisor Ingress proxy (172.30.32.2) is admitted.
+# Rendered at app startup: {{BACKEND_SOCKET}} is atvloadly's Unix socket, in a
+# container-private directory that only root and this Nginx's www-data workers
+# can enter, and {{INGRESS_LISTEN}} is the Ingress listen address (normally the
+# hassio bridge gateway, 172.30.32.1:18099, so TCP/18099 is not reachable from
+# the LAN). Only the Supervisor Ingress proxy (172.30.32.2) is admitted.
+# atvloadly has no TCP listener, so nothing else on the host network reaches it.
 user www-data;
 worker_processes 1;
 pid /run/nginx-atvloadly.pid;
@@ -17,6 +19,12 @@ http {
         default upgrade;
         '' close;
     }
+    upstream atvloadly_backend {
+        server unix:{{BACKEND_SOCKET}};
+    }
+    # The MCP-only listener when MCP is on (mcp-nginx.conf.template); an
+    # empty file otherwise.
+    include /run/atvloadly-nginx-mcp.conf;
     server {
         listen {{INGRESS_LISTEN}};
         # Home Assistant Ingress Supervisor proxy only.
@@ -26,11 +34,9 @@ http {
         # case-insensitive). Deny it even for authenticated Ingress sessions.
         # Nginx decodes and normalises the URI before location matching, so
         # encoded, //, ../ and mixed-case variants are covered.
-        # NOTE: this protects the Ingress route only. The backend itself listens
-        # on the HAOS host loopback, which host-network processes can reach.
         location ~* ^/mcp(?:/|$) { return 404; }
         location / {
-            proxy_pass http://127.0.0.1:{{BACKEND_PORT}};
+            proxy_pass http://atvloadly_backend;
             proxy_http_version 1.1;
             proxy_set_header Host $host;
             proxy_set_header X-Real-IP $remote_addr;
@@ -57,7 +63,7 @@ http {
             # hide rule is kept and the rules are scoped to the Home page.
             sub_filter '</head>' '<style id="haos-atv-fluid-layout">.app-container .main-container{box-sizing:border-box!important;width:100%!important;max-width:none!important;min-width:0!important;margin-inline:0!important;padding-inline:clamp(1rem,2%,2.5rem)!important}.app-container .main-container .home-page>div[class~="xl:flex"]{display:flex!important;flex-flow:row wrap!important;align-items:flex-start!important;gap:clamp(1rem,2%,2.5rem)!important}.app-container .main-container .home-page>div[class~="xl:flex"]>.home-device-col{box-sizing:border-box!important;flex:1 1 20ch!important;max-width:100%!important;min-width:0!important;margin-bottom:0!important}.app-container .main-container .home-page>div[class~="xl:flex"]>div:not(.home-device-col){box-sizing:border-box!important;flex:5 1 55ch!important;min-width:min(100%,52ch)!important;max-width:100%!important}</style></head>';
             sub_filter_once on;
-            # Never expose the backend directly as a workaround.
+            # Never give the backend a TCP listener as a workaround.
         }
     }
 }

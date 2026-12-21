@@ -6,8 +6,8 @@
 2. **CI** on the pull request:
    - `Unit / Lint and unit tests`: unit tests, workflow lint and the version check (`check-release`);
    - `Image (<arch>) / Build, test and scan`, for each architecture:
-     - builds the image. The Dockerfile's entrypoint check fails the build if the new upstream entrypoint no longer runs the server in a form `patch-upstream-entrypoint.sh` can point at the loopback runtime config.
-     - runs the integration test (aarch64 only with `ARM64_RUNNER` set). It runs the image behind a simulated Supervisor, loads the web UI and every asset through the proxy, and fails on any URL that would leave the Ingress path. It also checks the API, the `/mcp` block, MCP with a token, a WebSocket upgrade, the access list, the HTTP health check, refusal without a hassio bridge, a killed service and a clean stop.
+     - builds the image. `check-upstream-entrypoint.sh` fails the build if the new upstream entrypoint no longer execs the server with `-c "${CONFIG_FILE:-/data/config.yaml}"`, or sets anything that could override the socket (a listen address, a config, `CONFIG_FILE`, `LISTEN_ADDR`, `MCP_*`, debug output).
+     - runs the integration test (aarch64 only with `ARM64_RUNNER` set). It runs the image behind a simulated Supervisor, loads the web UI and every asset through the proxy, and fails on any URL that would leave the Ingress path. It also checks the API, the `/mcp` block, a WebSocket upgrade, the access list, the HTTP health check, refusal without a hassio bridge, a killed service and a clean stop. It starts the app with a hostile saved config and environment, checks that atvloadly only listens on its socket, and checks from a container sharing the app's network (standing in for host-network processes) that nothing of atvloadly is reachable there, and that with MCP on only `/mcp` is, with the token.
      - scans the image with Trivy (see [Vulnerability scans](#vulnerability-scans)).
 3. **You** read the upstream release notes and merge. Nothing merges automatically.
 4. **Publish** (on merge to `main`):
@@ -50,21 +50,22 @@ Scanning only reports for now: no severity blocks a release. A scanner problem (
 ## When an upstream update fails CI
 
 - **"root-absolute URL"** / **"location.host"** / **"doubled"** (integration test): upstream's frontend no longer keeps every URL relative to the page. Since atvloadly v0.9.3 (bitxeno/atvloadly#336) the Ingress proxy rewrites no URLs, and the only root-absolute form it accepts is an axios `url:"/api/…"` in a file that sets `baseURL:"./"`. Report the change upstream with the failing string; adding a proxy rewrite back is a last resort, and must not touch the API client's URLs (prefixing them doubles the Ingress path).
-- **Entrypoint check** ("expected exactly one '/usr/bin/atvloadly server … -c /data/config.yaml' or '-c "${CONFIG_FILE:-/data/config.yaml}"' line"): upstream changed how its container starts. Look at the new `/entrypoint.sh` (`docker run --rm --entrypoint cat ghcr.io/bitxeno/atvloadly:<tag> /entrypoint.sh`), extend `atvloadly/patch-upstream-entrypoint.sh` and add the new form to `tests/fixtures/`.
+- **Entrypoint check** (`check-upstream-entrypoint.sh: /entrypoint.sh: …`): upstream changed how its container starts, and the message says what. Look at the new `/entrypoint.sh` (`docker run --rm --entrypoint cat ghcr.io/bitxeno/atvloadly:<tag> /entrypoint.sh`). If the change is harmless, relax the check and add the file to `tests/fixtures/`. Don't go back to rewriting upstream's entrypoint: the app relies on running it unchanged.
+- **"atvloadly is not isolated as expected"** (app log): at startup `check-backend.py` found atvloadly with another config or listen address, a socket with the wrong owner or mode, or a TCP listener. Find out why before anything else; never work around it by giving atvloadly a TCP port.
 - **Startup or health failures**: the integration test prints the last 200 lines of the app log.
 
 Push fixes to the same `upstream/atvloadly-<tag>` branch; CI runs on every push to the pull request.
 
 ## Upstream changes this wrapper is ready for
 
-Entrypoint `exec` (bitxeno/atvloadly#319) and `mcp.enabled`/`mcp.token` (#321) shipped in atvloadly v0.9.1. The first is accepted by `patch-upstream-entrypoint.sh` (`tests/fixtures/entrypoint-upstream-v0.9.1.sh` is the released file). The second backs the `mcp_enabled` and `mcp_token` options: `render-runtime-config.py` only turns MCP on when a token of 16+ characters is set, and `run-haos.sh` unsets atvloadly's `MCP_ENABLED`/`MCP_TOKEN` environment overrides so the rendered config decides. It also unsets `LISTEN_ADDR` (#329, v0.9.2), which would otherwise override the loopback listen address.
+## How the app starts atvloadly
 
-atvloadly v0.9.3 shipped relative URLs (#336), so the Ingress proxy no longer rewrites any URL, and `CONFIG_FILE` (#333), whose server line `patch-upstream-entrypoint.sh` rewrites to the fixed runtime path (`tests/fixtures/entrypoint-upstream-v0.9.3.sh`). Optional follow-ups:
+Since 0.7.0 the app relies on four upstream features, all in atvloadly v0.9.3:
 
-| Upstream change | Effect here |
-|---|---|
-| `CONFIG_FILE` (#333) | Could replace the entrypoint rewrite: run upstream's `/entrypoint.sh` unchanged with `CONFIG_FILE=/run/atvloadly-secure-config.yaml`, keeping a build check that the server line reads `CONFIG_FILE` and sets no listen address. |
-| `listen_addr: unix:` (#337) | Serve the backend on a socket and point Nginx at `unix:`. This closes the shared-loopback gap. |
+- `CONFIG_FILE` (bitxeno/atvloadly#333): `run-haos.sh` runs upstream's `/entrypoint.sh` unchanged with `CONFIG_FILE=/run/atvloadly-secure-config.yaml`. `check-upstream-entrypoint.sh` checks the contract at build time (`tests/fixtures/entrypoint-upstream-v0.9.3.sh` is the released file; the v0.9.1 one must fail).
+- `listen_addr: unix:` (#337): `render-runtime-config.py` sets `listen_addr` to `unix:/run/atvloadly-backend/atvloadly.sock`, and `LISTEN_ADDR` (#329) is set to the same value, so neither a saved config nor the environment can move it. The folder is `root:www-data` 2750, so the socket atvloadly creates (0660) belongs to the Nginx workers' group. Nginx proxies to it, and `check-backend.py` confirms all of this at startup, including that atvloadly holds no TCP listener.
+- `mcp.enabled`/`mcp.token` (#321): `render-runtime-config.py` only turns MCP on when a token of 16+ characters is set and prints `mcp=on`; only then does Nginx open the MCP-only listener (`mcp-nginx.conf.template`) on `127.0.0.1:<service_port>`. It passes exactly `/mcp` and returns 404 for everything else. `run-haos.sh` never passes `MCP_ENABLED`/`MCP_TOKEN` to atvloadly, so the rendered config decides.
+- Relative URLs (#336): the Ingress proxy rewrites no URLs.
 
 ## Common commands
 

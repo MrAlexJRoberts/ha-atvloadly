@@ -3,8 +3,8 @@ configuration:
     name: "Apple TV discovery interface"
     description: "LAN interface used for Apple TV discovery. auto (the default) uses the interface that carries the default route; enter a name such as enp1s0 or end0 to choose one."
   service_port:
-    name: "Internal atvloadly port"
-    description: "Backend port on the HAOS host loopback (default 5533). Not reachable from the LAN, but Home Assistant and other host-network apps on this machine can reach it without signing in. The web UI uses authenticated Ingress on TCP 18099."
+    name: "MCP port"
+    description: "Port on the HAOS host loopback (default 5533) where MCP clients reach /mcp, used only when MCP access is on. atvloadly itself has no TCP port: the web UI is only reachable through authenticated Ingress."
   avahi_ipv4:
     name: "Enable IPv4 discovery"
     description: "Use IPv4 mDNS on the selected LAN interface."
@@ -25,7 +25,7 @@ configuration:
     description: "Maximum time (1–15 seconds) to wait for Avahi to create its socket. Startup continues as soon as it appears."
   mcp_enabled:
     name: "Allow AI agent (MCP) access"
-    description: "Lets atvloadly serve its MCP endpoint, whose tools can install and refresh apps, on this machine's loopback only. It is never reachable through Ingress. Needs an MCP token: without one, MCP stays off. Leave off unless an agent on this host needs it."
+    description: "Serves atvloadly's MCP endpoint, whose tools can install and refresh apps, at /mcp on the MCP port of this machine's loopback; nothing else of atvloadly is reachable there. It is never reachable through Ingress. Needs an MCP token: without one, MCP stays off. Leave off unless an agent on this host needs it."
   mcp_token:
     name: "MCP token"
     description: "Token MCP clients must send as \"Authorization: Bearer <token>\". At least 16 characters with no spaces; for example, generate one with openssl rand -hex 24."

@@ -16,8 +16,9 @@ A free Apple account signs apps for 7 days, allows 3 sideloaded apps per device 
 
 ## How it fits together
 
-- **atvloadly** runs with a runtime copy of its config that forces `listen_addr: 127.0.0.1`. The wrapper never edits your persisted `/data/config.yaml`.
+- **atvloadly** has no TCP port. It serves only on a Unix socket, `/run/atvloadly-backend/atvloadly.sock`, in a folder inside the app's own container that only root and the gateway's Nginx workers can open. Upstream's own entrypoint starts it, unchanged, with a runtime copy of its config that sets this socket as `listen_addr`. The wrapper never edits your persisted `/data/config.yaml`, and a `listen_addr` or MCP setting saved there doesn't change any of this. At startup the app checks that atvloadly is listening on the socket and nowhere else, and stops if it isn't.
 - **Nginx Ingress gateway** listens on TCP 18099 on the hassio bridge address (normally `172.30.32.1`), so the port is not reachable from your LAN. It admits only the Supervisor's Ingress proxy (`172.30.32.2`) and returns 404 for `/mcp`. atvloadly's web UI uses relative URLs, so it works inside the Ingress path without any rewriting; the gateway only adds the layout styles to the page.
+- **MCP**, only when you turn it on: the same Nginx also listens on `127.0.0.1:<service_port>` and passes `/mcp` there to atvloadly, which checks the token. Every other path on that port returns 404, so the web API stays behind Ingress.
 - **Private D-Bus and Avahi** inside the app discover Apple TVs on the chosen interface. atvloadly only browses (`_apple-mobdev2._tcp`, `_remotepairing._tcp`, `_remotepairing-manual-pairing._tcp`), so publishing is off by default.
 - **Supervision**: every 15 seconds the start script checks that D-Bus, Avahi, Nginx and atvloadly are running and that their sockets accept connections. Every 5 minutes it also asks atvloadly's `/healthcheck` whether it is answering, so a backend that accepts connections but has stopped responding is caught too. If a component exits, the app stops at once. It also stops after three failed socket checks in a row, or three failed HTTP checks in a row (retried every minute, each with a 10-second limit). The log names the component. Apps with expired signatures are reported once and never cause a stop: that is atvloadly working, with apps to refresh. The app does not restart itself: turn on **Watchdog** on the Info tab and the Supervisor restarts it (with increasing delays if it keeps failing).
 
@@ -26,20 +27,20 @@ A free Apple account signs apps for 7 days, allows 3 sideloaded apps per device 
 | Option | Default | Notes |
 |---|---|---|
 | `network_interface` | `auto` | Interface for Apple TV discovery. `auto` uses the interface that carries the IPv4 default route; or enter a name such as `enp1s0` or `end0`. |
-| `service_port` | `5533` | atvloadly's port on the host loopback. 1024–65535, not 18099. |
+| `service_port` | `5533` | Port of the MCP listener on the host loopback, used only when `mcp_enabled` is on. 1024–65535, not 18099. atvloadly itself has no TCP port. |
 | `avahi_ipv4` / `avahi_ipv6` | on / on | mDNS address families. At least one must be on. |
 | `avahi_publish_addresses` | off | Lets Avahi publish this host's addresses. Not needed; when on it can clash with the HAOS hostname ("Host name conflict" in the log). |
 | `avahi_debug` | off | Verbose Avahi logging. |
 | `suppress_avahi_invalid_interface_logs` | on | Hides only the repetitive "Received packet from invalid interface." warning and prints a count every 250. |
 | `avahi_startup_wait_seconds` | `3` | Maximum wait (1–15 s) for Avahi's socket; startup continues as soon as it appears. |
-| `mcp_enabled` | off | Lets atvloadly serve its MCP endpoint (tools that install and refresh apps) at `http://127.0.0.1:<service_port>/mcp` on this machine's loopback. Never reachable through Ingress. Needs `mcp_token`: without a valid token MCP stays off and the log says why. |
+| `mcp_enabled` | off | Serves atvloadly's MCP endpoint (tools that install and refresh apps) at `http://127.0.0.1:<service_port>/mcp` on this machine's loopback. Only `/mcp` is reachable there; to use a custom icon with `install_app`, upload it in the web UI first. Never reachable through Ingress. Needs `mcp_token`: without a valid token MCP stays off, the port stays closed and the log says why. |
 | `mcp_token` | empty | Token MCP clients must send as `Authorization: Bearer <token>`. At least 16 characters with no spaces; `openssl rand -hex 24` makes a good one. If empty, an `mcp.token` already set in atvloadly's own config is used. |
 
 Changed defaults only apply if you have never saved this app's configuration; otherwise your saved values are kept.
 
 ## Security limits
 
-- **Host loopback is shared.** The app uses host networking, so `127.0.0.1:<service_port>` is the host's loopback. Home Assistant Core and other host-network apps on this machine can call atvloadly's API there without signing in. It is not reachable from your LAN. When MCP is on, `/mcp` also needs the token.
+- **MCP on the host loopback.** The app uses host networking for Apple TV discovery, so when MCP is on, `127.0.0.1:<service_port>` is the host's loopback: Home Assistant Core and other host-network apps on this machine can reach `/mcp` there, and the token is what protects it. Nothing else of atvloadly's API is reachable there. With MCP off, nothing of atvloadly's is reachable outside Ingress.
 - **Relative URLs from upstream.** Ingress works because atvloadly builds every web UI URL relative to the page. CI loads the real web UI through the proxy and fails if any URL would leave the Ingress path, so an upstream update that breaks this fails CI instead of reaching you.
 
 ## Log messages worth knowing
@@ -48,12 +49,13 @@ Changed defaults only apply if you have never saved this app's configuration; ot
 - `Starting Ingress proxy on 172.30.32.1:18099`: the gateway is bound to the hassio bridge only.
 - `ERROR: No IPv4 address on the hassio bridge after 30s`: the app could not find the bridge the Supervisor uses to reach it, and stops rather than listen on every interface. Home Assistant OS and Supervised installs always have this bridge; restart the app, and if it persists, check the host's network in **Settings → System → Network**.
 - `network_interface auto: using default-route interface …`: the interface chosen for discovery.
-- `ERROR: Port 18099 on 172.30.32.1 is already in use` or `Port 5533 on 127.0.0.1 is already in use`: another app on the host network holds that port. For 5533, choose another `service_port`.
+- `ERROR: Port 18099 on 172.30.32.1 is already in use` or `Port 5533 on 127.0.0.1 is already in use`: another app on the host network holds that port. The second only happens with MCP on; choose another `service_port`.
+- `atvloadly isolation verified: Unix socket only (root:www-data 0660), no TCP listener`: atvloadly started on its private socket. If this check fails, the app stops with `ERROR: atvloadly is not isolated as expected: …` instead of running with a listener it shouldn't have.
 - `Health check failed (1/3): …`: a component stopped accepting connections; the message names it. The app stops after three failures in a row, or logs `Health check passing again` if it recovers.
 - `ERROR: Avahi exited unexpectedly` (or D-Bus, the Ingress proxy, atvloadly): that component stopped, so the app stopped. With Watchdog on, the Supervisor starts it again.
 - `HTTP check: atvloadly reports apps with expired signatures`: some enabled apps need refreshing (**Refresh** in the web UI, or check the account under **Accounts**). The app keeps running, and logs again when none are expired.
 - `HTTP check failed (1/3): no answer within 10s` (or `database error`): atvloadly did not answer its health check, or could not read its database. The app stops after three in a row, or logs `HTTP check passing again` if it recovers.
-- `MCP enabled on the loopback listener`: MCP is on and requests need the token.
+- `MCP enabled; requests need the token` and `MCP on: the proxy also passes /mcp, and nothing else, on 127.0.0.1:5533`: MCP is on.
 - `mcp_enabled is on but mcp_token is missing …`: MCP was asked for without a usable token, so it stays off.
 
 ## Backups

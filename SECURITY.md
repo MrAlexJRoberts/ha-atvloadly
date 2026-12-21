@@ -23,7 +23,7 @@ This repository is a Home Assistant wrapper around [bitxeno/atvloadly](https://g
 - **The wrapper:** the Ingress proxy and its access list, the start script, the runtime config, the migration and packaging scripts, the CI and publishing workflows.
 - **atvloadly itself:** if a problem is in upstream's code, report it here all the same. I'll pass it to the upstream maintainer privately and coordinate the fix and its release with them, rather than you having to find the right contact.
 
-Known, documented limits are not vulnerabilities in themselves, though new ways to exploit them are welcome. The main one: atvloadly's API listens on the host's loopback, so Home Assistant Core and other apps on the host network can call it without signing in (see [Security limits](atvloadly/DOCS.md#security-limits)).
+Known, documented limits are not vulnerabilities in themselves, though new ways to exploit them are welcome. The main one: with MCP turned on, `/mcp` is served on the host's loopback, so Home Assistant Core and other apps on the host network can reach it, and only its token protects it (see [Security limits](atvloadly/DOCS.md#security-limits)). Anything that reaches the rest of atvloadly's API without going through Ingress is a vulnerability.
 
 ## What each release includes
 
