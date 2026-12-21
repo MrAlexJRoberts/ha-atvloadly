@@ -3,7 +3,12 @@
 ## 0.6.6 — 2026-12-21
 
 - Upstream atvloadly v0.9.3 ([release notes](https://github.com/bitxeno/atvloadly/releases/tag/v0.9.3)), pinned by digest `sha256:a701e91b9b36…`. Previously v0.9.2.
-- Proposed automatically by the upstream workflow. Before publishing, CI builds both architectures, checks the Ingress rewrite signatures against the new binary and loads the web UI through the proxy. Check Apple TV pairing and an install after updating.
+- Apple ID logins work again. atvloadly now ships plumesign v2.7.1-patch.20, which stops logging in with the Mac identity the default anisette server started sending and Apple refused with `Authentication SRP error 503`. If a login failed, log in again. It also recovers by itself when the server rejects an account's saved anisette data ("Anisette not provisioned").
+- The web UI works under Ingress without any URL rewriting, because atvloadly now builds every URL relative to the page. The proxy only adds the layout styles. The old rewrites are gone: they would have doubled the Ingress path on API calls.
+- The image build still pins the server to the loopback runtime config with v0.9.3's new `CONFIG_FILE` entrypoint, and now refuses an entrypoint that sets its own listen address. The app also clears atvloadly's `LISTEN_ADDR` override before starting it.
+- atvloadly no longer logs each `/healthcheck` request or the `ResolveHostName() failed` message at startup, so the docs no longer mention them.
+- Upstream builds with Go 1.27 and updated modules with security fixes.
+- CI builds both architectures, loads the web UI through the proxy and fails on any URL that would leave the Ingress path, including one with the path doubled. Check Apple TV pairing and an install after updating.
 
 ## 0.6.5 — 2026-12-19
 
