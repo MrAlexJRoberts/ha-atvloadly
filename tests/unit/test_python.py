@@ -34,6 +34,7 @@ mcp_check = load('mcp_check', ROOT / 'tests' / 'integration' / 'mcp_check.py')
 http_health = load('http_health', ROOT / 'atvloadly' / 'http-health.py')
 check_backend = load('check_backend', ROOT / 'atvloadly' / 'check-backend.py')
 trivy_report = load('trivy_report', ROOT / 'scripts' / 'trivy_report.py')
+upstream_source = load('upstream_source', ROOT / 'scripts' / 'upstream_source.py')
 
 NEW_DIGEST = 'sha256:' + 'a' * 64
 SOCKET = '/run/atvloadly-backend/atvloadly.sock'
@@ -1115,7 +1116,10 @@ class TestTrivyReport(unittest.TestCase):
         self.assertIn('| Inherited from upstream atvloadly v0.9.1 | 0 | 1 | 1 | 1 | 0 | 2 |', md)
         self.assertIn('| Critical | CVE-0000-0003 | curl | 7.88.1-10 | 7.88.1-10+deb12u9 |', md)
         self.assertIn('golang.org/x/net (usr/bin/atvloadly)', md)
-        self.assertIn('Report only', md)
+        self.assertIn('blocks the release', md)
+        # The gate looks at the fixable critical curl finding the app adds, not
+        # at the inherited high libssl3 one.
+        self.assertEqual([(g['id'], g['package']) for g in data['gated']], [('CVE-0000-0003', 'curl')])
         self.assertIn('::warning title=Vulnerability scan (amd64)::', self.annotations)
 
     def test_without_upstream_layers_origins_are_unknown(self):
@@ -1131,6 +1135,54 @@ class TestTrivyReport(unittest.TestCase):
         self.assertIn('**Scanner problem:** vulnerability scan failed', md)
         self.assertIn('::error title=Vulnerability scan (amd64)::vulnerability scan failed', self.annotations)
 
+    def run_gate(self, exceptions=None, today='2026-12-21'):
+        args = ['gate', str(self.tmp / 'scan.json'), '--today', today]
+        if exceptions is not None:
+            (self.tmp / 'exceptions.json').write_text(json.dumps(exceptions))
+            args += ['--exceptions', str(self.tmp / 'exceptions.json')]
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            code = trivy_report.main(args)
+        self.gate_output = out.getvalue() + err.getvalue()
+        return code
+
+    def test_gate_fails_on_a_fixable_critical_the_app_adds(self):
+        self.summarise()
+        self.assertEqual(self.run_gate(), 1)
+        self.assertIn('critical CVE-0000-0003 in curl 7.88.1-10 (fixed in 7.88.1-10+deb12u9)', self.gate_output)
+
+    def test_gate_ignores_inherited_findings(self):
+        report = json.loads(json.dumps(TRIVY_REPORT))
+        vulns = report['Results'][0]['Vulnerabilities']
+        report['Results'][0]['Vulnerabilities'] = [v for v in vulns if v['VulnerabilityID'] != 'CVE-0000-0003']
+        (self.tmp / 'report.json').write_text(json.dumps(report))
+        data, _ = self.summarise()
+        self.assertEqual(data['counts']['upstream']['HIGH'], 1)  # inherited, fixable: reported only
+        self.assertEqual(self.run_gate(), 0)
+        self.assertIn('passed', self.gate_output)
+
+    def test_gate_exceptions_need_a_date_and_expire(self):
+        self.summarise()
+        allow = [{'id': 'CVE-0000-0003', 'package': 'curl', 'expires': '2027-01-31', 'reason': 'no fixed package yet'}]
+        self.assertEqual(self.run_gate(allow), 0)
+        self.assertIn('allowed until 2027-01-31', self.gate_output)
+        self.assertEqual(self.run_gate(allow, today='2027-02-01'), 1)
+        self.assertIn('expired on 2027-01-31', self.gate_output)
+        self.assertEqual(self.run_gate([{'id': 'CVE-0000-0003', 'package': 'curl', 'reason': 'x'}]), 1)
+        self.assertIn('cannot read its input', self.gate_output)
+
+    def test_gate_fails_when_the_scan_did_not_run(self):
+        self.summarise(report='missing.json', errors='vulnerability scan failed: DB download timed out\n')
+        self.assertEqual(self.run_gate(), 1)
+        self.assertIn('the scan had a problem: vulnerability scan failed', self.gate_output)
+
+    def test_gate_counts_unknown_origins_as_the_apps(self):
+        data, _ = self.summarise(upstream='missing.json')
+        self.assertEqual({g['id'] for g in data['gated']}, {'CVE-0000-0001', 'CVE-0000-0003'})
+        self.assertEqual(self.run_gate(), 1)
+
+    def test_repository_exceptions_file_is_valid(self):
+        self.assertIsInstance(trivy_report.load_exceptions(ROOT / '.github' / 'scan-exceptions.json'), list)
+
     def test_release_notes(self):
         self.summarise()
         good = self.tmp / 'scan.json'
@@ -1141,6 +1193,102 @@ class TestTrivyReport(unittest.TestCase):
         self.assertIn('- **amd64**: added by this app: 1 critical, 0 high, 2 in all; inherited from upstream: '
                       '0 critical, 1 high, 3 in all (2 with a fix available).', notes)
         self.assertIn('- **aarch64**: not scanned (DB download timed out)', notes)
+
+
+NPM_AUDIT = {
+    'auditReportVersion': 2,
+    'vulnerabilities': {
+        'axios': {'name': 'axios', 'severity': 'high', 'isDirect': True, 'range': '1.0.0 - 1.19.0', 'fixAvailable': True},
+        'nanoid': {'name': 'nanoid', 'severity': 'high', 'isDirect': False, 'range': '<3.3.18', 'fixAvailable': True},
+        'i18next': {'name': 'i18next', 'severity': 'moderate', 'isDirect': True, 'range': '<26.3.4',
+                    'fixAvailable': {'name': 'i18next', 'version': '26.3.4', 'isSemVerMajor': True}},
+    },
+    'metadata': {'vulnerabilities': {'info': 0, 'low': 0, 'moderate': 1, 'high': 2, 'critical': 0, 'total': 3}},
+}
+
+# govulncheck -format json: a stream of pretty-printed JSON objects. One
+# advisory is found at module, package and symbol level (so it is "called"),
+# one only at package level, one only at module level, and one in the
+# standard library, which the report leaves to the image scan.
+GOVULNCHECK = '\n'.join(json.dumps(m, indent=2) for m in [
+    {'config': {'protocol_version': 'v1.0.0', 'scanner_name': 'govulncheck', 'scan_level': 'symbol'}},
+    {'progress': {'message': 'Scanning your code and 412 packages across 63 dependent modules for known vulnerabilities...'}},
+    {'osv': {'id': 'GO-2026-0001', 'summary': 'called one'}},
+    {'osv': {'id': 'GO-2026-4950', 'summary': 'fasthttp issue'}},
+    {'osv': {'id': 'GO-2026-0003', 'summary': 'module only'}},
+    {'osv': {'id': 'GO-2026-0004', 'summary': 'stdlib one'}},
+    {'finding': {'osv': 'GO-2026-0001', 'fixed_version': 'v0.30.0', 'trace': [{'module': 'golang.org/x/net', 'version': 'v0.29.0'}]}},
+    {'finding': {'osv': 'GO-2026-0001', 'fixed_version': 'v0.30.0',
+                 'trace': [{'module': 'golang.org/x/net', 'version': 'v0.29.0', 'package': 'golang.org/x/net/html'}]}},
+    {'finding': {'osv': 'GO-2026-0001', 'fixed_version': 'v0.30.0',
+                 'trace': [{'module': 'golang.org/x/net', 'version': 'v0.29.0', 'package': 'golang.org/x/net/html',
+                            'function': 'Parse'},
+                           {'module': 'github.com/bitxeno/atvloadly', 'package': 'github.com/bitxeno/atvloadly/internal/ipa',
+                            'function': 'readInfo'}]}},
+    {'finding': {'osv': 'GO-2026-4950', 'fixed_version': 'v1.70.0',
+                 'trace': [{'module': 'github.com/valyala/fasthttp', 'version': 'v1.55.0', 'package': 'github.com/valyala/fasthttp'}]}},
+    {'finding': {'osv': 'GO-2026-0003', 'fixed_version': 'v2.0.1', 'trace': [{'module': 'example.com/old', 'version': 'v2.0.0'}]}},
+    {'finding': {'osv': 'GO-2026-0004', 'fixed_version': 'v1.27.6',
+                 'trace': [{'module': 'stdlib', 'version': 'v1.27.5', 'package': 'net/http', 'function': 'Serve'}]}},
+])
+
+
+class TestUpstreamSource(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def summarise(self, npm=NPM_AUDIT, go=GOVULNCHECK, errors=None):
+        args = ['summary', '--tag', 'v0.9.3', '--commit', 'cc587db', '--markdown', str(self.tmp / 'out.md'),
+                '--counts', str(self.tmp / 'out.json')]
+        if npm is not None:
+            (self.tmp / 'npm.json').write_text(json.dumps(npm) if isinstance(npm, dict) else npm)
+            args += ['--npm', str(self.tmp / 'npm.json'), '--npm-prod', str(self.tmp / 'npm.json')]
+        if go is not None:
+            (self.tmp / 'go.json').write_text(go)
+            args += ['--govulncheck', str(self.tmp / 'go.json')]
+        if errors:
+            (self.tmp / 'errors.txt').write_text(errors)
+            args += ['--errors', str(self.tmp / 'errors.txt')]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(upstream_source.main(args), 0)
+        return json.loads((self.tmp / 'out.json').read_text()), (self.tmp / 'out.md').read_text()
+
+    def test_levels_and_stdlib(self):
+        data, md = self.summarise()
+        self.assertEqual([(e['id'], e['level']) for e in data['go']],
+                         [('GO-2026-0001', 'called'), ('GO-2026-4950', 'imported'), ('GO-2026-0003', 'required')])
+        self.assertNotIn('GO-2026-0004', md)
+        self.assertIn('1 called, 1 imported but not called, 1 required only', md)
+        self.assertIn('| GO-2026-4950 | github.com/valyala/fasthttp | v1.55.0 | v1.70.0 | imported |', md)
+
+    def test_npm_counts_and_runtime_packages(self):
+        data, md = self.summarise()
+        self.assertEqual((data['npm']['high'], data['npm']['moderate'], data['npm']['total']), (2, 1, 3))
+        self.assertIn('| axios | high | yes | 1.0.0 - 1.19.0 | yes |', md)
+        self.assertNotIn('| i18next |', md)  # moderate: counted, not listed
+
+    def test_problems_are_not_a_clean_result(self):
+        data, md = self.summarise(npm='{"error": {"code": "ENOLOCK"}}', go='not json',
+                                  errors='could not fetch upstream atvloadly v0.9.3: timeout\n')
+        self.assertNotIn('npm', data)
+        self.assertNotIn('go', data)
+        self.assertEqual(len(data['errors']), 4)
+        self.assertIn('**Scan problem:** could not fetch upstream', md)
+        with redirect_stdout(io.StringIO()) as out:
+            upstream_source.main(['release-notes', str(self.tmp / 'out.json')])
+        self.assertIn('Scan problem: npm audit output unusable', out.getvalue())
+
+    def test_release_notes(self):
+        self.summarise()
+        with redirect_stdout(io.StringIO()) as out:
+            upstream_source.main(['release-notes', str(self.tmp / 'out.json')])
+        notes = out.getvalue()
+        self.assertIn('2 high, 1 moderate entries', notes)
+        self.assertIn('1 called (GO-2026-0001), 1 imported but not called, 1 required only', notes)
+        with redirect_stdout(io.StringIO()) as out:
+            upstream_source.main(['release-notes', str(self.tmp / 'missing.json')])
+        self.assertIn('Not scanned', out.getvalue())
 
 
 class FakeApp:

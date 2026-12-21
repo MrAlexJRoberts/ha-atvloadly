@@ -11,9 +11,10 @@
 #   scan-<arch>.md                the summary, also added to the CI run summary
 #   scan-<arch>.json              counts, for the release notes
 #
-# Findings never make it fail, so scanning cannot block a release. A scanner
-# problem (for example the vulnerability database could not be downloaded)
-# is reported as an error annotation and in the summary, and it still exits 0.
+# This script only reports, and exits 0 whatever it finds; the release gate
+# (trivy_report.py gate on scan-<arch>.json) decides. A scanner problem (for
+# example the vulnerability database could not be downloaded) is reported as
+# an error annotation and in the summary, and the gate fails on it.
 set -uo pipefail
 
 REF="${1:?usage: scan-image.sh <image-ref> <platform> <arch> <out-dir>}"

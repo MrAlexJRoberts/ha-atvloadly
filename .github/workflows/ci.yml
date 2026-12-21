@@ -1,7 +1,8 @@
 name: CI
 
 # Lint and unit tests, then for each architecture: build the image, run the
-# integration test on it and scan it (report only). Nothing is pushed.
+# integration test on it, scan it and apply the release gate. Also reports
+# the pinned upstream source's dependency vulnerabilities. Nothing is pushed.
 
 on:
   pull_request:
@@ -20,6 +21,10 @@ jobs:
   unit:
     name: Unit
     uses: ./.github/workflows/unit.yml
+
+  upstream-source:
+    name: Upstream source
+    uses: ./.github/workflows/upstream-source.yml
 
   amd64:
     name: Image (amd64)

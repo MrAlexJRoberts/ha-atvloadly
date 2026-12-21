@@ -41,11 +41,19 @@ If you edit `README.md`, run `python3 scripts/repo_tool.py sync-docs`: the setup
 
 ## Vulnerability scans
 
-Every CI and Publish run scans each architecture's image with Trivy and writes a summary to the run page. The full report (`vulnerabilities-<arch>.json`), a CycloneDX SBOM (`sbom-<arch>.cdx.json`) and the summary are kept as the run's `scan-<arch>` artifact. Releases carry the SBOMs and reports as assets, and a short summary in their notes.
+Every CI and Publish run scans each architecture's image with Trivy and writes a summary to the run page. The full report (`vulnerabilities-<arch>.json`), a CycloneDX SBOM (`sbom-<arch>.cdx.json`) and the summary are kept as the run's `scan-<arch>` artifact. Releases carry the SBOMs and reports as assets, the digest of each image, and a short summary in their notes.
 
 Findings are split by where the vulnerable package comes from. Trivy records the image layer of each package. A layer of the pinned upstream image means the finding is **inherited from upstream**: it goes away when upstream rebuilds its image, and an upstream update then brings the fix. Any other layer means it was **added by this app** (the packages the Dockerfile installs: Avahi, D-Bus, Nginx, jq, curl and so on). Those are ours to fix, usually by rebuilding so `apt-get` installs the fixed version.
 
-Scanning only reports for now: no severity blocks a release. A scanner problem (Trivy could not be installed, or its database could not be downloaded) shows as an error on the run and in its summary, and does not block either. Re-run the job to get the report.
+The release gate (`trivy_report.py gate`, the last step of each image job) fails when this app's layers add a critical or high finding with a fix available. Findings whose origin can't be worked out count as ours. Inherited findings never fail it. It also fails when the scan didn't complete (Trivy couldn't be installed, its database couldn't be downloaded, the upstream layers couldn't be read), because a scan that didn't run isn't a clean one: re-run the job. To let a reviewed finding through while you wait for a fixed package, add it to `.github/scan-exceptions.json` with a reason and an expiry date:
+
+```json
+[{"id": "CVE-2026-12345", "package": "curl", "expires": "2027-01-31", "reason": "no fixed package in jammy-updates yet"}]
+```
+
+It applies until that date and fails the gate after it. Keep the list short and the dates near.
+
+The `Upstream source` job reports what the image scan can't see: `npm audit` of upstream's frontend lockfile (all dependencies, and without development ones) and `govulncheck` of its Go code, at the pinned tag (`scripts/scan-upstream-source.sh`). govulncheck's advisories are split into called, imported but not called, and required only. Standard library advisories are left out there, because they depend on the Go version govulncheck runs with; Trivy's scan of the shipped binary covers them. This report never blocks. A scan problem says so in the summary and the release notes. Pass anything relevant on to upstream.
 
 ## When an upstream update fails CI
 

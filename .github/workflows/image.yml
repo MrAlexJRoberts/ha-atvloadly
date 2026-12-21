@@ -1,7 +1,8 @@
 name: Image
 
-# Builds the app image for one architecture, runs the integration test on it
-# and scans it with Trivy (report only). Called by CI and by Publish.
+# Builds the app image for one architecture, runs the integration test on it,
+# scans it with Trivy and applies the release gate. Called by CI and by
+# Publish.
 #
 # With publish: false (CI) the image stays on the runner. With publish: true
 # (Publish) it is built once and pushed as a candidate, <image>:sha-<commit>,
@@ -57,7 +58,7 @@ jobs:
       PUBLISHED: ${{ inputs.published }}
       NATIVE: ${{ inputs.arch == 'amd64' || vars.ARM64_RUNNER != '' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Version and image name
         id: meta
@@ -76,12 +77,12 @@ jobs:
           echo "::error::Publishing tests the exact image on both architectures, which needs a native $ARCH runner. Set the ARM64_RUNNER repository variable (see SETUP.md)."
           exit 1
 
-      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         if: env.NATIVE != 'true'
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: inputs.publish
         with:
           registry: ghcr.io
@@ -93,7 +94,7 @@ jobs:
       # that could override the private socket.
       - name: Build
         if: ${{ !inputs.publish }}
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: atvloadly
           platforms: ${{ inputs.platform }}
@@ -114,7 +115,7 @@ jobs:
       - name: Build and push the candidate
         id: push
         if: inputs.publish && inputs.published == ''
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: atvloadly
           platforms: ${{ inputs.platform }}
@@ -167,24 +168,30 @@ jobs:
         if: env.NATIVE != 'true'
         run: echo "::notice::The integration test needs a native $ARCH runner (ARM64_RUNNER); this image was built under QEMU and not run."
 
-      # Scanning reports and never blocks: if Trivy cannot be installed or
-      # its database cannot be downloaded, scan-image.sh reports that as an
-      # error annotation and in the run summary.
+      # scan-image.sh reports; the release gate below decides. If Trivy cannot
+      # be installed or its database cannot be downloaded, the report says so
+      # and the gate fails: a scan that did not run is not a clean one.
       - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
         continue-on-error: true
         with:
           version: v0.77.0
           cache: true
 
-      - name: Vulnerability scan and SBOM (report only)
+      - name: Vulnerability scan and SBOM
         env:
           REF: ${{ steps.ref.outputs.ref }}
         run: bash scripts/scan-image.sh "$REF" "$PLATFORM" "$ARCH" "$RUNNER_TEMP/scan"
 
       - name: Keep the scan report and SBOM
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: scan-${{ inputs.arch }}
           path: ${{ runner.temp }}/scan/
           if-no-files-found: warn
           retention-days: 90
+
+      # Fails on a fixable critical or high finding added by this app's layers
+      # (unless .github/scan-exceptions.json allows it until a date), or on a
+      # scan problem. Findings inherited from upstream are reported only.
+      - name: Release gate
+        run: python3 -I scripts/trivy_report.py gate "$RUNNER_TEMP/scan/scan-$ARCH.json" --exceptions .github/scan-exceptions.json

@@ -5,6 +5,7 @@
                           --platform linux/amd64 --arch amd64 --image REF --upstream-tag vX.Y.Z
                           [--errors FILE] --markdown OUT.md --counts OUT.json
   trivy_report.py release-notes COUNTS.json [COUNTS.json ...]
+  trivy_report.py gate COUNTS.json [--exceptions FILE] [--today YYYY-MM-DD]
 
 summary splits the findings by where the vulnerable package came from. Trivy
 records the image layer it found each package in; a layer that belongs to the
@@ -12,19 +13,30 @@ pinned upstream image (its config, as printed by `docker buildx imagetools
 inspect <image> --format '{{json .Image}}'`) means the finding is inherited
 from upstream, and any other layer was added by this app's Dockerfile. It
 writes a Markdown summary for the CI run and a counts file for the release
-notes, and prints GitHub Actions annotations. Findings never make it fail:
-scanning reports, it does not block releases. Scanner errors (passed in
---errors, one per line) are reported as errors.
+notes, and prints GitHub Actions annotations. summary itself never fails on
+findings. Scanner errors (passed in --errors, one per line) are reported as
+errors.
 
 release-notes prints the release-notes section for the counts files.
+
+gate is the release policy. It fails (exit 1) when this app's own layers add
+a critical or high finding that has a fix available, or when the scan
+itself had a problem, since a scan that did not run must not pass for a
+clean one. Findings whose origin is unknown count as the app's own. Findings
+inherited from upstream never fail it: they are reported, and fixed upstream.
+An exceptions file (JSON: a list of {"id", "package", "expires": "YYYY-MM-DD",
+"reason"}) lets a reviewed finding through until its expiry date.
 Only the Python standard library is used.
 """
 import argparse
+import datetime
 import json
 import os
 import sys
 
 SEVERITIES = ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'UNKNOWN')
+GATED_SEVERITIES = ('CRITICAL', 'HIGH')
+GATED_ORIGINS = ('app', 'unknown')
 ORIGINS = {
     'app': "Added by this app's layers",
     'upstream': 'Inherited from upstream atvloadly {tag}',
@@ -121,9 +133,14 @@ def summary(args):
             layers = set()
         found = findings(report, layers)
         counts = out['counts'] = count(found)
+        # What the release gate looks at: fixable critical/high findings that
+        # this app's layers add (or whose origin is unknown).
+        out['gated'] = [f for f in found if f['origin'] in GATED_ORIGINS
+                        and f['severity'] in GATED_SEVERITIES and f['fixed']]
         version = (report.get('Trivy') or {}).get('Version', 'unknown')
         md += [f"Trivy {version}, scanned {report.get('CreatedAt', '')[:19].replace('T', ' ')} UTC. "
-               'Report only: these findings do not block the release.', '',
+               "A fixable critical or high finding added by this app's layers blocks the release; "
+               'inherited findings are reported only.', '',
                '| Where the package comes from | Critical | High | Medium | Low | Unknown | Fix available |',
                '|---|---:|---:|---:|---:|---:|---:|']
         for origin, c in counts.items():
@@ -151,10 +168,59 @@ def summary(args):
     return 0
 
 
+def load_exceptions(path):
+    """The exceptions file as a list of dicts, checked for the needed fields."""
+    if not path:
+        return []
+    with open(path, encoding='utf-8') as f:
+        data = json.load(f)
+    if not isinstance(data, list):
+        raise ValueError('the exceptions file must hold a JSON list')
+    for e in data:
+        if not isinstance(e, dict) or not all(isinstance(e.get(k), str) and e.get(k) for k in
+                                              ('id', 'package', 'expires', 'reason')):
+            raise ValueError(f'each exception needs id, package, expires and reason: {e!r}')
+        datetime.date.fromisoformat(e['expires'])
+    return data
+
+
+def gate(path, exceptions_path=None, today=None):
+    """Exit status of the release gate for one counts file; prints why."""
+    today = today or datetime.date.today()
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+        exceptions = load_exceptions(exceptions_path)
+    except (OSError, ValueError) as err:
+        print(f'gate: cannot read its input: {err}', file=sys.stderr)
+        return 1
+    arch = data.get('arch', '?')
+    problems = [f'the scan had a problem: {e}' for e in data.get('errors') or []]
+    if 'counts' not in data:
+        problems.append('there is no scan result to check')
+    for f in data.get('gated') or []:
+        match = next((e for e in exceptions if e['id'] == f['id'] and f['package'].startswith(e['package'])), None)
+        what = f"{f['severity'].lower()} {f['id']} in {f['package']} {f['installed']} (fixed in {f['fixed']})"
+        if match and datetime.date.fromisoformat(match['expires']) >= today:
+            print(f"gate ({arch}): allowed until {match['expires']}: {what}: {match['reason']}")
+            continue
+        if match:
+            problems.append(f"{what}: its exception expired on {match['expires']}")
+        else:
+            problems.append(f"{what}, added by this app's layers")
+    for p in problems:
+        annotate('error', f'Release gate ({arch})', p)
+        print(f'gate ({arch}): {p}', file=sys.stderr)
+    if not problems:
+        print(f"gate ({arch}): passed: no fixable critical or high finding added by this app's layers")
+    return 1 if problems else 0
+
+
 def release_notes(paths):
     lines = ['### Vulnerability scan', '',
-             'Report only. Each architecture was scanned with Trivy before release; the full reports and '
-             'CycloneDX SBOMs are attached.', '']
+             'Each architecture was scanned with Trivy before release; the full reports and CycloneDX SBOMs are '
+             "attached. A fixable critical or high finding added by this app's layers blocks a release; "
+             'findings inherited from upstream are reported here and fixed upstream.', '']
     for path in paths:
         try:
             with open(path, encoding='utf-8') as f:
@@ -196,7 +262,13 @@ def main(argv=None):
     s.add_argument('--counts', required=True)
     r = sub.add_parser('release-notes')
     r.add_argument('counts', nargs='+')
+    g = sub.add_parser('gate')
+    g.add_argument('counts')
+    g.add_argument('--exceptions')
+    g.add_argument('--today', type=datetime.date.fromisoformat)
     args = parser.parse_args(argv)
+    if args.cmd == 'gate':
+        return gate(args.counts, args.exceptions, args.today)
     return summary(args) if args.cmd == 'summary' else release_notes(args.counts)
 
 
