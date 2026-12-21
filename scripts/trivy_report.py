@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Summarise Trivy's vulnerability report of the app image.
 
-  trivy_report.py summary --report vulnerabilities.json --upstream-config upstream-image.json
+  trivy_report.py summary --report vulnerabilities.json --sbom sbom.cdx.json
+                          --upstream-config upstream-image.json
                           --platform linux/amd64 --arch amd64 --image REF --upstream-tag vX.Y.Z
                           [--errors FILE] --markdown OUT.md --counts OUT.json
   trivy_report.py release-notes COUNTS.json [COUNTS.json ...]
+  trivy_report.py gate COUNTS.json [--exceptions FILE] [--today YYYY-MM-DD]
 
 summary splits the findings by where the vulnerable package came from. Trivy
 records the image layer it found each package in; a layer that belongs to the
@@ -12,19 +14,43 @@ pinned upstream image (its config, as printed by `docker buildx imagetools
 inspect <image> --format '{{json .Image}}'`) means the finding is inherited
 from upstream, and any other layer was added by this app's Dockerfile. It
 writes a Markdown summary for the CI run and a counts file for the release
-notes, and prints GitHub Actions annotations. Findings never make it fail:
-scanning reports, it does not block releases. Scanner errors (passed in
---errors, one per line) are reported as errors.
+notes, and prints GitHub Actions annotations. summary itself never fails on
+findings. Scanner errors (passed in --errors, one per line) are reported as
+errors.
+
+A report only counts as a scan if it is complete: Trivy's schema version 2
+for a container image, of exactly the image given (--image) and its
+architecture, with the image's layers and an OS package result (which may
+have no vulnerabilities: that is a clean scan). The upstream image's layers
+must be known for the platform and be the first layers of the app image, and
+the SBOM must be CycloneDX for the same image. Anything less is an error, so
+missing or partial data is never shown as zero findings.
 
 release-notes prints the release-notes section for the counts files.
+
+gate is the release policy. It needs a complete counts file of this schema. It fails (exit 1) when this app's own layers add
+a critical or high finding that has a fix available, or when the scan
+itself had a problem, since a scan that did not run must not pass for a
+clean one. Findings whose origin is unknown count as the app's own. Findings
+inherited from upstream never fail it: they are reported, and fixed upstream.
+An exceptions file (JSON: a list of {"id", "package", "expires": "YYYY-MM-DD",
+"reason"}, optionally also "target" (the file a language package was found
+in) and "arch") lets a reviewed finding through until its expiry date. The
+id and package must match exactly, and target and arch when given.
 Only the Python standard library is used.
 """
 import argparse
+import datetime
 import json
 import os
 import sys
 
 SEVERITIES = ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'UNKNOWN')
+GATED_SEVERITIES = ('CRITICAL', 'HIGH')
+GATED_ORIGINS = ('app', 'unknown')
+SCHEMA = 1
+TRIVY_ARCH = {'amd64': 'amd64', 'aarch64': 'arm64'}
+EXCEPTION_KEYS = {'id', 'package', 'expires', 'reason', 'target', 'arch'}
 ORIGINS = {
     'app': "Added by this app's layers",
     'upstream': 'Inherited from upstream atvloadly {tag}',
@@ -34,17 +60,73 @@ LIST_LIMIT = 50
 
 
 def upstream_layers(config, platform):
-    """The diff IDs of the upstream image's layers for platform."""
+    """The diff IDs of the upstream image's layers for platform, in order."""
     if not isinstance(config, dict):
-        return set()
+        return []
     if 'rootfs' in config:
         images = [config]
     else:  # an index: {"linux/amd64": {...}, "linux/arm64": {...}}
-        images = [v for k, v in config.items() if k == platform or k.startswith(platform + '/')]
-    layers = set()
+        images = [v for k, v in sorted(config.items()) if k == platform or k.startswith(platform + '/')]
     for image in images:
-        layers.update((image.get('rootfs') or {}).get('diff_ids') or [])
-    return layers
+        layers = (image.get('rootfs') or {}).get('diff_ids') if isinstance(image, dict) else None
+        if isinstance(layers, list) and layers and all(isinstance(x, str) for x in layers):
+            return layers
+    return []
+
+
+def report_problems(report, image, arch):
+    """Why a Trivy report is not a complete scan of this image, or []."""
+    if not isinstance(report, dict):
+        return ['the Trivy report is not a JSON object']
+    problems = []
+    if report.get('SchemaVersion') != 2:
+        problems.append(f"unsupported Trivy report schema {report.get('SchemaVersion')!r} (expected 2)")
+    if report.get('ArtifactType') != 'container_image':
+        problems.append(f"the Trivy report is not of a container image ({report.get('ArtifactType')!r})")
+    if report.get('ArtifactName') != image:
+        problems.append(f"the Trivy report is of {report.get('ArtifactName')!r}, not {image!r}")
+    meta = report.get('Metadata') if isinstance(report.get('Metadata'), dict) else {}
+    got = (meta.get('ImageConfig') or {}).get('architecture') if isinstance(meta.get('ImageConfig'), dict) else None
+    if got != TRIVY_ARCH.get(arch, arch):
+        problems.append(f'the Trivy report is of a {got!r} image, not {TRIVY_ARCH.get(arch, arch)!r}')
+    diff_ids = meta.get('DiffIDs')
+    if not isinstance(diff_ids, list) or not diff_ids:
+        problems.append("the Trivy report lists none of the image's layers")
+    results = report.get('Results')
+    if not isinstance(results, list):
+        problems.append('the Trivy report has no results list')
+        return problems
+    if not any(isinstance(r, dict) and r.get('Class') == 'os-pkgs' for r in results):
+        problems.append('the Trivy report has no OS package result, so the OS packages were not scanned')
+    for r in results:
+        vulns = r.get('Vulnerabilities') if isinstance(r, dict) else None
+        if not isinstance(r, dict) or (vulns is not None and not isinstance(vulns, list)):
+            problems.append('the Trivy report has a malformed result')
+            break
+        if any(not isinstance(v, dict) or not all(isinstance(v.get(k), str) and v.get(k)
+                                                    for k in ('VulnerabilityID', 'PkgName', 'Severity'))
+               for v in vulns or []):
+            problems.append(f"the Trivy report has a malformed vulnerability in {r.get('Target')!r}")
+            break
+    return problems
+
+
+def sbom_problems(path, image):
+    """Why the SBOM is not a CycloneDX SBOM of this image, or []."""
+    try:
+        with open(path, encoding='utf-8') as f:
+            bom = json.load(f)
+    except (OSError, ValueError) as err:
+        return [f'no usable SBOM: {err}']
+    if not isinstance(bom, dict) or bom.get('bomFormat') != 'CycloneDX':
+        return ['the SBOM is not CycloneDX']
+    component = (bom.get('metadata') or {}).get('component') if isinstance(bom.get('metadata'), dict) else None
+    if not isinstance(component, dict):
+        return ['the SBOM does not name the image it describes']
+    digest = image.rsplit('@', 1)[1] if '@' in image else None
+    if component.get('name') != image and not (digest and digest in json.dumps(component)):
+        return [f"the SBOM is of {component.get('name')!r}, not {image!r}"]
+    return []
 
 
 def findings(report, layers):
@@ -65,6 +147,8 @@ def findings(report, layers):
             severity = (vuln.get('Severity') or 'UNKNOWN').upper()
             found[key] = {
                 'id': vuln.get('VulnerabilityID', '?'),
+                'pkg': vuln.get('PkgName', '?'),
+                'target': target,
                 'package': vuln.get('PkgName', '?') + (f' ({target})' if target else ''),
                 'installed': vuln.get('InstalledVersion', ''),
                 'fixed': vuln.get('FixedVersion') or '',
@@ -99,7 +183,7 @@ def summary(args):
     if args.errors and os.path.exists(args.errors):
         with open(args.errors, encoding='utf-8') as f:
             errors = [line.strip() for line in f if line.strip()]
-    out = {'arch': args.arch, 'image': args.image, 'errors': errors}
+    out = {'schema': SCHEMA, 'arch': args.arch, 'image': args.image, 'errors': errors, 'complete': False}
     md = [f'### Vulnerability scan: {args.arch}', '', f'`{args.image}`', '']
     try:
         with open(args.report, encoding='utf-8') as f:
@@ -108,22 +192,41 @@ def summary(args):
         report = None
         if not any(e.startswith('vulnerability scan failed') for e in errors):
             errors.append(f'no usable Trivy report: {err}')
+    layers = []
+    if report is not None:
+        problems = report_problems(report, args.image, args.arch)
+        errors += problems
+        if problems:
+            report = None  # never count findings from a report that is not a complete scan
+    if report is not None:
+        try:
+            with open(args.upstream_config, encoding='utf-8') as f:
+                layers = upstream_layers(json.load(f), args.platform)
+        except (OSError, ValueError, TypeError):
+            layers = []
+        image_layers = report['Metadata']['DiffIDs']
+        if not layers:
+            errors.append(f"the upstream image's layers for {args.platform} are unknown, so findings cannot be "
+                          'split by origin')
+        elif image_layers[:len(layers)] != layers:
+            errors.append('the image is not built on the pinned upstream image: its first layers differ')
+    errors += sbom_problems(args.sbom, args.image)
     for e in errors:
         md.append(f'> **Scanner problem:** {e}')
         annotate('error', f'Vulnerability scan ({args.arch})', e)
     if errors:
         md.append('')
     if report is not None:
-        try:
-            with open(args.upstream_config, encoding='utf-8') as f:
-                layers = upstream_layers(json.load(f), args.platform)
-        except (OSError, ValueError, TypeError):
-            layers = set()
-        found = findings(report, layers)
+        found = findings(report, set(layers))
         counts = out['counts'] = count(found)
+        # What the release gate looks at: fixable critical/high findings that
+        # this app's layers add (or whose origin is unknown).
+        out['gated'] = [f for f in found if f['origin'] in GATED_ORIGINS
+                        and f['severity'] in GATED_SEVERITIES and f['fixed']]
         version = (report.get('Trivy') or {}).get('Version', 'unknown')
         md += [f"Trivy {version}, scanned {report.get('CreatedAt', '')[:19].replace('T', ' ')} UTC. "
-               'Report only: these findings do not block the release.', '',
+               "A fixable critical or high finding added by this app's layers blocks the release; "
+               'inherited findings are reported only.', '',
                '| Where the package comes from | Critical | High | Medium | Low | Unknown | Fix available |',
                '|---|---:|---:|---:|---:|---:|---:|']
         for origin, c in counts.items():
@@ -138,12 +241,15 @@ def summary(args):
             md += ['', f'<details><summary>Inherited, with a fix available upstream ({len(inherited_fixable)})'
                    '</summary>', '', table(inherited_fixable), '', '</details>']
         if not found:
-            md += ['', 'No known vulnerabilities.']
+            md += ['', 'No known vulnerabilities.' if not errors else
+                   'The report lists no vulnerabilities, but the scan is incomplete (see above), so this is not '
+                   'a clean result.']
         a = counts['app']
         note = (f"this app's layers: {a['CRITICAL']} critical, {a['HIGH']} high ({a['fixable']} fixable); "
                 f"inherited: {sum(c['total'] for o, c in counts.items() if o != 'app')}")
         level = 'warning' if a['CRITICAL'] or a['HIGH'] else 'notice'
         annotate(level, f'Vulnerability scan ({args.arch})', note)
+    out['complete'] = report is not None and not errors
     with open(args.markdown, 'w', encoding='utf-8') as f:
         f.write('\n'.join(md) + '\n')
     with open(args.counts, 'w', encoding='utf-8') as f:
@@ -151,10 +257,89 @@ def summary(args):
     return 0
 
 
+def load_exceptions(path):
+    """The exceptions file as a list of dicts, checked for the needed fields."""
+    if not path:
+        return []
+    with open(path, encoding='utf-8') as f:
+        data = json.load(f)
+    if not isinstance(data, list):
+        raise ValueError('the exceptions file must hold a JSON list')
+    for e in data:
+        if not isinstance(e, dict) or not all(isinstance(e.get(k), str) and e.get(k).strip() for k in
+                                              ('id', 'package', 'expires', 'reason')):
+            raise ValueError(f'each exception needs id, package, expires and reason: {e!r}')
+        unknown = set(e) - EXCEPTION_KEYS
+        if unknown:
+            raise ValueError(f'unknown field(s) {sorted(unknown)} in exception {e["id"]}')
+        if any(k in e and not isinstance(e[k], str) for k in ('target', 'arch')):
+            raise ValueError(f'target and arch must be strings in exception {e["id"]}')
+        datetime.date.fromisoformat(e['expires'])
+    return data
+
+
+def exception_for(finding, arch, exceptions):
+    """The exception that covers this finding exactly, or None."""
+    for e in exceptions:
+        if (e['id'] == finding['id'] and e['package'] == finding['pkg']
+                and e.get('target', finding['target']) == finding['target']
+                and e.get('arch', arch) == arch):
+            return e
+    return None
+
+
+def gate(path, exceptions_path=None, today=None):
+    """Exit status of the release gate for one counts file; prints why."""
+    today = today or datetime.date.today()
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+        exceptions = load_exceptions(exceptions_path)
+    except (OSError, ValueError) as err:
+        print(f'gate: cannot read its input: {err}', file=sys.stderr)
+        return 1
+    if not isinstance(data, dict):
+        print('gate: the counts file is not a JSON object', file=sys.stderr)
+        return 1
+    arch = data.get('arch', '?')
+    problems = []
+    if data.get('schema') != SCHEMA:
+        problems.append(f"the counts file is not of schema {SCHEMA} (got {data.get('schema')!r})")
+    errors = data.get('errors')
+    if not isinstance(errors, list):
+        problems.append('the counts file has no errors list')
+        errors = []
+    problems += [f'the scan had a problem: {e}' for e in errors]
+    gated = data.get('gated')
+    if (not isinstance(data.get('counts'), dict) or 'app' not in data['counts'] or not isinstance(gated, list)
+            or not all(isinstance(f, dict) and {'id', 'pkg', 'target', 'package'} <= set(f) for f in gated)):
+        problems.append('there is no complete scan result to check')
+        gated = []
+    if data.get('complete') is not True:
+        problems.append('the scan is not marked complete')
+    for f in gated:
+        match = exception_for(f, arch, exceptions)
+        what = f"{f['severity'].lower()} {f['id']} in {f['package']} {f['installed']} (fixed in {f['fixed']})"
+        if match and datetime.date.fromisoformat(match['expires']) >= today:
+            print(f"gate ({arch}): allowed until {match['expires']}: {what}: {match['reason']}")
+            continue
+        if match:
+            problems.append(f"{what}: its exception expired on {match['expires']}")
+        else:
+            problems.append(f"{what}, added by this app's layers")
+    for p in problems:
+        annotate('error', f'Release gate ({arch})', p)
+        print(f'gate ({arch}): {p}', file=sys.stderr)
+    if not problems:
+        print(f"gate ({arch}): passed: no fixable critical or high finding added by this app's layers")
+    return 1 if problems else 0
+
+
 def release_notes(paths):
     lines = ['### Vulnerability scan', '',
-             'Report only. Each architecture was scanned with Trivy before release; the full reports and '
-             'CycloneDX SBOMs are attached.', '']
+             'Each architecture was scanned with Trivy before release; the full reports and CycloneDX SBOMs are '
+             "attached. A fixable critical or high finding added by this app's layers blocks a release; "
+             'findings inherited from upstream are reported here and fixed upstream.', '']
     for path in paths:
         try:
             with open(path, encoding='utf-8') as f:
@@ -162,8 +347,9 @@ def release_notes(paths):
         except (OSError, ValueError):
             continue
         counts = data.get('counts')
-        if not counts:
-            lines.append(f"- **{data.get('arch', '?')}**: not scanned ({'; '.join(data.get('errors') or ['no report'])})")
+        if not counts or data.get('complete') is not True:
+            lines.append(f"- **{data.get('arch', '?')}**: scan incomplete, no counts given "
+                         f"({'; '.join(data.get('errors') or ['no report'])})")
             continue
         app, inherited = counts.get('app', {}), [c for o, c in counts.items() if o != 'app']
         crit = sum(c['CRITICAL'] for c in inherited)
@@ -186,6 +372,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest='cmd', required=True)
     s = sub.add_parser('summary')
     s.add_argument('--report', required=True)
+    s.add_argument('--sbom', required=True)
     s.add_argument('--upstream-config', required=True)
     s.add_argument('--platform', required=True)
     s.add_argument('--arch', required=True)
@@ -196,7 +383,13 @@ def main(argv=None):
     s.add_argument('--counts', required=True)
     r = sub.add_parser('release-notes')
     r.add_argument('counts', nargs='+')
+    g = sub.add_parser('gate')
+    g.add_argument('counts')
+    g.add_argument('--exceptions')
+    g.add_argument('--today', type=datetime.date.fromisoformat)
     args = parser.parse_args(argv)
+    if args.cmd == 'gate':
+        return gate(args.counts, args.exceptions, args.today)
     return summary(args) if args.cmd == 'summary' else release_notes(args.counts)
 
 

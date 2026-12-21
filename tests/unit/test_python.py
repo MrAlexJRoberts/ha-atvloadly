@@ -32,9 +32,12 @@ render = load('render_runtime_config', ROOT / 'atvloadly' / 'render-runtime-conf
 ingress = load('ingress_check', ROOT / 'tests' / 'integration' / 'ingress_check.py')
 mcp_check = load('mcp_check', ROOT / 'tests' / 'integration' / 'mcp_check.py')
 http_health = load('http_health', ROOT / 'atvloadly' / 'http-health.py')
+check_backend = load('check_backend', ROOT / 'atvloadly' / 'check-backend.py')
 trivy_report = load('trivy_report', ROOT / 'scripts' / 'trivy_report.py')
+upstream_source = load('upstream_source', ROOT / 'scripts' / 'upstream_source.py')
 
 NEW_DIGEST = 'sha256:' + 'a' * 64
+SOCKET = '/run/atvloadly-backend/atvloadly.sock'
 
 
 def load_migration_helper():
@@ -263,22 +266,199 @@ class TestSyncDocs(RepoCopy):
         self.assertFalse(repo_tool.sync_docs(self.tmp, check=True))
 
 
+class TestRegistryAndRelease(unittest.TestCase):
+    """repo_tool's registry lookup, release check and upstream update plan."""
+    D1, D2 = 'sha256:' + '1' * 64, 'sha256:' + '2' * 64
+    PINNED = ('v0.9.3', 'sha256:' + 'a' * 64)
+
+    @staticmethod
+    def docker(results, labels=None):
+        """A stand-in for subprocess.run: results maps a ref to (code, stdout, stderr) for a plain
+        inspect; labels maps a ref to the Labels its config inspect returns."""
+        import subprocess
+
+        def run(argv, capture_output, text):
+            ref = argv[-1]
+            if '--format' in argv:
+                if labels is None or ref not in labels:
+                    return subprocess.CompletedProcess(argv, 1, '', 'ERROR: not found')
+                return subprocess.CompletedProcess(argv, 0, json.dumps({'architecture': 'amd64',
+                                                                        'config': {'Labels': labels[ref]}}), '')
+            code, out, err = results[ref]
+            return subprocess.CompletedProcess(argv, code, out, err)
+        return run
+
+    def inspect_ok(self, digest):
+        return (0, f'Name:      x\nMediaType: application/vnd.oci.image.manifest.v1+json\nDigest:    {digest}\n', '')
+
+    def test_image_state(self):
+        run = self.docker({
+            'img:1': self.inspect_ok(self.D1),
+            'img:missing': (1, '', 'ERROR: ghcr.io/o/img:missing: not found'),
+            'img:unknown': (1, '', 'ERROR: failed to resolve: MANIFEST_UNKNOWN: manifest unknown'),
+            'img:denied': (1, '', 'ERROR: unexpected status from HEAD request: 403 Forbidden: denied'),
+            'img:network': (1, '', 'ERROR: dial tcp: lookup ghcr.io: i/o timeout'),
+            'img:nodigest': (0, 'Name: x\n', ''),
+        })
+        self.assertEqual(repo_tool.image_state('img:1', run), self.D1)
+        self.assertIsNone(repo_tool.image_state('img:missing', run))
+        self.assertIsNone(repo_tool.image_state('img:unknown', run))
+        # Anything else must never read as "missing", or a published tag
+        # could be overwritten.
+        for ref in ('img:denied', 'img:network', 'img:nodigest'):
+            with self.assertRaises(repo_tool.ToolError, msg=ref):
+                repo_tool.image_state(ref, run)
+
+    def evidence(self, digests, skip=(), report_of=None, sbom_of=None, complete=True):
+        """A scan folder as the release job downloads it."""
+        d = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        for arch, digest in digests.items():
+            ref = f'ghcr.io/o/app-{arch}@{digest}'
+            files = {
+                f'scan-{arch}.json': {'schema': 1, 'arch': arch, 'image': ref, 'complete': complete},
+                f'vulnerabilities-{arch}.json': {'SchemaVersion': 2, 'ArtifactName': (report_of or {}).get(arch, ref)},
+                f'sbom-{arch}.cdx.json': {'bomFormat': 'CycloneDX',
+                                          'metadata': {'component': {'name': (sbom_of or {}).get(arch, ref)}}},
+            }
+            for name, doc in files.items():
+                if name not in skip:
+                    (d / name).write_text(json.dumps(doc))
+        return d
+
+    def release_run(self, version='1.0.0', revision='c' * 40):
+        tags = {'ghcr.io/o/app-amd64:1.0.0': self.inspect_ok(self.D1),
+                'ghcr.io/o/app-aarch64:1.0.0': self.inspect_ok(self.D2)}
+        labels = {f'ghcr.io/o/app-{a}@{d}': {'org.opencontainers.image.version': version,
+                                             'org.opencontainers.image.revision': revision}
+                  for a, d in (('amd64', self.D1), ('aarch64', self.D2))}
+        return self.docker(tags, labels)
+
+    def test_release_images(self):
+        notes = repo_tool.release_images('ghcr.io/o/app-{arch}', '1.0.0',
+                                         self.evidence({'amd64': self.D1, 'aarch64': self.D2}), 'c' * 40,
+                                         self.release_run())
+        self.assertIn(f'- amd64: `ghcr.io/o/app-amd64@{self.D1}`, built from commit cccccccccccc', notes)
+        self.assertIn(f'- aarch64: `ghcr.io/o/app-aarch64@{self.D2}`', notes)
+        # A re-run that reuses an image built from an earlier commit says so.
+        notes = repo_tool.release_images('ghcr.io/o/app-{arch}', '1.0.0',
+                                         self.evidence({'amd64': self.D1, 'aarch64': self.D2}), 'd' * 40,
+                                         self.release_run())
+        self.assertIn('an earlier commit of this version', notes)
+
+    def test_release_images_refuses_a_scan_of_another_build(self):
+        # HA-04: a re-run rebuilt amd64, but the version tag kept the old digest.
+        with self.assertRaises(repo_tool.ToolError) as cm:
+            repo_tool.release_images('ghcr.io/o/app-{arch}', '1.0.0', self.evidence({'amd64': self.D2, 'aarch64': self.D2}),
+                                     run=self.release_run())
+        self.assertIn('the amd64 scan is of', str(cm.exception))
+
+    def test_release_images_checks_the_attached_evidence(self):
+        # R-04: the full reports and SBOMs must be there and of the same digest.
+        both = {'amd64': self.D1, 'aarch64': self.D2}
+        cases = {
+            'missing report': self.evidence(both, skip={'vulnerabilities-aarch64.json'}),
+            'missing SBOM': self.evidence(both, skip={'sbom-amd64.cdx.json'}),
+            'missing summary': self.evidence(both, skip={'scan-aarch64.json'}),
+            'report of another image': self.evidence(both, report_of={'amd64': f'ghcr.io/o/app-amd64@{self.D2}'}),
+            'SBOM of another image': self.evidence(both, sbom_of={'aarch64': 'ghcr.io/o/other:latest'}),
+            'incomplete scan': self.evidence(both, complete=False),
+        }
+        for name, folder in cases.items():
+            with self.assertRaises(repo_tool.ToolError, msg=name):
+                repo_tool.release_images('ghcr.io/o/app-{arch}', '1.0.0', folder, run=self.release_run())
+        with self.assertRaises(repo_tool.ToolError) as cm:
+            repo_tool.release_images('ghcr.io/o/app-{arch}', '1.0.0', self.evidence(both),
+                                     run=self.release_run(version='0.9.9'))
+        self.assertIn("labelled version '0.9.9'", str(cm.exception))
+
+    def test_release_images_needs_both_tags(self):
+        run = self.docker({'ghcr.io/o/app-amd64:1.0.0': self.inspect_ok(self.D1),
+                           'ghcr.io/o/app-aarch64:1.0.0': (1, '', 'not found')})
+        with self.assertRaises(repo_tool.ToolError):
+            repo_tool.release_images('ghcr.io/o/app-{arch}', '1.0.0', self.evidence({'amd64': self.D1, 'aarch64': self.D2}),
+                                     run=run)
+
+    def plan(self, tag, digest, branch_pin=None, prs=()):
+        return repo_tool.plan_upstream_update(tag, digest, *self.PINNED, branch_pin, list(prs))
+
+    def test_upstream_plan(self):
+        new = ('v0.9.4', self.D1)
+        pin = 'v0.9.4@' + self.D1
+        self.assertEqual(self.plan(*self.PINNED)[0], 'none')
+        self.assertEqual(self.plan(*new)[0], 'create')
+        # A pushed branch whose pull request was never opened (HA-09).
+        self.assertEqual(self.plan(*new, branch_pin=pin)[0], 'open-pr')
+        self.assertEqual(self.plan(*new, branch_pin=pin, prs=[{'number': 7, 'state': 'OPEN'}])[0], 'ensure-ci')
+        action, message = self.plan(*new, branch_pin=pin, prs=[{'number': 7, 'state': 'CLOSED'}])
+        self.assertEqual(action, 'skip')
+        self.assertIn('#7', message)
+        self.assertEqual(self.plan(*new, branch_pin=pin, prs=[{'number': 7, 'state': 'MERGED'}])[0], 'skip')
+        with self.assertRaises(repo_tool.ToolError):
+            self.plan(*new, branch_pin='unreadable')
+        # Never a downgrade.
+        self.assertEqual(self.plan('v0.9.2', self.D1)[0], 'skip')
+        self.assertEqual(self.plan('v0.10.0', self.D1)[0], 'create')
+
+    def test_upstream_plan_checks_the_pin_before_the_pull_request(self):
+        # R-05: an open pull request used to be trusted before the branch pin
+        # was compared with the proposed image.
+        pr = [{'number': 7, 'state': 'OPEN'}]
+        with self.assertRaises(repo_tool.ToolError):
+            self.plan('v0.9.4', self.D1, branch_pin='v0.9.4@' + self.D2, prs=pr)
+        with self.assertRaises(repo_tool.ToolError):
+            self.plan('v0.9.4', self.D1, branch_pin='unreadable', prs=[{'number': 7, 'state': 'CLOSED'}])
+        with self.assertRaises(repo_tool.ToolError):
+            self.plan('v0.9.4', self.D1, branch_pin=None, prs=pr)  # open PR, branch gone
+
+    def test_ci_plan(self):
+        head, older = 'a' * 40, 'b' * 40
+        runs = lambda *r: [dict(zip(('headSha', 'status', 'conclusion', 'url'), x)) for x in r]
+        self.assertEqual(repo_tool.plan_ci(head, [])[0], 'dispatch')
+        # A run on an older commit doesn't count for the current head.
+        self.assertEqual(repo_tool.plan_ci(head, runs((older, 'completed', 'success', 'u')))[0], 'dispatch')
+        self.assertEqual(repo_tool.plan_ci(head, runs((head, 'in_progress', '', 'u')))[0], 'running')
+        self.assertEqual(repo_tool.plan_ci(head, runs((head, 'completed', 'success', 'u')))[0], 'ok')
+        for conclusion in ('failure', 'cancelled', 'timed_out'):
+            action, message = repo_tool.plan_ci(head, runs((head, 'completed', conclusion, 'https://x/run/1')))
+            self.assertEqual(action, 'failed', conclusion)
+            self.assertIn('https://x/run/1', message)
+        # The newest run for the head decides.
+        self.assertEqual(repo_tool.plan_ci(head, runs((head, 'completed', 'success', 'u'),
+                                                      (head, 'completed', 'failure', 'u')))[0], 'ok')
+        with self.assertRaises(repo_tool.ToolError):
+            repo_tool.plan_ci('', [])
+
+    def test_upstream_plan_same_tag_new_digest(self):
+        # Upstream re-published the pinned tag: a new branch of its own, even
+        # if the branch for the old digest is still around.
+        self.assertEqual(self.plan('v0.9.3', self.D2)[0], 'create')
+        self.assertNotEqual(repo_tool.upstream_branch('v0.9.3', self.D2),
+                            repo_tool.upstream_branch(*self.PINNED))
+        self.assertEqual(repo_tool.upstream_branch('v0.9.3', self.D2), 'upstream/atvloadly-v0.9.3-222222222222')
+
+    def test_upstream_plan_rejects_bad_input(self):
+        for args in (('0.9.4', self.D1), ('v0.9.4', 'sha256:abc'), ('v0.9.4;x', self.D1)):
+            with self.assertRaises(repo_tool.ToolError):
+                self.plan(*args)
+
+
 class TestRenderRuntimeConfig(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
 
-    def run_main(self, source_text, mcp='false', token=None):
+    def run_main(self, source_text, mcp='false', token=None, listen_socket=SOCKET):
         src, dst = self.tmp / 'config.yaml', self.tmp / 'runtime.yaml'
         src.write_text(source_text, encoding='utf-8')
         env = dict(os.environ)
         env.pop('ATV_MCP_TOKEN', None)
         if token is not None:
             env['ATV_MCP_TOKEN'] = token
-        err = io.StringIO()
-        with mock.patch.dict(os.environ, env, clear=True), redirect_stderr(err):
-            code = render.main([str(src), str(dst), '--mcp-enabled', mcp])
-        self.stderr = err.getvalue()
+        err, out = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), redirect_stderr(err), redirect_stdout(out):
+            code = render.main([str(src), str(dst), '--listen-socket', listen_socket, '--mcp-enabled', mcp])
+        self.stderr, self.stdout = err.getvalue(), out.getvalue()
         return code, src, dst
 
     def runtime_mcp(self, source_text, mcp, token=None):
@@ -287,13 +467,15 @@ class TestRenderRuntimeConfig(unittest.TestCase):
         self.assertEqual(code, 0)
         return yaml.safe_load(dst.read_text())['mcp']
 
-    def test_forces_loopback_and_sets_mcp_keeping_other_keys(self):
+    def test_forces_the_socket_and_sets_mcp_keeping_other_keys(self):
         import yaml
         code, src, dst = self.run_main(
-            'server:\n  work_dir: /data\n  listen_addr: 0.0.0.0\nlog:\n  log_file: /data/app.log\nmcp:\n  token: keep-me\n', 'false')
+            'server:\n  work_dir: /data\n  listen_addr: 0.0.0.0\n  port: 80\nlog:\n  log_file: /data/app.log\n'
+            'mcp:\n  token: keep-me\n', 'false')
         self.assertEqual(code, 0)
+        self.assertEqual(self.stdout, 'mcp=off\n')
         cfg = yaml.safe_load(dst.read_text())
-        self.assertEqual(cfg['server'], {'work_dir': '/data', 'listen_addr': '127.0.0.1'})
+        self.assertEqual(cfg['server'], {'work_dir': '/data', 'listen_addr': f'unix:{SOCKET}', 'port': 80})
         self.assertEqual(cfg['log'], {'log_file': '/data/app.log'})
         self.assertEqual(cfg['mcp'], {'token': 'keep-me', 'enabled': False})
         self.assertEqual(stat.S_IMODE(os.stat(dst).st_mode), 0o600)
@@ -305,6 +487,8 @@ class TestRenderRuntimeConfig(unittest.TestCase):
         for token in (None, '', 'short-token', 'has spaces in the middle'):
             self.assertIs(self.runtime_mcp('server:\n  work_dir: /data\n', 'true', token)['enabled'], False, token)
             self.assertIn('MCP stays off', self.stderr)
+            # The caller opens the MCP listener only on mcp=on.
+            self.assertEqual(self.stdout, 'mcp=off\n')
 
     def test_mcp_enabled_with_token_option(self):
         token = 'ci-token-0123456789abcdef'
@@ -312,6 +496,7 @@ class TestRenderRuntimeConfig(unittest.TestCase):
         self.assertEqual(mcp, {'token': token, 'enabled': True})
         self.assertIn('MCP enabled', self.stderr)
         self.assertNotIn(token, self.stderr)
+        self.assertEqual(self.stdout, 'mcp=on\n')
 
     def test_mcp_enabled_with_token_in_persisted_config(self):
         mcp = self.runtime_mcp('mcp:\n  token: token-set-in-config-0123\n', 'true', '')
@@ -360,12 +545,40 @@ class TestRenderRuntimeConfig(unittest.TestCase):
         for text in ('', 'server:\n', 'server: null\n'):
             code, _, dst = self.run_main(text)
             self.assertEqual(code, 0, text)
-            self.assertEqual(yaml.safe_load(dst.read_text())['server']['listen_addr'], '127.0.0.1')
+            self.assertEqual(yaml.safe_load(dst.read_text())['server']['listen_addr'], f'unix:{SOCKET}')
+
+    def test_rejects_an_unsafe_socket_path(self):
+        for path in ('relative.sock', '/run/a b.sock', '/run/../etc/x.sock', '/run//x.sock', '/run/./x.sock',
+                     '/run/x.sock\n', '/' + 'a' * 120, '/run/$(id).sock', ''):
+            code, _, dst = self.run_main('server:\n  work_dir: /data\n', listen_socket=path)
+            self.assertEqual(code, 1, path)
+            self.assertIn('invalid listen socket path', self.stderr)
+            self.assertFalse(dst.exists(), path)
+            self.assertEqual(self.stdout, '')
 
     def test_rejects_invalid_config(self):
         for text in ('- a\n- list\n', 'server: [1, 2]\n', 'server: {\n'):
             code, _, _ = self.run_main(text)
             self.assertEqual(code, 1, text)
+
+
+def make_db(path, note):
+    """A real SQLite database holding one note, in rollback-journal mode."""
+    import sqlite3
+    con = sqlite3.connect(path)
+    with con:
+        con.execute('CREATE TABLE notes (note TEXT)')
+        con.executemany('INSERT INTO notes VALUES (?)', [(note,)] + [(f'row {i}' * 20,) for i in range(400)])
+    con.close()
+
+
+def db_note(path):
+    import sqlite3
+    con = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
+    try:
+        return con.execute('SELECT note FROM notes LIMIT 1').fetchone()[0]
+    finally:
+        con.close()
 
 
 class TestMigration(unittest.TestCase):
@@ -379,7 +592,7 @@ class TestMigration(unittest.TestCase):
         self.src, self.dst = self.base / 'local_atvloadly', self.base / 'd37_atvloadly'
         for d in (self.src / 'PlumeImpactor' / 'lib', self.src / 'tmp', self.src / 'ipa' / '3', self.dst, self.root / 'share'):
             d.mkdir(parents=True)
-        (self.src / 'app.db').write_bytes(migrate.SQLITE_HEADER + b'source database')
+        make_db(self.src / 'app.db', 'source database')
         (self.src / 'app.db-wal').write_bytes(b'source wal')
         (self.src / 'settings.json').write_text('{"source": true}')
         (self.src / 'options.json').write_text('{"from": "source"}')
@@ -387,24 +600,45 @@ class TestMigration(unittest.TestCase):
         (self.src / 'PlumeImpactor' / 'lib' / 'libx.so').write_bytes(b'rebuilt on start')
         (self.src / 'tmp' / 'upload').write_bytes(b'work in progress')
         os.chmod(self.src / 'settings.json', 0o600)
-        (self.dst / 'app.db').write_bytes(migrate.SQLITE_HEADER + b'fresh target database')
+        make_db(self.dst / 'app.db', 'fresh target database')
         (self.dst / 'app.db-wal').write_bytes(b'stale target wal')
         (self.dst / 'options.json').write_text('{"from": "target"}')
         self.outside = self.root / 'outside.txt'
         self.outside.write_text('precious')
 
-    def run_helper(self, apply=True, action='migrate', stamp=STAMP):
-        env = {'SV_ROOT': str(self.root), 'FROM': 'local_atvloadly', 'TO': 'd37_atvloadly',
+    def run_helper(self, apply=True, action='migrate', stamp=STAMP, answer='SWAP', source='local_atvloadly'):
+        """Run the helper in this process; at READY-TO-SWAP it gets `answer`."""
+        env = {'SV_ROOT': str(self.root), 'FROM': source, 'TO': 'd37_atvloadly',
                'APPLY': 'true' if apply else 'false', 'ACTION': action, 'STAMP': stamp}
         out = io.StringIO()
         old_umask = os.umask(0o022)  # the helper must not depend on the caller's umask
         try:
             with redirect_stdout(out), redirect_stderr(out):
-                code = migrate.main(env)
+                return migrate.main(env, answer=answer if callable(answer) else (lambda: answer))
         finally:
             os.umask(old_umask)
-        self.output = out.getvalue()
-        return code
+            self.output = out.getvalue()
+
+    def start_helper(self, stamp=STAMP, source='local_atvloadly'):
+        """Run the helper as its own process, as the script does, and wait
+        until it has copied and asks READY-TO-SWAP. Returns the process."""
+        import subprocess
+        code = (ROOT / 'scripts' / 'migrate-local-to-repo.sh').read_text()
+        import re
+        helper = self.root / 'helper.py'
+        helper.write_text(re.search(r"<<'IN_HELPER'\n(.*?)\nIN_HELPER\n", code, re.S).group(1))
+        env = {'SV_ROOT': str(self.root), 'FROM': source, 'TO': 'd37_atvloadly', 'APPLY': 'true',
+               'ACTION': 'migrate', 'STAMP': stamp, 'PATH': os.environ.get('PATH', '')}
+        proc = subprocess.Popen([sys.executable, '-I', str(helper)], env=env, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        lines = []
+        for line in proc.stdout:
+            lines.append(line)
+            if line.strip() == 'READY-TO-SWAP':
+                return proc
+        proc.wait()
+        self.fail('the helper ended without asking READY-TO-SWAP:\n' + ''.join(lines))
 
     def snapshot(self, path):
         return {str(p.relative_to(path)): (p.read_bytes() if p.is_file() and not p.is_symlink() else None)
@@ -419,7 +653,8 @@ class TestMigration(unittest.TestCase):
     def test_apply_replaces_the_target_and_keeps_its_options(self):
         source_before = self.snapshot(self.src)
         self.assertEqual(self.run_helper(), 0)
-        self.assertEqual((self.dst / 'app.db').read_bytes(), migrate.SQLITE_HEADER + b'source database')
+        self.assertEqual(db_note(self.dst / 'app.db'), 'source database')
+        self.assertIn('app.db passes SQLite quick_check', self.output)
         # Replaced, not merged: the target's own WAL is gone with its database.
         self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'source wal')
         self.assertEqual((self.dst / 'options.json').read_text(), '{"from": "target"}')
@@ -525,6 +760,198 @@ class TestMigration(unittest.TestCase):
             self.run_helper(action='remove-old')
 
 
+    def test_refuses_a_corrupt_database(self):
+        path = self.src / 'app.db'
+        data = bytearray(path.read_bytes())
+        page = int.from_bytes(data[16:18], 'big')
+        data[page * 2:page * 2 + 64] = b'\xff' * 64  # damage a b-tree page, keep the header
+        path.write_bytes(bytes(data))
+        (self.src / 'app.db-wal').unlink()
+        with self.assertRaises(migrate.Refused) as cm:
+            self.run_helper()
+        self.assertIn('app.db failed its integrity check', str(cm.exception))
+        self.assertEqual(db_note(self.dst / 'app.db'), 'fresh target database')
+        self.assertEqual(sorted(p.name for p in self.base.iterdir()), ['d37_atvloadly', 'local_atvloadly'])
+
+    def test_a_copy_that_differs_from_the_source_is_caught(self):
+        real = migrate.copy_tree
+
+        def tampered(src, staging, entries):
+            digests = real(src, staging, entries)
+            with open(os.path.join(staging, 'settings.json'), 'r+b') as f:
+                f.write(b'X')  # same size, different content
+            return digests
+
+        with mock.patch.object(migrate, 'copy_tree', tampered):
+            with self.assertRaises(migrate.Refused) as cm:
+                self.run_helper()
+        self.assertIn('copy check failed for settings.json', str(cm.exception))
+        self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'stale target wal')
+
+    def test_apply_asks_before_the_swap(self):
+        # At READY-TO-SWAP the copy is checked and the target still untouched.
+        seen = {}
+
+        def answer():
+            staging = self.base / f'd37_atvloadly.migrating-{self.STAMP}'
+            seen['target'] = (self.dst / 'app.db-wal').read_bytes()
+            seen['staged'] = (staging / 'app.db-wal').read_bytes()
+            seen['options staged'] = (staging / 'options.json').exists()
+            return 'SWAP'
+
+        self.assertEqual(self.run_helper(answer=answer), 0)
+        self.assertEqual(seen, {'target': b'stale target wal', 'staged': b'source wal', 'options staged': False})
+        self.assertIn('READY-TO-SWAP', self.output)
+        self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'source wal')
+        self.assertEqual((self.dst / 'options.json').read_text(), '{"from": "target"}')
+
+    def test_no_swap_without_a_yes(self):
+        # ABORT, or end of input because the script stopped: nothing changes
+        # in the target, and the copy is removed.
+        for answer in ('ABORT', '', 'swap please'):
+            stamp = '20261217-1015%02d' % len(answer)
+            self.assertEqual(self.run_helper(answer=answer, stamp=stamp), 1, answer)
+            self.assertIn('nothing in the target was changed', self.output)
+            self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'stale target wal')
+            self.assertEqual([p.name for p in self.base.iterdir() if '.migrating-' in p.name or
+                              '.pre-migration-' in p.name], [], answer)
+
+    def test_script_rechecks_the_apps_before_answering(self):
+        text = (ROOT / 'scripts' / 'migrate-local-to-repo.sh').read_text()
+        tail = text[text.index('\nIN_HELPER\n)"\n'):]
+        self.assertRegex(tail, r'READY-TO-SWAP(.*\n)*.*if apps_stopped; then\n.*SWAP.*\n.*else\n.*ABORT')
+
+    def test_lock_spans_copy_and_swap(self):
+        # R-01: a second run between the copy and the swap used to delete the
+        # first run's copy and stage its own, so the first run swapped in the
+        # wrong source. Now every other run is refused until the first ends.
+        other = self.base / 'other_atvloadly'
+        other.mkdir()
+        (other / 'settings.json').write_text('{"source": "other"}')
+        first = self.start_helper()
+        staging = self.base / f'd37_atvloadly.migrating-{self.STAMP}'
+        for kwargs in ({'source': 'other_atvloadly'}, {'source': 'other_atvloadly', 'stamp': '20261217-101501'},
+                       {}, {'action': 'rollback'}, {'action': 'remove-old'}, {'apply': False}):
+            with self.assertRaises(migrate.Refused, msg=kwargs) as cm:
+                self.run_helper(**kwargs)
+            self.assertIn('another run', str(cm.exception))
+            self.assertTrue(staging.is_dir(), kwargs)
+        out, _ = first.communicate('SWAP\n', timeout=30)
+        self.assertEqual(first.returncode, 0, out)
+        self.assertEqual((self.dst / 'settings.json').read_text(), '{"source": true}')
+
+    def test_end_of_input_aborts_a_separate_helper(self):
+        first = self.start_helper()
+        out, _ = first.communicate('', timeout=30)
+        self.assertEqual(first.returncode, 1, out)
+        self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'stale target wal')
+        self.assertFalse((self.base / f'd37_atvloadly.migrating-{self.STAMP}').exists())
+
+    def test_a_killed_helper_frees_the_lock(self):
+        # Killed while waiting: the kernel drops the lock, the next run treats
+        # the staging folder as left over and removes it, and the target was
+        # never touched.
+        first = self.start_helper()
+        first.kill()
+        first.wait()
+        self.assertTrue((self.base / f'd37_atvloadly.migrating-{self.STAMP}').is_dir())
+        self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'stale target wal')
+        self.assertEqual(self.run_helper(stamp='20261217-101600'), 0)
+        self.assertIn('Removing the staging folder of an interrupted run', self.output)
+        self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'source wal')
+
+    def test_same_time_twice_is_refused_cleanly(self):
+        # Two runs in the same second: a clear refusal before anything is
+        # copied, not a traceback halfway through.
+        self.assertEqual(self.run_helper(), 0)
+        before = self.snapshot(self.base)
+        with self.assertRaises(migrate.Refused) as cm:
+            self.run_helper()
+        self.assertIn('already exist', str(cm.exception))
+        self.assertEqual(self.snapshot(self.base), before)
+
+    def interrupted_swap(self):
+        """The state a kill between the two renames of the swap leaves: the
+        target moved to .pre-migration-<time>, the verified copy still in
+        .migrating-<time>, and no target folder at all."""
+        self.assertEqual(self.run_helper(), 0)
+        os.rename(self.dst, self.base / f'd37_atvloadly.migrating-{self.STAMP}')
+        self.assertFalse(os.path.lexists(self.dst))
+
+    def test_interrupted_swap_points_to_rollback(self):
+        self.interrupted_swap()
+        with self.assertRaises(migrate.Refused) as cm:
+            self.run_helper()
+        self.assertIn('--rollback', str(cm.exception))
+
+    def test_rollback_after_an_interrupted_swap(self):
+        # HA-03: the run above tells the user to --rollback; that must work.
+        self.interrupted_swap()
+        source_before = self.snapshot(self.src)
+        self.assertEqual(self.run_helper(action='rollback'), 0)
+        self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'stale target wal')
+        self.assertEqual((self.dst / 'options.json').read_text(), '{"from": "target"}')
+        self.assertFalse(os.path.lexists(self.base / f'd37_atvloadly.pre-migration-{self.STAMP}'))
+        self.assertEqual(self.snapshot(self.src), source_before)
+        self.assertIn('nothing to keep', self.output)
+        # The migration can then run again, and clears the old staging folder.
+        self.assertEqual(self.run_helper(stamp='20261217-111500'), 0)
+        self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'source wal')
+        self.assertEqual([n.name for n in self.base.iterdir() if '.migrating-' in n.name], [])
+
+    def test_rollback_interrupted_between_its_renames(self):
+        self.assertEqual(self.run_helper(), 0)
+        os.rename(self.dst, self.base / f'd37_atvloadly.migrated-{self.STAMP}')
+        self.assertEqual(self.run_helper(action='rollback'), 0)
+        self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'stale target wal')
+        self.assertEqual((self.base / f'd37_atvloadly.migrated-{self.STAMP}' / 'app.db-wal').read_bytes(), b'source wal')
+
+    def test_rollback_with_a_missing_target_needs_a_plain_folder(self):
+        self.interrupted_swap()
+        old = self.base / f'd37_atvloadly.pre-migration-{self.STAMP}'
+        os.rename(old, self.root / 'moved-away')
+        old.symlink_to(self.root / 'moved-away')
+        with self.assertRaises(migrate.Refused):
+            self.run_helper(action='rollback')
+        self.assertFalse(os.path.lexists(self.dst))
+        self.assertTrue(old.is_symlink())
+
+    def test_rollback_with_a_missing_target_names_other_runs(self):
+        self.interrupted_swap()
+        with self.assertRaises(migrate.Refused) as cm:
+            self.run_helper(action='rollback', stamp='20261201-000000')
+        self.assertIn(f'd37_atvloadly.pre-migration-{self.STAMP}', str(cm.exception))
+        self.assertFalse(os.path.lexists(self.dst))
+
+    def test_rollback_refuses_a_target_that_is_not_a_folder(self):
+        self.interrupted_swap()
+        self.dst.write_text('not a folder')
+        with self.assertRaises(migrate.Refused):
+            self.run_helper(action='rollback')
+        self.assertEqual(self.dst.read_text(), 'not a folder')
+        self.assertTrue((self.base / f'd37_atvloadly.pre-migration-{self.STAMP}').is_dir())
+
+    def test_remove_old_refuses_while_the_target_is_missing(self):
+        # The pre-migration folder is then the only copy of the target's data.
+        self.interrupted_swap()
+        with self.assertRaises(migrate.Refused) as cm:
+            self.run_helper(action='remove-old')
+        self.assertIn('--rollback', str(cm.exception))
+        self.assertTrue((self.base / f'd37_atvloadly.pre-migration-{self.STAMP}').is_dir())
+
+    def test_one_run_at_a_time(self):
+        import fcntl
+        fd = os.open(self.base, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        before = self.snapshot(self.root)
+        for action in ('migrate', 'rollback', 'remove-old'):
+            with self.assertRaises(migrate.Refused) as cm:
+                self.run_helper(action=action)
+            self.assertIn('another run', str(cm.exception))
+        self.assertEqual(self.snapshot(self.root), before)
+
+
 class TestMcpCheck(unittest.TestCase):
     RESULT = ('{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tools":{}},"protocolVersion":"2025-06-18",'
               '"serverInfo":{"name":"atvloadly-mcp","version":"v0.9.1"}}}')
@@ -553,44 +980,54 @@ class TestMcpCheck(unittest.TestCase):
                          '200 but no initialize result')
 
 
+def unix_sockets_allowed():
+    """Some sandboxes refuse AF_UNIX sockets (EPERM); those tests skip there."""
+    import socket
+    path = pathlib.Path(tempfile.mkdtemp()) / 's'
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.bind(str(path))
+        return True
+    except OSError:
+        return False
+    finally:
+        shutil.rmtree(path.parent, ignore_errors=True)
+
+
+@unittest.skipUnless(unix_sockets_allowed(), 'this environment does not allow AF_UNIX sockets')
 class TestHttpHealth(unittest.TestCase):
-    """http-health.py against upstream's /healthcheck answers (stub backend)."""
+    """http-health.py over a Unix socket against upstream's answers (stub backend)."""
 
     def setUp(self):
-        import socket
         import subprocess
+        import time
         self.www = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.www)
-        with socket.socket() as s:
-            s.bind(('127.0.0.1', 0))
-            self.port = s.getsockname()[1]
+        self.sock = str(self.www / 'backend.sock')
         self.server = subprocess.Popen([sys.executable, '-I', str(ROOT / 'tests' / 'fixtures' / 'stub-backend.py'),
-                                        str(self.www), str(self.port)])
+                                        str(self.www), self.sock])
         self.addCleanup(self.server.wait)
         self.addCleanup(self.server.kill)
-        import time
         for _ in range(50):
-            try:
-                socket.create_connection(('127.0.0.1', self.port), timeout=1).close()
+            if os.path.exists(self.sock):
                 break
-            except OSError:
-                time.sleep(0.1)
+            time.sleep(0.1)
 
     def mode(self, mode):
         (self.www / 'healthcheck.mode').write_text(mode)
 
     def test_healthy(self):
-        self.assertEqual(http_health.probe(self.port, 5), (http_health.OK, 'healthy'))
+        self.assertEqual(http_health.probe(self.sock, 5), (http_health.OK, 'healthy'))
 
     def test_expired_apps_are_not_a_failure(self):
         self.mode('expired')
-        code, text = http_health.probe(self.port, 5)
+        code, text = http_health.probe(self.sock, 5)
         self.assertEqual(code, http_health.EXPIRED)
         self.assertIn('expired', text)
 
     def test_database_error_is_a_failure(self):
         self.mode('dberror')
-        code, text = http_health.probe(self.port, 5)
+        code, text = http_health.probe(self.sock, 5)
         self.assertEqual(code, http_health.FAILED)
         self.assertIn('database error', text)
 
@@ -598,17 +1035,45 @@ class TestHttpHealth(unittest.TestCase):
         import time
         self.mode('hang')
         start = time.monotonic()
-        code, text = http_health.probe(self.port, 1)
+        code, text = http_health.probe(self.sock, 1)
         self.assertEqual(code, http_health.FAILED)
         self.assertIn('no answer within 1s', text)
-        self.assertLess(time.monotonic() - start, 3)
+        self.assertLess(time.monotonic() - start, 2)
+
+    def test_timeout_covers_the_whole_request(self):
+        # One byte a second never trips a per-read timeout; the deadline must.
+        import time
+        self.mode('drip')
+        start = time.monotonic()
+        code, text = http_health.probe(self.sock, 2.5)
+        self.assertEqual((code, text), (http_health.FAILED, 'no answer within 2.5s'))
+        self.assertLess(time.monotonic() - start, 3.5)
+
+    def test_redirects_are_not_followed(self):
+        self.mode('redirect')
+        code, text = http_health.probe(self.sock, 5)
+        self.assertEqual(code, http_health.UNKNOWN)
+        self.assertIn('answered 302', text)
+
+    def test_reads_a_bounded_body(self):
+        self.mode('huge')
+        with mock.patch.object(http_health.http.client.HTTPResponse, 'read',
+                               autospec=True, side_effect=http_health.http.client.HTTPResponse.read) as read:
+            code, _ = http_health.probe(self.sock, 5)
+        self.assertEqual(code, http_health.UNKNOWN)
+        self.assertEqual([c.args[1:] for c in read.call_args_list], [(http_health.MAX_BODY,)])
 
     def test_connection_refused_is_a_failure(self):
         self.server.kill()
         self.server.wait()
-        code, text = http_health.probe(self.port, 2)
+        code, text = http_health.probe(self.sock, 2)
         self.assertEqual(code, http_health.FAILED)
         self.assertIn('request failed', text)
+
+    def test_missing_socket_is_a_failure(self):
+        code, text = http_health.probe(str(self.www / 'nothing.sock'), 2)
+        self.assertEqual(code, http_health.FAILED)
+        self.assertIn('No such file', text)
 
     def test_other_answers(self):
         self.assertEqual(http_health.classify(404, b'Cannot GET /healthcheck')[0], http_health.UNKNOWN)
@@ -616,16 +1081,132 @@ class TestHttpHealth(unittest.TestCase):
         self.assertEqual(http_health.classify(500, b'<html>oops</html>')[0], http_health.FAILED)
         self.assertEqual(http_health.classify(503, b'not json')[0], http_health.FAILED)
 
+    def test_version(self):
+        self.assertEqual(http_health.probe_version(self.sock, 5), (http_health.OK, 'v0.9.3'))
+
+    def test_version_needs_atvloadlys_answer(self):
+        bad = [(200, b'<html>proxy page</html>'), (200, b'{"code":200,"msg":"success","data":"v0.9.3"}'),
+               (200, b'{"code":-1,"data":{"version":"v0.9.3"}}'), (200, b'{"code":200,"data":{"version":""}}'),
+               (200, b'{"code":200,"data":{"version":"latest"}}'), (502, b'Bad Gateway'), (200, b'[]')]
+        for status, body in bad:
+            self.assertEqual(http_health.classify_version(status, body)[0], http_health.FAILED, body)
+        for version in ('v0.9.3', '0.9.3', 'v0.10.0-rc.1', '1.2'):
+            body = json.dumps({'code': 200, 'msg': 'success', 'data': {'version': version}}).encode()
+            self.assertEqual(http_health.classify_version(200, body), (http_health.OK, version))
+
     def test_command_line_exit_codes(self):
         import subprocess
-        script = [sys.executable, '-I', str(ROOT / 'atvloadly' / 'http-health.py'), str(self.port), '5']
-        self.assertEqual(subprocess.run(script, capture_output=True).returncode, 0)
+        script = [sys.executable, '-I', str(ROOT / 'atvloadly' / 'http-health.py')]
+        self.assertEqual(subprocess.run(script + [self.sock, '5'], capture_output=True).returncode, 0)
         self.mode('expired')
-        self.assertEqual(subprocess.run(script, capture_output=True).returncode, 3)
+        self.assertEqual(subprocess.run(script + [self.sock, '5'], capture_output=True).returncode, 3)
         self.mode('dberror')
-        result = subprocess.run(script, capture_output=True, text=True)
+        result = subprocess.run(script + [self.sock, '5'], capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn('database error', result.stdout)
+        result = subprocess.run(script + ['--version', self.sock, '0.500'], capture_output=True, text=True)
+        self.assertEqual((result.returncode, result.stdout), (0, 'v0.9.3\n'))
+        for bad in (['5533'], [self.sock, '0'], [self.sock, 'x'], [], ['--version']):
+            self.assertEqual(subprocess.run(script + bad, capture_output=True).returncode, 2, bad)
+
+
+@unittest.skipUnless(os.geteuid() == 0, 'needs root: changes ownership and switches user')
+class TestCheckBackend(unittest.TestCase):
+    """check-backend.py against a stand-in server process (root only)."""
+
+    def setUp(self):
+        import grp
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        os.chmod(self.tmp, 0o711)
+        self.dir = self.tmp / 'backend'
+        self.dir.mkdir(mode=0o750)
+        os.chown(self.dir, 0, grp.getgrnam('www-data').gr_gid)
+        os.chmod(self.dir, 0o2750)
+        self.sock = str(self.dir / 'atvloadly.sock')
+        self.config = str(self.tmp / 'runtime.yaml')
+
+    def server(self, *, tcp=False, env_extra=None, args=None, mode=0o660):
+        """A process shaped like the server: a Unix listener at self.sock, and a TCP one if asked."""
+        import subprocess
+        import time
+        code = ('import os, socket, sys, time\n'
+                's = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); os.chmod(sys.argv[1], int(sys.argv[2], 8))\n'
+                'if sys.argv[3] == "tcp":\n'
+                '    t = socket.socket(); t.bind(("127.0.0.1", 0)); t.listen()\n'
+                'print("up", flush=True); time.sleep(60)\n')
+        env = {'PATH': '/usr/bin:/bin', 'LISTEN_ADDR': f'unix:{self.sock}', 'CONFIG_FILE': self.config,
+               **(env_extra or {})}
+        script = self.tmp / 'server.py'
+        script.write_text(code)
+        argv = [sys.executable, '-I', str(script), self.sock, f'{mode:o}', 'tcp' if tcp else 'unix']
+        argv += args if args is not None else ['server', '-p', '5533', '-c', self.config]
+        proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        proc.stdout.readline()
+        time.sleep(0.1)
+        return proc.pid
+
+    def problems(self, pid):
+        server = os.path.realpath(sys.executable)
+        with mock.patch.object(check_backend, 'SERVER', server), \
+             mock.patch.object(check_backend, 'RUNTIME_CONFIG', self.config):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                code = check_backend.main([str(pid), self.sock])
+        return code, err.getvalue().splitlines()
+
+    def test_isolated_server_passes(self):
+        self.assertEqual(self.problems(self.server()), (0, []))
+
+    def test_tcp_listener_is_reported(self):
+        code, problems = self.problems(self.server(tcp=True))
+        self.assertEqual(code, 1)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertRegex(problems[0], r'^atvloadly is listening on TCP \(tcp 0100007F:[0-9A-F]{4}\)$')
+
+    def test_listen_addr_and_mcp_environment_are_reported(self):
+        code, problems = self.problems(self.server(env_extra={'LISTEN_ADDR': '0.0.0.0', 'MCP_TOKEN': 'x'}))
+        self.assertEqual(code, 1)
+        self.assertTrue(any('LISTEN_ADDR is 0.0.0.0' in p for p in problems), problems)
+        self.assertTrue(any('MCP_TOKEN' in p for p in problems), problems)
+
+    def test_command_line_is_checked(self):
+        code, problems = self.problems(self.server(args=['server', '-c', '/data/config.yaml', '--listen-addr', 'x']))
+        self.assertEqual(code, 1)
+        self.assertTrue(any("['/data/config.yaml']" in p for p in problems), problems)
+        self.assertTrue(any('--listen-addr' in p for p in problems), problems)
+
+    def test_another_executable_is_reported(self):
+        pid = self.server()
+        with mock.patch.object(check_backend, 'RUNTIME_CONFIG', self.config):
+            problems = check_backend.process_problems(pid, self.sock)
+        self.assertTrue(any(p.endswith(', not /usr/bin/atvloadly') for p in problems), problems)
+
+    def test_socket_mode_and_access(self):
+        pid = self.server(mode=0o666)
+        code, problems = self.problems(pid)
+        self.assertEqual(code, 1)
+        self.assertTrue(any('666' in p for p in problems), problems)
+        # The directory still keeps everyone but root and www-data out.
+        self.assertFalse(any('nobody can connect' in p for p in problems), problems)
+        os.chmod(self.dir, 0o2755)
+        code, problems = self.problems(pid)
+        self.assertTrue(any('nobody can connect' in p for p in problems), problems)
+
+    def test_www_data_without_access_is_reported(self):
+        pid = self.server(mode=0o600)
+        code, problems = self.problems(pid)
+        self.assertEqual(code, 1)
+        self.assertTrue(any('www-data (Nginx) cannot connect' in p for p in problems), problems)
+
+    def test_missing_socket_is_reported(self):
+        pid = self.server()
+        os.unlink(self.sock)
+        code, problems = self.problems(pid)
+        self.assertEqual(code, 1)
+        self.assertTrue(any('No such file' in p for p in problems), problems)
 
 
 def trivy_vuln(vid, pkg, installed, severity, layer, fixed=''):
@@ -638,7 +1219,7 @@ def trivy_vuln(vid, pkg, installed, severity, layer, fixed=''):
 TRIVY_REPORT = {
     'SchemaVersion': 2, 'Trivy': {'Version': '0.77.0'}, 'CreatedAt': '2026-12-17T10:00:00.123Z',
     'ArtifactName': 'atv-ci:amd64', 'ArtifactType': 'container_image',
-    'Metadata': {'DiffIDs': ['sha256:base1', 'sha256:base2', 'sha256:app1']},
+    'Metadata': {'DiffIDs': ['sha256:base1', 'sha256:base2', 'sha256:app1'], 'ImageConfig': {'architecture': 'amd64'}},
     'Results': [
         {'Target': 'atv-ci:amd64 (debian 12.11)', 'Class': 'os-pkgs', 'Type': 'debian', 'Vulnerabilities': [
             trivy_vuln('CVE-0000-0001', 'libssl3', '3.0.15-1', 'HIGH', 'sha256:base1', '3.0.16-1'),
@@ -665,9 +1246,12 @@ class TestTrivyReport(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         (self.tmp / 'report.json').write_text(json.dumps(TRIVY_REPORT))
         (self.tmp / 'upstream.json').write_text(json.dumps(UPSTREAM_INDEX))
+        (self.tmp / 'sbom.json').write_text(json.dumps(
+            {'bomFormat': 'CycloneDX', 'metadata': {'component': {'type': 'container', 'name': 'atv-ci:amd64'}}}))
 
-    def summarise(self, report='report.json', upstream='upstream.json', errors=None):
-        args = ['summary', '--report', str(self.tmp / report), '--upstream-config', str(self.tmp / upstream),
+    def summarise(self, report='report.json', upstream='upstream.json', errors=None, sbom='sbom.json'):
+        args = ['summary', '--report', str(self.tmp / report), '--sbom', str(self.tmp / sbom),
+                '--upstream-config', str(self.tmp / upstream),
                 '--platform', 'linux/amd64', '--arch', 'amd64', '--image', 'atv-ci:amd64',
                 '--upstream-tag', 'v0.9.1', '--markdown', str(self.tmp / 'scan.md'),
                 '--counts', str(self.tmp / 'scan.json')]
@@ -680,11 +1264,12 @@ class TestTrivyReport(unittest.TestCase):
         return json.loads((self.tmp / 'scan.json').read_text()), (self.tmp / 'scan.md').read_text()
 
     def test_upstream_layers_by_platform(self):
-        self.assertEqual(trivy_report.upstream_layers(UPSTREAM_INDEX, 'linux/amd64'), {'sha256:base1', 'sha256:base2'})
+        self.assertEqual(trivy_report.upstream_layers(UPSTREAM_INDEX, 'linux/amd64'), ['sha256:base1', 'sha256:base2'])
         self.assertEqual(trivy_report.upstream_layers({'linux/arm64/v8': UPSTREAM_INDEX['linux/arm64']}, 'linux/arm64'),
-                         {'sha256:armbase'})
+                         ['sha256:armbase'])
         self.assertEqual(trivy_report.upstream_layers(UPSTREAM_INDEX['linux/amd64'], 'linux/amd64'),
-                         {'sha256:base1', 'sha256:base2'})
+                         ['sha256:base1', 'sha256:base2'])
+        self.assertEqual(trivy_report.upstream_layers({'linux/amd64': {'rootfs': {'diff_ids': []}}}, 'linux/amd64'), [])
 
     def test_splits_by_origin_and_counts_fixes(self):
         data, md = self.summarise()
@@ -697,7 +1282,10 @@ class TestTrivyReport(unittest.TestCase):
         self.assertIn('| Inherited from upstream atvloadly v0.9.1 | 0 | 1 | 1 | 1 | 0 | 2 |', md)
         self.assertIn('| Critical | CVE-0000-0003 | curl | 7.88.1-10 | 7.88.1-10+deb12u9 |', md)
         self.assertIn('golang.org/x/net (usr/bin/atvloadly)', md)
-        self.assertIn('Report only', md)
+        self.assertIn('blocks the release', md)
+        # The gate looks at the fixable critical curl finding the app adds, not
+        # at the inherited high libssl3 one.
+        self.assertEqual([(g['id'], g['package']) for g in data['gated']], [('CVE-0000-0003', 'curl')])
         self.assertIn('::warning title=Vulnerability scan (amd64)::', self.annotations)
 
     def test_without_upstream_layers_origins_are_unknown(self):
@@ -713,6 +1301,132 @@ class TestTrivyReport(unittest.TestCase):
         self.assertIn('**Scanner problem:** vulnerability scan failed', md)
         self.assertIn('::error title=Vulnerability scan (amd64)::vulnerability scan failed', self.annotations)
 
+    def run_gate(self, exceptions=None, today='2026-12-21'):
+        args = ['gate', str(self.tmp / 'scan.json'), '--today', today]
+        if exceptions is not None:
+            (self.tmp / 'exceptions.json').write_text(json.dumps(exceptions))
+            args += ['--exceptions', str(self.tmp / 'exceptions.json')]
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            code = trivy_report.main(args)
+        self.gate_output = out.getvalue() + err.getvalue()
+        return code
+
+    def test_gate_fails_on_a_fixable_critical_the_app_adds(self):
+        self.summarise()
+        self.assertEqual(self.run_gate(), 1)
+        self.assertIn('critical CVE-0000-0003 in curl 7.88.1-10 (fixed in 7.88.1-10+deb12u9)', self.gate_output)
+
+    def test_gate_ignores_inherited_findings(self):
+        report = json.loads(json.dumps(TRIVY_REPORT))
+        vulns = report['Results'][0]['Vulnerabilities']
+        report['Results'][0]['Vulnerabilities'] = [v for v in vulns if v['VulnerabilityID'] != 'CVE-0000-0003']
+        (self.tmp / 'report.json').write_text(json.dumps(report))
+        data, _ = self.summarise()
+        self.assertEqual(data['counts']['upstream']['HIGH'], 1)  # inherited, fixable: reported only
+        self.assertEqual(self.run_gate(), 0)
+        self.assertIn('passed', self.gate_output)
+
+    def test_gate_exceptions_need_a_date_and_expire(self):
+        self.summarise()
+        allow = [{'id': 'CVE-0000-0003', 'package': 'curl', 'expires': '2027-01-31', 'reason': 'no fixed package yet'}]
+        self.assertEqual(self.run_gate(allow), 0)
+        self.assertIn('allowed until 2027-01-31', self.gate_output)
+        self.assertEqual(self.run_gate(allow, today='2027-02-01'), 1)
+        self.assertIn('expired on 2027-01-31', self.gate_output)
+        self.assertEqual(self.run_gate([{'id': 'CVE-0000-0003', 'package': 'curl', 'reason': 'x'}]), 1)
+        self.assertIn('cannot read its input', self.gate_output)
+
+    def test_gate_fails_when_the_scan_did_not_run(self):
+        self.summarise(report='missing.json', errors='vulnerability scan failed: DB download timed out\n')
+        self.assertEqual(self.run_gate(), 1)
+        self.assertIn('the scan had a problem: vulnerability scan failed', self.gate_output)
+
+    def test_gate_counts_unknown_origins_as_the_apps(self):
+        data, _ = self.summarise(upstream='missing.json')
+        self.assertEqual({g['id'] for g in data['gated']}, {'CVE-0000-0001', 'CVE-0000-0003'})
+        self.assertEqual(self.run_gate(), 1)
+
+    def write_report(self, **changes):
+        report = json.loads(json.dumps(TRIVY_REPORT))
+        for key, value in changes.items():
+            if value is None:
+                report.pop(key, None)
+            else:
+                report[key] = value
+        (self.tmp / 'changed.json').write_text(json.dumps(report))
+        return 'changed.json'
+
+    def test_incomplete_reports_are_never_clean(self):
+        # R-02: {} used to read as "No known vulnerabilities" and pass the gate.
+        meta_other_arch = dict(TRIVY_REPORT['Metadata'], ImageConfig={'architecture': 'arm64'})
+        cases = {
+            'empty object': '{}',
+            'not an object': '[]',
+            'old schema': self.write_report(SchemaVersion=1),
+            'another image': self.write_report(ArtifactName='atv-ci:other'),
+            'no results': self.write_report(Results=None),
+            'no OS result': self.write_report(Results=[TRIVY_REPORT['Results'][1]]),
+            'other architecture': self.write_report(Metadata=meta_other_arch),
+            'no layers': self.write_report(Metadata={'ImageConfig': {'architecture': 'amd64'}}),
+        }
+        for name, content in cases.items():
+            if content.startswith(('{', '[')):
+                (self.tmp / 'case.json').write_text(content)
+                content = 'case.json'
+            data, md = self.summarise(report=content)
+            self.assertNotIn('counts', data, name)
+            self.assertIs(data['complete'], False, name)
+            self.assertTrue(data['errors'], name)
+            self.assertNotIn('No known vulnerabilities', md, name)
+            self.assertEqual(self.run_gate(), 1, name)
+
+    def test_a_valid_report_without_vulnerabilities_is_clean(self):
+        clean = [dict(r, Vulnerabilities=[]) if r['Class'] == 'os-pkgs' else dict(r, Vulnerabilities=[])
+                 for r in TRIVY_REPORT['Results']]
+        data, md = self.summarise(report=self.write_report(Results=clean))
+        self.assertIs(data['complete'], True)
+        self.assertEqual(data['errors'], [])
+        self.assertIn('No known vulnerabilities.', md)
+        self.assertEqual(self.run_gate(), 0)
+
+    def test_sbom_and_layers_must_match_the_image(self):
+        (self.tmp / 'other-sbom.json').write_text(json.dumps(
+            {'bomFormat': 'CycloneDX', 'metadata': {'component': {'name': 'atv-ci:other'}}}))
+        data, _ = self.summarise(sbom='other-sbom.json')
+        self.assertIn("the SBOM is of 'atv-ci:other', not 'atv-ci:amd64'", data['errors'])
+        data, _ = self.summarise(sbom='missing.json')
+        self.assertTrue(any(e.startswith('no usable SBOM') for e in data['errors']))
+        (self.tmp / 'other-upstream.json').write_text(json.dumps({'linux/amd64': {'rootfs': {'diff_ids': ['sha256:x']}}}))
+        data, _ = self.summarise(upstream='other-upstream.json')
+        self.assertIn('the image is not built on the pinned upstream image: its first layers differ', data['errors'])
+        self.assertEqual(self.run_gate(), 1)
+
+    def test_gate_needs_the_current_schema(self):
+        self.summarise()
+        data = json.loads((self.tmp / 'scan.json').read_text())
+        for broken in ({k: v for k, v in data.items() if k != 'schema'}, {**data, 'gated': None},
+                       {**data, 'counts': {}}, {**data, 'complete': False}, {**data, 'errors': 'none'}):
+            (self.tmp / 'scan.json').write_text(json.dumps(broken))
+            self.assertEqual(self.run_gate([{'id': 'CVE-0000-0003', 'package': 'curl', 'expires': '2099-01-01',
+                                             'reason': 'r'}]), 1, broken)
+
+    def test_exceptions_match_exactly(self):
+        # R-03: an exception for "cur" (or "curl-extra") must not cover curl.
+        self.summarise()
+        base = {'id': 'CVE-0000-0003', 'expires': '2027-01-31', 'reason': 'waiting for a package'}
+        for package in ('cur', 'curl-extra', 'Curl'):
+            self.assertEqual(self.run_gate([dict(base, package=package)]), 1, package)
+        self.assertEqual(self.run_gate([dict(base, package='curl', arch='aarch64')]), 1)
+        self.assertEqual(self.run_gate([dict(base, package='curl', target='usr/bin/x')]), 1)
+        self.assertEqual(self.run_gate([dict(base, package='curl', arch='amd64', target='')]), 0)
+        self.assertEqual(self.run_gate([dict(base, id='CVE-0000-0009', package='curl'), dict(base, package='curl')]), 0)
+        self.assertEqual(self.run_gate([dict(base, package='curl', reason=' ')]), 1)
+        self.assertEqual(self.run_gate([dict(base, package='curl', pakage='typo')]), 1)
+        self.assertEqual(self.run_gate([dict(base, package='curl', expires='31/01/2027')]), 1)
+
+    def test_repository_exceptions_file_is_valid(self):
+        self.assertIsInstance(trivy_report.load_exceptions(ROOT / '.github' / 'scan-exceptions.json'), list)
+
     def test_release_notes(self):
         self.summarise()
         good = self.tmp / 'scan.json'
@@ -722,7 +1436,172 @@ class TestTrivyReport(unittest.TestCase):
         notes = out.getvalue()
         self.assertIn('- **amd64**: added by this app: 1 critical, 0 high, 2 in all; inherited from upstream: '
                       '0 critical, 1 high, 3 in all (2 with a fix available).', notes)
-        self.assertIn('- **aarch64**: not scanned (DB download timed out)', notes)
+        self.assertIn('- **aarch64**: scan incomplete, no counts given (DB download timed out)', notes)
+
+
+NPM_AUDIT = {
+    'auditReportVersion': 2,
+    'vulnerabilities': {
+        'axios': {'name': 'axios', 'severity': 'high', 'isDirect': True, 'range': '1.0.0 - 1.19.0', 'fixAvailable': True},
+        'nanoid': {'name': 'nanoid', 'severity': 'high', 'isDirect': False, 'range': '<3.3.18', 'fixAvailable': True},
+        'i18next': {'name': 'i18next', 'severity': 'moderate', 'isDirect': True, 'range': '<26.3.4',
+                    'fixAvailable': {'name': 'i18next', 'version': '26.3.4', 'isSemVerMajor': True}},
+    },
+    'metadata': {'vulnerabilities': {'info': 0, 'low': 0, 'moderate': 1, 'high': 2, 'critical': 0, 'total': 3},
+                 'dependencies': {'prod': 80, 'dev': 128, 'optional': 22, 'peer': 0, 'peerOptional': 0, 'total': 207}},
+}
+
+# govulncheck -format json: a stream of pretty-printed JSON objects. One
+# advisory is found at module, package and symbol level (so it is "called"),
+# one only at package level, one only at module level, and one in the
+# standard library, which the report leaves to the image scan.
+GOVULNCHECK = '\n'.join(json.dumps(m, indent=2) for m in [
+    {'config': {'protocol_version': 'v1.0.0', 'scanner_name': 'govulncheck', 'scanner_version': 'v1.11.0',
+                'db': 'https://vuln.go.dev', 'db_last_modified': '2026-12-20T18:00:00Z', 'scan_level': 'symbol'}},
+    {'progress': {'message': 'Scanning your code and 412 packages across 63 dependent modules for known vulnerabilities...'}},
+    {'SBOM': {'go_version': 'go1.27.5', 'roots': ['github.com/bitxeno/atvloadly'],
+              'modules': [{'path': 'github.com/bitxeno/atvloadly'}, {'path': 'github.com/valyala/fasthttp', 'version': 'v1.55.0'}]}},
+    {'osv': {'id': 'GO-2026-0001', 'summary': 'called one'}},
+    {'osv': {'id': 'GO-2026-4950', 'summary': 'fasthttp issue'}},
+    {'osv': {'id': 'GO-2026-0003', 'summary': 'module only'}},
+    {'osv': {'id': 'GO-2026-0004', 'summary': 'stdlib one'}},
+    {'finding': {'osv': 'GO-2026-0001', 'fixed_version': 'v0.30.0', 'trace': [{'module': 'golang.org/x/net', 'version': 'v0.29.0'}]}},
+    {'finding': {'osv': 'GO-2026-0001', 'fixed_version': 'v0.30.0',
+                 'trace': [{'module': 'golang.org/x/net', 'version': 'v0.29.0', 'package': 'golang.org/x/net/html'}]}},
+    {'finding': {'osv': 'GO-2026-0001', 'fixed_version': 'v0.30.0',
+                 'trace': [{'module': 'golang.org/x/net', 'version': 'v0.29.0', 'package': 'golang.org/x/net/html',
+                            'function': 'Parse'},
+                           {'module': 'github.com/bitxeno/atvloadly', 'package': 'github.com/bitxeno/atvloadly/internal/ipa',
+                            'function': 'readInfo'}]}},
+    {'finding': {'osv': 'GO-2026-4950', 'fixed_version': 'v1.70.0',
+                 'trace': [{'module': 'github.com/valyala/fasthttp', 'version': 'v1.55.0', 'package': 'github.com/valyala/fasthttp'}]}},
+    {'finding': {'osv': 'GO-2026-0003', 'fixed_version': 'v2.0.1', 'trace': [{'module': 'example.com/old', 'version': 'v2.0.0'}]}},
+    {'finding': {'osv': 'GO-2026-0004', 'fixed_version': 'v1.27.6',
+                 'trace': [{'module': 'stdlib', 'version': 'v1.27.5', 'package': 'net/http', 'function': 'Serve'}]}},
+])
+
+
+COMMIT = 'cc587dbe87fb10d504192b4b02224c6cee5335d8'
+
+
+def image_index(amd64_rev=COMMIT, arm64_rev=COMMIT):
+    """`docker buildx imagetools inspect --format '{{json .Image}}'` of a two-platform index."""
+    def config(arch, rev):
+        labels = {} if rev is None else {'org.opencontainers.image.revision': rev}
+        return {'architecture': arch, 'os': 'linux', 'config': {'Labels': labels}}
+    return {'linux/amd64': config('amd64', amd64_rev), 'linux/arm64': config('arm64', arm64_rev)}
+
+
+class TestUpstreamSource(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def summarise(self, npm=NPM_AUDIT, go=GOVULNCHECK, errors=None, index=None, commit=COMMIT):
+        args = ['summary', '--tag', 'v0.9.3', '--commit', commit, '--image', 'ghcr.io/bitxeno/atvloadly@sha256:x',
+                '--markdown', str(self.tmp / 'out.md'), '--counts', str(self.tmp / 'out.json')]
+        (self.tmp / 'index.json').write_text(json.dumps(image_index() if index is None else index))
+        args += ['--image-config', str(self.tmp / 'index.json')]
+        if npm is not None:
+            (self.tmp / 'npm.json').write_text(json.dumps(npm) if isinstance(npm, dict) else npm)
+            args += ['--npm', str(self.tmp / 'npm.json'), '--npm-prod', str(self.tmp / 'npm.json')]
+        if go is not None:
+            (self.tmp / 'go.json').write_text(go)
+            args += ['--govulncheck', str(self.tmp / 'go.json')]
+        if errors:
+            (self.tmp / 'errors.txt').write_text(errors)
+            args += ['--errors', str(self.tmp / 'errors.txt')]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(upstream_source.main(args), 0)
+        return json.loads((self.tmp / 'out.json').read_text()), (self.tmp / 'out.md').read_text()
+
+    def test_levels_and_stdlib(self):
+        data, md = self.summarise()
+        self.assertIs(data['complete'], True, data['errors'])
+        self.assertEqual([(e['id'], e['level']) for e in data['go']],
+                         [('GO-2026-0001', 'called'), ('GO-2026-4950', 'imported'), ('GO-2026-0003', 'required')])
+        self.assertNotIn('GO-2026-0004', md)
+        self.assertIn('1 called, 1 imported but not called, 1 required only', md)
+        self.assertIn('govulncheck v1.11.0 with go1.27.5, database 2026-12-20, 2 modules', md)
+        self.assertIn('| GO-2026-4950 | github.com/valyala/fasthttp | v1.55.0 | v1.70.0 | imported |', md)
+
+    def test_npm_counts_and_non_dev_packages(self):
+        data, md = self.summarise()
+        self.assertEqual((data['npm']['high'], data['npm']['moderate'], data['npm']['total']), (2, 1, 3))
+        self.assertIn('| Package (non-dev lockfile entry) |', md)
+        self.assertIn('| axios | high | yes | 1.0.0 - 1.19.0 | yes |', md)
+        self.assertNotIn('| i18next |', md)  # moderate: counted, not listed
+
+    def test_incomplete_npm_reports_are_not_clean(self):
+        # R-02: {"auditReportVersion": 2} alone used to read as zero findings.
+        no_deps = json.loads(json.dumps(NPM_AUDIT))
+        no_deps['metadata']['dependencies'] = {'total': 0}
+        short_map = json.loads(json.dumps(NPM_AUDIT))
+        del short_map['vulnerabilities']['nanoid']
+        wrong_sev = json.loads(json.dumps(NPM_AUDIT))
+        wrong_sev['vulnerabilities']['nanoid']['severity'] = 'moderate'
+        for name, npm in (('bare', {'auditReportVersion': 2}), ('no deps', no_deps), ('short map', short_map),
+                          ('severities disagree', wrong_sev), ('error object', '{"error": {"code": "ENOLOCK"}}')):
+            data, md = self.summarise(npm=npm)
+            self.assertNotIn('npm', data, name)
+            self.assertIs(data['complete'], False, name)
+            self.assertIn('npm audit output unusable', md, name)
+            self.assertIn('This report is incomplete', md, name)
+
+    def test_incomplete_govulncheck_streams_are_not_clean(self):
+        # R-02: a config-only stream used to read as zero findings.
+        config_only = json.dumps({'config': {'protocol_version': 'v1.0.0', 'scanner_name': 'govulncheck',
+                                             'scan_level': 'symbol'}})
+        module_level = GOVULNCHECK.replace('"scan_level": "symbol"', '"scan_level": "module"')
+        no_sbom = '\n'.join(json.dumps(m) for m in upstream_source.json_stream(GOVULNCHECK) if 'SBOM' not in m)
+        for name, go in (('config only', config_only), ('module level', module_level), ('no SBOM', no_sbom),
+                         ('not JSON', 'not json'), ('empty', '')):
+            data, md = self.summarise(go=go)
+            self.assertNotIn('go', data, name)
+            self.assertIs(data['complete'], False, name)
+            self.assertIn('govulncheck output unusable', md, name)
+
+    def test_missing_scans_are_not_clean(self):
+        data, md = self.summarise(npm=None, go=None)
+        self.assertEqual(data['errors'], ['npm audit (all) did not run', 'npm audit (without dev dependencies) did not run',
+                                          'govulncheck did not run'])
+        self.assertNotIn('Web frontend', md)
+        self.assertNotIn('Go modules', md)
+
+    def test_provenance_per_platform(self):
+        # R-04: each platform's label separately, full commits, never a short prefix.
+        p = upstream_source.provenance(COMMIT, upstream_source.image_labels(image_index()))
+        self.assertEqual(set(p.values()), {'label claims cc587dbe87fb, the scanned commit'})
+        p = upstream_source.provenance(COMMIT, upstream_source.image_labels(image_index(arm64_rev='a' * 40)))
+        self.assertEqual(p['linux/amd64'], 'label claims cc587dbe87fb, the scanned commit')
+        self.assertEqual(p['linux/arm64'], 'label claims aaaaaaaaaaaa, NOT the scanned commit')
+        p = upstream_source.provenance(COMMIT, upstream_source.image_labels(image_index(amd64_rev=None, arm64_rev='c')))
+        self.assertEqual(p['linux/amd64'], 'no revision label')
+        self.assertEqual(p['linux/arm64'], "label 'c' is too short to compare")
+        p = upstream_source.provenance(COMMIT, upstream_source.image_labels(image_index(arm64_rev=COMMIT[:12])))
+        self.assertEqual(p['linux/arm64'], 'label claims cc587dbe87fb, the scanned commit')
+        self.assertEqual(set(upstream_source.provenance(COMMIT, None).values()), {'labels could not be read'})
+        self.assertEqual(upstream_source.provenance(COMMIT, {'linux/amd64': COMMIT})['linux/arm64'],
+                         'not in the pinned image')
+        data, md = self.summarise(commit='cc587db')
+        self.assertIn("the scanned commit 'cc587db' is not a full commit id", data['errors'])
+
+    def test_release_notes(self):
+        self.summarise()
+        with redirect_stdout(io.StringIO()) as out:
+            upstream_source.main(['release-notes', str(self.tmp / 'out.json')])
+        notes = out.getvalue()
+        self.assertNotIn('Incomplete', notes)
+        self.assertIn('2 high, 1 moderate entries', notes)
+        self.assertIn('1 called (GO-2026-0001), 1 imported but not called, 1 required only', notes)
+        self.assertIn('linux/arm64: label claims cc587dbe87fb, the scanned commit', notes)
+        self.summarise(go=None)
+        with redirect_stdout(io.StringIO()) as out:
+            upstream_source.main(['release-notes', str(self.tmp / 'out.json')])
+        self.assertIn('**Incomplete:** govulncheck did not run', out.getvalue())
+        with redirect_stdout(io.StringIO()) as out:
+            upstream_source.main(['release-notes', str(self.tmp / 'missing.json')])
+        self.assertIn('Not scanned', out.getvalue())
 
 
 class FakeApp:

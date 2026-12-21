@@ -1,13 +1,17 @@
 name: Image
 
-# Builds the app image for one architecture, runs the integration test on it
-# and scans it with Trivy (report only). Called by CI and by Publish.
+# Builds the app image for one architecture, runs the integration test on it,
+# scans it with Trivy and applies the release gate. Called by CI and by
+# Publish.
 #
 # With publish: false (CI) the image stays on the runner. With publish: true
 # (Publish) it is built once and pushed as a candidate, <image>:sha-<commit>,
 # a tag Home Assistant never offers; the integration test and the scan then
 # run on that exact digest, which Publish promotes to the version tag only
-# after both architectures pass.
+# after both architectures pass. With published set to a digest (Publish,
+# when this architecture's version tag already exists) nothing is built: the
+# test and the scan run on that published digest, so a re-run's release
+# assets describe exactly the image Home Assistant installs.
 
 on:
   workflow_call:
@@ -28,9 +32,13 @@ on:
         description: Image name with {arch}, from config.yaml (publish only)
         type: string
         default: ''
+      published:
+        description: Digest the version tag already points at; test and scan it instead of building (publish only)
+        type: string
+        default: ''
     outputs:
       digest:
-        description: The candidate's manifest digest (publish only)
+        description: The digest tested and scanned (publish only)
         value: ${{ jobs.image.outputs.digest }}
 
 jobs:
@@ -42,14 +50,15 @@ jobs:
     # runs wherever the image is native; publishing requires it.
     runs-on: ${{ inputs.arch == 'aarch64' && vars.ARM64_RUNNER || 'ubuntu-latest' }}
     outputs:
-      digest: ${{ steps.push.outputs.digest }}
+      digest: ${{ steps.ref.outputs.digest }}
     env:
       ARCH: ${{ inputs.arch }}
       PLATFORM: ${{ inputs.platform }}
       PUBLISH: ${{ inputs.publish }}
+      PUBLISHED: ${{ inputs.published }}
       NATIVE: ${{ inputs.arch == 'amd64' || vars.ARM64_RUNNER != '' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Version and image name
         id: meta
@@ -68,12 +77,12 @@ jobs:
           echo "::error::Publishing tests the exact image on both architectures, which needs a native $ARCH runner. Set the ARM64_RUNNER repository variable (see SETUP.md)."
           exit 1
 
-      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         if: env.NATIVE != 'true'
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: inputs.publish
         with:
           registry: ghcr.io
@@ -81,10 +90,11 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # The Dockerfile's entrypoint check fails the build if the pinned upstream
-      # image no longer runs the server from the loopback runtime config.
+      # image no longer takes its config from CONFIG_FILE, or sets anything
+      # that could override the private socket.
       - name: Build
         if: ${{ !inputs.publish }}
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: atvloadly
           platforms: ${{ inputs.platform }}
@@ -104,8 +114,8 @@ jobs:
 
       - name: Build and push the candidate
         id: push
-        if: inputs.publish
-        uses: docker/build-push-action@v7
+        if: inputs.publish && inputs.published == ''
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: atvloadly
           platforms: ${{ inputs.platform }}
@@ -131,43 +141,81 @@ jobs:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           if [[ "$PUBLISH" == true ]]; then
-            [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for the pushed candidate"; exit 1; }
+            what=Candidate
+            if [[ -n "$PUBLISHED" ]]; then
+              DIGEST="$PUBLISHED"
+              what='Already published'
+            fi
+            [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for the image to test"; exit 1; }
             # Test what the registry holds, by digest, not the builder's copy.
             docker pull "$IMAGE@$DIGEST"
-            echo "ref=$IMAGE@$DIGEST" >> "$GITHUB_OUTPUT"
-            echo "Candidate for $ARCH: \`$IMAGE@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
+            {
+              echo "ref=$IMAGE@$DIGEST"
+              echo "digest=$DIGEST"
+            } >> "$GITHUB_OUTPUT"
+            echo "$what for $ARCH: \`$IMAGE@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "ref=atv-ci:$ARCH" >> "$GITHUB_OUTPUT"
           fi
+
+      # Headless Chromium for the integration test's browser check, which
+      # loads the web UI through a stand-in for the Supervisor's Ingress proxy.
+      - name: Browser for the integration test
+        if: env.NATIVE == 'true'
+        env:
+          PLAYWRIGHT_VERSION: 1.63.0
+        run: |
+          python3 -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/pip" install --quiet "playwright==$PLAYWRIGHT_VERSION"
+          "$RUNNER_TEMP/browser/bin/python" -m playwright install --with-deps chromium
 
       - name: Integration test
         if: env.NATIVE == 'true'
         env:
           REF: ${{ steps.ref.outputs.ref }}
+          BROWSER_PYTHON: ${{ runner.temp }}/browser/bin/python
+          BROWSER_SCREENSHOTS: ${{ runner.temp }}/browser-screenshots
         run: bash tests/integration/run-integration.sh "$REF"
+
+      - name: Keep the browser screenshots
+        if: always() && env.NATIVE == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-${{ inputs.arch }}
+          path: ${{ runner.temp }}/browser-screenshots/
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: Integration test (not run under QEMU)
         if: env.NATIVE != 'true'
         run: echo "::notice::The integration test needs a native $ARCH runner (ARM64_RUNNER); this image was built under QEMU and not run."
 
-      # Scanning reports and never blocks: if Trivy cannot be installed or
-      # its database cannot be downloaded, scan-image.sh reports that as an
-      # error annotation and in the run summary.
+      # scan-image.sh reports; the release gate below decides. If Trivy cannot
+      # be installed or its database cannot be downloaded, the report says so
+      # and the gate fails: a scan that did not run is not a clean one.
       - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
         continue-on-error: true
         with:
           version: v0.77.0
           cache: true
 
-      - name: Vulnerability scan and SBOM (report only)
+      - name: Vulnerability scan and SBOM
         env:
           REF: ${{ steps.ref.outputs.ref }}
         run: bash scripts/scan-image.sh "$REF" "$PLATFORM" "$ARCH" "$RUNNER_TEMP/scan"
 
       - name: Keep the scan report and SBOM
-        uses: actions/upload-artifact@v7
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: scan-${{ inputs.arch }}
           path: ${{ runner.temp }}/scan/
           if-no-files-found: warn
           retention-days: 90
+
+      # Fails on a fixable critical or high finding added by this app's layers
+      # (unless .github/scan-exceptions.json allows it until a date), or on a
+      # scan problem. Findings inherited from upstream are reported only.
+      - name: Release gate
+        if: always()
+        run: python3 -I scripts/trivy_report.py gate "$RUNNER_TEMP/scan/scan-$ARCH.json" --exceptions .github/scan-exceptions.json

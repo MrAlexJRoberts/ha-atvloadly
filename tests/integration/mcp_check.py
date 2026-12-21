@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Probe atvloadly's MCP endpoint with an initialize request.
 
-Runs inside the app container (the backend only listens on its loopback):
+Runs in the app's network namespace: inside the app container, or in a
+container sharing its network, as a host-network process would on HAOS.
 
   docker exec -i -e TOKEN=<token or empty> <app> python3 -I - < mcp_check.py
+
+The MCP listener is the app's Nginx on 127.0.0.1:<service_port> (5533 in the
+integration test; MCP_URL overrides the URL); with MCP off nothing listens
+there and this prints "request failed: ...".
 
 Prints "initialized" when the server answers 200 with a JSON-RPC initialize
 result from atvloadly's MCP server, the HTTP status for an HTTP error, or a
@@ -16,7 +21,7 @@ import sys
 import urllib.error
 import urllib.request
 
-URL = 'http://127.0.0.1:5533/mcp'
+URL = os.environ.get('MCP_URL') or 'http://127.0.0.1:5533/mcp'
 SERVER_NAME = 'atvloadly-mcp'
 REQUEST = {
     'jsonrpc': '2.0', 'id': 1, 'method': 'initialize',

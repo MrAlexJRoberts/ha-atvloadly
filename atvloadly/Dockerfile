@@ -1,6 +1,7 @@
 # Apple TV App Manager: an authenticated Home Assistant Ingress gateway in
-# front of a loopback-only atvloadly. The upstream image is pinned by its
-# multi-architecture index digest and its binary is not modified.
+# front of atvloadly, which serves only on a container-private Unix socket.
+# The upstream image is pinned by its multi-architecture index digest; its
+# binary and entrypoint are not modified.
 # .github/workflows/upstream.yml proposes updates to this line.
 FROM ghcr.io/bitxeno/atvloadly:v0.9.3@sha256:a701e91b9b36f9d66ed5af1a35c944f7e3640b751a49e91a213113788ae6314e
 
@@ -20,17 +21,19 @@ RUN apt-get update \
 COPY run-haos.sh /run-haos.sh
 COPY healthcheck.sh /usr/local/bin/atv-healthcheck
 COPY avahi-log-filter.awk /usr/local/share/atvloadly/avahi-log-filter.awk
-COPY ingress-nginx.conf.template /etc/atvloadly/ingress-nginx.conf.template
-COPY render-runtime-config.py http-health.py patch-upstream-entrypoint.sh /usr/local/share/atvloadly/
+COPY ingress-nginx.conf.template mcp-nginx.conf.template /etc/atvloadly/
+COPY render-runtime-config.py http-health.py check-backend.py check-upstream-entrypoint.sh /usr/local/share/atvloadly/
 
-# Keep upstream's initialisation (pairing records, usbmuxd, signing libraries,
-# developer disk images), but run the server from the restrictive runtime
-# config and exec it. Fails the build if the upstream entrypoint changed in a
-# way that could bypass the loopback restriction.
+# run-haos.sh runs upstream's entrypoint unchanged, so upstream's own setup
+# (pairing records, usbmuxd, signing libraries, developer disk images) is
+# kept, with CONFIG_FILE and LISTEN_ADDR pointing the server at the private
+# socket. Fails the build if the upstream entrypoint no longer takes its
+# config from CONFIG_FILE, no longer execs the server, or sets anything that
+# could override the socket.
 RUN test -s /keep/config.yaml \
  && test -x /entrypoint.sh \
  && test -x /usr/bin/atvloadly \
- && sh /usr/local/share/atvloadly/patch-upstream-entrypoint.sh /entrypoint.sh /entrypoint-haos-secure.sh \
+ && sh /usr/local/share/atvloadly/check-upstream-entrypoint.sh /entrypoint.sh \
  && chmod 0755 /run-haos.sh /usr/local/bin/atv-healthcheck
 
 LABEL io.hass.version="${BUILD_VERSION}" \

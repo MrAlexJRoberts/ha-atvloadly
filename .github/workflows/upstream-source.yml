@@ -1,0 +1,40 @@
+name: Upstream source
+
+# Reports the dependency vulnerabilities of the pinned upstream atvloadly
+# source (npm audit of the web frontend's lockfile, govulncheck of the Go
+# code), which the image scan cannot see. The findings are upstream's to fix
+# and never fail this job. Incomplete coverage (a scan that did not run or
+# gave unusable output) does fail it, so a pull request shows it. Publish
+# does not wait for it: the release notes then say the report is incomplete.
+# Called by CI and by Publish.
+
+on:
+  workflow_call:
+
+jobs:
+  scan:
+    name: Dependency report
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+
+      - name: npm audit and govulncheck of the pinned upstream source
+        run: bash scripts/scan-upstream-source.sh "$RUNNER_TEMP/upstream-source"
+
+      - name: Keep the reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: upstream-source
+          path: |
+            ${{ runner.temp }}/upstream-source/*.json
+            ${{ runner.temp }}/upstream-source/*.md
+          if-no-files-found: warn
+          retention-days: 90

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.0 — 2026-12-21
+
+Security and reliability fixes from an independent audit. Your configuration, pairing records, Apple account sessions and signing identities carry over; nothing to change unless you used atvloadly's API directly (see the first point).
+
+- atvloadly no longer listens on a network port at all. It serves only on a private socket inside the app, so the web UI and API are only reachable through Home Assistant's authenticated Ingress. Before, Home Assistant Core and other apps on the host network could call the whole API on `127.0.0.1:5533` without signing in. If you had anything calling that address, it stops working.
+- MCP still works when you turn it on: `http://127.0.0.1:<service_port>/mcp` with the token, as before, but every other path there now returns 404. `service_port` is now only the MCP port. With MCP off, that port stays closed. To use a custom icon with the MCP `install_app` tool, upload it in the web UI first.
+- At startup the app checks that atvloadly is running from its private config, listens on the socket with the right owner and permissions, and holds no TCP port. If any of that is wrong, the app stops instead of running exposed. A `listen_addr` or MCP setting in atvloadly's saved config, or in the environment, can't change it.
+- atvloadly's own entrypoint now runs unchanged. The image build checks that it still takes its config from `CONFIG_FILE` and sets nothing that could get around the socket.
+- Health checks go over the socket, with a hard time limit on each request. The Docker health check no longer counts HTTP failures a second time (the app still stops after three in a row). It now fails if the app's own checks stop running. Startup waits for atvloadly's real version answer, not just any reply.
+- The log says when usbmuxd isn't running (atvloadly restarts it itself when it needs it) and when a component had to be killed on stop.
+- `network_interface: auto` also works with only an IPv6 default route, and says what to do when there's no default route.
+- Migration script: `--rollback` now works after a run that was interrupted halfway through its swap, which is exactly when the script tells you to use it. `--remove-old` refuses while the target folder is missing. Only one run at a time, every copied file is checked against the source, the database gets SQLite's integrity check, and it checks again that both apps are stopped just before the swap.
+- Releases are blocked if this app's own layers add a fixable critical or high vulnerability, or if the scan didn't complete. Release notes now list each image's digest and include a scan of upstream's frontend and Go dependencies, which the image scan can't see.
+- Check Apple TV pairing, an install and a refresh after updating.
+
 ## 0.6.6 — 2026-12-21
 
 - Upstream atvloadly v0.9.3 ([release notes](https://github.com/bitxeno/atvloadly/releases/tag/v0.9.3)), pinned by digest `sha256:a701e91b9b36…`. Previously v0.9.2.

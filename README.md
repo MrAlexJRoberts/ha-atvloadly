@@ -96,7 +96,7 @@ Before updating, make a partial backup of **Apple TV App Manager** in **Settings
 
 ## Access and security
 
-The web interface uses your Home Assistant login through Ingress. Home Assistant Core and other apps on the host network can still call the local atvloadly API without signing in. [Review the security limits](atvloadly/DOCS.md#security-limits).
+The web interface uses your Home Assistant login through Ingress, and that's the only way in: atvloadly listens on a private socket inside the app, not on a network port. If you turn on MCP access, `/mcp` is also served on the host's loopback, protected by a token. [Review the security limits](atvloadly/DOCS.md#security-limits).
 
 To report a vulnerability privately, see the [security policy](SECURITY.md).
 

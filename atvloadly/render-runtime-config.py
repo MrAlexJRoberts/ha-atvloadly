@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """Render atvloadly's runtime config from the persisted one.
 
-Usage: ATV_MCP_TOKEN=<token> render-runtime-config.py <persisted config.yaml> <runtime config> --mcp-enabled true|false
+Usage: ATV_MCP_TOKEN=<token> render-runtime-config.py <persisted config.yaml> <runtime config>
+           --listen-socket <path> --mcp-enabled true|false
 
 The persisted /data/config.yaml is never modified. The runtime copy:
-  - forces server.listen_addr to 127.0.0.1, so the backend is only reachable
-    through the wrapper's authenticated Ingress proxy;
+  - sets server.listen_addr to unix:<path>, so atvloadly serves only on a Unix
+    socket in a container-private directory, which the wrapper's Nginx reaches
+    and no other process on the host network can (atvloadly v0.9.3+);
   - enables MCP only when the app option asks for it and a token is set (the
     mcp_token option, or mcp.token already in the persisted config), so the
     endpoint is never open without one. The Ingress proxy blocks /mcp anyway.
 The token comes from the ATV_MCP_TOKEN environment variable rather than the
-command line, which other processes can read.
+command line, which other processes can read. The effective MCP state is
+printed on stdout as mcp=on or mcp=off, so the caller only opens the MCP
+listener when atvloadly will actually serve MCP.
 
 The runtime copy is written to a new 0600 file in the same directory and
 renamed into place, so an existing file's mode or a symlink at the destination
@@ -29,6 +33,9 @@ import yaml
 
 # Long enough not to be guessed; no whitespace, since it is sent in a header.
 TOKEN_RE = re.compile(r'\S{16,}')
+# An absolute path of safe characters, short enough for sockaddr_un (108 bytes
+# including the terminating NUL).
+SOCKET_RE = re.compile(r'/[A-Za-z0-9._/-]{1,105}')
 
 
 class UniqueKeyLoader(yaml.SafeLoader):
@@ -83,7 +90,14 @@ def valid_token(token):
     return isinstance(token, str) and TOKEN_RE.fullmatch(token) is not None
 
 
-def render(cfg, mcp_enabled, mcp_token=''):
+def valid_socket(path):
+    return (isinstance(path, str) and SOCKET_RE.fullmatch(path) is not None
+            and '//' not in path and '/../' not in path + '/' and '/./' not in path + '/')
+
+
+def render(cfg, mcp_enabled, mcp_token='', listen_socket=None):
+    if not valid_socket(listen_socket):
+        raise ValueError('the listen socket must be an absolute path of letters, digits, . _ - and /')
     if cfg is None:
         cfg = {}
     if not isinstance(cfg, dict):
@@ -93,7 +107,7 @@ def render(cfg, mcp_enabled, mcp_token=''):
         server = cfg['server'] = {}
     if not isinstance(server, dict):
         raise ValueError('server must be a mapping')
-    server['listen_addr'] = '127.0.0.1'
+    server['listen_addr'] = 'unix:' + listen_socket
     mcp = cfg.get('mcp')
     if not isinstance(mcp, dict):
         mcp = {}
@@ -108,13 +122,18 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('source')
     parser.add_argument('dest')
+    parser.add_argument('--listen-socket', required=True)
     parser.add_argument('--mcp-enabled', choices=('true', 'false'), required=True)
     args = parser.parse_args(argv)
     requested = args.mcp_enabled == 'true'
+    if not valid_socket(args.listen_socket):
+        print(f'[atvloadly-haos] invalid listen socket path: {args.listen_socket!r}', file=sys.stderr)
+        return 1
 
     try:
         with open(args.source, encoding='utf-8') as f:
-            cfg = render(yaml.load(f, Loader=UniqueKeyLoader), requested, os.environ.get('ATV_MCP_TOKEN', ''))
+            cfg = render(yaml.load(f, Loader=UniqueKeyLoader), requested,
+                         os.environ.get('ATV_MCP_TOKEN', ''), args.listen_socket)
     except yaml.YAMLError as err:
         print(f'[atvloadly-haos] invalid upstream config {args.source}: {describe(err)}', file=sys.stderr)
         return 1
@@ -134,16 +153,16 @@ def main(argv=None):
         return 1
     with open(args.dest, encoding='utf-8') as f:
         check = yaml.safe_load(f)
-    if check.get('server', {}).get('listen_addr') != '127.0.0.1':
-        print('[atvloadly-haos] cannot enforce backend loopback binding', file=sys.stderr)
+    if check.get('server', {}).get('listen_addr') != 'unix:' + args.listen_socket:
+        print('[atvloadly-haos] cannot enforce the private backend socket', file=sys.stderr)
         return 1
     enabled = check.get('mcp', {}).get('enabled') is True
     if requested and not enabled:
         print('[atvloadly-haos] mcp_enabled is on but mcp_token is missing, shorter than 16 '
               'characters or contains spaces: MCP stays off', file=sys.stderr)
     elif enabled:
-        print('[atvloadly-haos] MCP enabled on the loopback listener; requests need the token',
-              file=sys.stderr)
+        print('[atvloadly-haos] MCP enabled; requests need the token', file=sys.stderr)
+    print('mcp=on' if enabled else 'mcp=off')
     return 0
 
 
