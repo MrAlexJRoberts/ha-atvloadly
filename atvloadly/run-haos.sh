@@ -22,12 +22,15 @@ cleanup() {
   trap - EXIT TERM INT
   [[ "$CLEANED_UP" == false ]] || return "$code"
   CLEANED_UP=true
-  local i pid alive
+  local i pid alive svc
   for pid in "$UPSTREAM_PID" "$NGINX_PID" "$AVAHI_PID"; do
     [[ -z "$pid" ]] || kill -TERM "$pid" 2>/dev/null || true
   done
-  # Give graceful shutdown a bounded opportunity before forcing exit.
-  for ((i = 0; i < 10; i++)); do
+  # Give graceful shutdown a bounded opportunity before forcing exit: up to
+  # 20 s, well inside the Supervisor's 60 s stop timeout. Stopping on SIGTERM
+  # is all this can see; whether atvloadly finished its own work first is up
+  # to atvloadly.
+  for ((i = 0; i < 20; i++)); do
     alive=0
     for pid in "$UPSTREAM_PID" "$NGINX_PID" "$AVAHI_PID"; do
       [[ -z "$pid" ]] || { kill -0 "$pid" 2>/dev/null && alive=1 || true; }
@@ -35,8 +38,12 @@ cleanup() {
     (( alive == 0 )) && break
     sleep 1
   done
-  for pid in "$UPSTREAM_PID" "$NGINX_PID" "$AVAHI_PID"; do
-    [[ -z "$pid" ]] || kill -KILL "$pid" 2>/dev/null || true
+  for svc in "atvloadly:$UPSTREAM_PID" "Ingress proxy (Nginx):$NGINX_PID" "Avahi:$AVAHI_PID"; do
+    pid="${svc##*:}"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      log "${svc%:*} did not stop within 20s of SIGTERM; killing it"
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
   done
   [[ -z "$DBUS_PID" ]] || kill -TERM "$DBUS_PID" 2>/dev/null || true
   wait 2>/dev/null || true
@@ -417,6 +424,18 @@ HTTP_RETRY=60
 HTTP_TIMEOUT=10
 HTTP_FAILURES=0
 HTTP_UNEXPECTED=0
+# usbmuxd, which upstream's entrypoint starts, is checked with the HTTP check
+# but only reported: atvloadly restarts it itself (/etc/init.d/usbmuxd
+# restart) when an install runs into it, so it is neither supervised by PID
+# nor a reason to stop the app.
+USBMUXD_STATE=running
+usbmuxd_running() {
+  local comm
+  for comm in /proc/[0-9]*/comm; do
+    [[ "$(cat "$comm" 2>/dev/null)" == usbmuxd ]] && return 0
+  done
+  return 1
+}
 HTTP_NEXT=$SECONDS
 APP_STATE=''
 # http_state <seconds until the next check> <state: detail>
@@ -454,6 +473,13 @@ while :; do
   fi
 
   (( SECONDS >= HTTP_NEXT )) || continue
+  if usbmuxd_running; then
+    [[ "$USBMUXD_STATE" == running ]] || log 'usbmuxd is running again'
+    USBMUXD_STATE=running
+  elif [[ "$USBMUXD_STATE" == running ]]; then
+    log 'usbmuxd is not running. atvloadly restarts it when it next installs or refreshes an app; the app keeps running.'
+    USBMUXD_STATE=stopped
+  fi
   rc=0
   # http-health.py enforces the timeout on the whole request; timeout(1) is a
   # backstop in case Python itself hangs.

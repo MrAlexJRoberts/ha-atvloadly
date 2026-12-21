@@ -182,6 +182,10 @@ sys.exit(1)
 ' && pass "Ingress proxy is not listening on other addresses (loopback refused)" || fail "Ingress proxy also listens on loopback"
 app_log_has 'network_interface auto: using default-route interface' \
   && pass "network_interface auto resolved an interface" || fail "network_interface auto did not resolve"
+# The start script reports usbmuxd by its process name; upstream's entrypoint
+# starts it.
+docker exec "$APP" sh -c 'grep -qx usbmuxd /proc/[0-9]*/comm' \
+  && pass "usbmuxd is running under the name the start script looks for" || fail "no process named usbmuxd"
 docker exec "$APP" python3 -I -c '
 import yaml, sys
 cfg = yaml.safe_load(open("/run/atvloadly-secure-config.yaml"))
