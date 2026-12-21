@@ -9,7 +9,7 @@
 
 **[Open the interactive setup guide →](https://mralexjroberts.github.io/ha-atvloadly/)**
 
-[Install](#install-in-home-assistant) &nbsp;·&nbsp; [Pair a device](#pair-a-device) &nbsp;·&nbsp; [Troubleshooting](#troubleshooting) &nbsp;·&nbsp; [Documentation](atvloadly/DOCS.md) &nbsp;·&nbsp; [Changelog](atvloadly/CHANGELOG.md)
+[Install](#install-in-home-assistant) &nbsp;·&nbsp; [Pair a device](#pair-a-device) &nbsp;·&nbsp; [Configure notifications](#configure-notifications) &nbsp;·&nbsp; [Troubleshooting](#troubleshooting) &nbsp;·&nbsp; [Documentation](atvloadly/DOCS.md) &nbsp;·&nbsp; [Changelog](atvloadly/CHANGELOG.md)
 
 </div>
 
@@ -67,6 +67,28 @@ Apps signed with a [free Apple Account](https://developer.apple.com/help/account
 > **Apple TV refresh schedule**<br>
 > Home Assistant stops the manager during backups. In **Settings → Auto Refresh App**, enable automatic refresh and choose a window that ends before your backup starts.
 
+## Configure notifications
+
+Optional. atvloadly can tell you when an app fails to refresh or has an update. This sends those notifications to your phone or tablet through the [Home Assistant Companion App](https://companion.home-assistant.io/). You need Home Assistant 2026.5 or later and the Companion App signed in on each device.
+
+1. Import the blueprint, then create an automation from it.
+
+   <!-- blueprint-link:start -->
+   [![Import the notifications blueprint to Home Assistant](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FMrAlexJRoberts%2Fha-atvloadly%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fapple-tv-app-manager-notifications.yaml)
+   <!-- blueprint-link:end -->
+
+2. Enter a webhook ID. Make it long and random: the [setup guide](https://mralexjroberts.github.io/ha-atvloadly/#configure-notifications) can generate one in your browser. Choose the devices to notify, or **Every Companion App device**, and save the automation.
+3. In the web interface, open **Settings**. Under **Notifications**, turn on **Enable** and set:
+   - **Notification Type**: Webhook
+   - **URL**: `http://127.0.0.1:8123/api/webhook/` followed by your webhook ID
+   - **HTTP Method**: POST
+   - **Content-Type**: `application/json`
+   - **HTTP Headers**: leave empty
+   - **Request Body**: `{"title":"{{title}}","message":"{{message}}"}`
+4. Select **Save**, then **Send Test Notification**. Each chosen device should show "atvloadly" with the text "test message".
+
+Importing the blueprint doesn't set up atvloadly for you, so step 3 is always needed. Keep the webhook ID private: anyone on your network who knows it can send notifications to your devices. To change who gets notified, edit the automation. atvloadly's settings stay the same. Using Home Assistant before 2026.5, or want more detail? See [Notifications](atvloadly/DOCS.md#notifications) in the documentation.
+
 ## Troubleshooting
 
 <details>
@@ -84,6 +106,13 @@ If your host has multiple network interfaces, look for `network_interface auto` 
 Check that **Auto Refresh App** is enabled and the device is reachable. For an iPhone, check **iPhone Auto Refresh** and unlock the phone on Wi-Fi.
 
 Apps signed with an [external certificate](https://github.com/bitxeno/atvloadly#external-certificate-p12-signing) don't refresh automatically. Install the app again with a renewed provisioning profile or certificate.
+
+</details>
+
+<details>
+<summary><strong>The test notification doesn't arrive</strong></summary>
+
+Open the automation's **Traces**. If there's no new trace, the request didn't reach it: check the URL in atvloadly ends with exactly the webhook ID in the automation, with **Content-Type** `application/json` and **HTTP Method** POST, and that you selected **Save** in both places. If there is a trace, check the devices it lists. Only devices with the Companion App signed in to this Home Assistant can be chosen. More checks are in [Notifications](atvloadly/DOCS.md#troubleshooting-notifications).
 
 </details>
 
@@ -112,6 +141,8 @@ Read the [maintenance guide](MAINTAINING.md) for local test commands and the rel
 | [`atvloadly/`](atvloadly/) | Home Assistant configuration, Nginx Ingress gateway, private Avahi discovery and watchdog |
 | [`tests/unit/`](tests/unit/) | Offline tests for configuration, startup scripts and the Ingress proxy |
 | [`tests/integration/`](tests/integration/) | Tests that load the web UI through Ingress with a simulated Supervisor |
+| [`blueprints/`](blueprints/) | The notifications blueprint for Home Assistant |
+| [`tests/blueprint/`](tests/blueprint/) | Tests of the blueprint in a real Home Assistant, and of the setup guide's notification tools |
 | [`scripts/`](scripts/) | Versioning, upstream image pinning, packaging and data migration |
 | [`.github/workflows/`](.github/workflows/) | CI, vulnerability scans, image publishing and daily upstream update checks |
 

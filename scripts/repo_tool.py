@@ -12,8 +12,9 @@
   repo_tool.py version
       Print the app version.
   repo_tool.py set-repository --owner OWNER --repo REPO
-      Point config.yaml, repository.yaml and README.md at a GitHub repository
-      and its GHCR images, and print the app slug Home Assistant will use.
+      Point config.yaml, repository.yaml, README.md and the notifications
+      blueprint at a GitHub repository and its GHCR images, and print the app
+      slug Home Assistant will use.
   repo_tool.py changelog-section VERSION
       Print the changelog entry for VERSION (used for release notes).
   repo_tool.py sync-docs [--check]
@@ -64,6 +65,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.parse
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 APP = ROOT / 'atvloadly'
@@ -72,6 +74,7 @@ CONFIG = APP / 'config.yaml'
 CHANGELOG = APP / 'CHANGELOG.md'
 REPOSITORY = ROOT / 'repository.yaml'
 README = ROOT / 'README.md'
+BLUEPRINT = 'blueprints/automation/apple-tv-app-manager-notifications.yaml'
 
 UPSTREAM_IMAGE = 'ghcr.io/bitxeno/atvloadly'
 FROM_RE = re.compile(r'^FROM ' + re.escape(UPSTREAM_IMAGE) + r':(v\d+\.\d+\.\d+)@(sha256:[0-9a-f]{64})$', re.M)
@@ -206,6 +209,17 @@ def repo_slug_hash(url):
     return hashlib.sha1(url.lower().encode()).hexdigest()[:8]
 
 
+def blueprint_url(repository_url):
+    """The blueprint's GitHub page, which Home Assistant imports from."""
+    return f'{repository_url}/blob/main/{BLUEPRINT}'
+
+
+def blueprint_import_link(repository_url):
+    """My Home Assistant link that opens the blueprint import dialog."""
+    return ('https://my.home-assistant.io/redirect/blueprint_import/?'
+            + urllib.parse.urlencode({'blueprint_url': blueprint_url(repository_url)}))
+
+
 def set_repository(owner, repo, root=ROOT):
     if not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})', owner):
         raise ToolError(f'invalid GitHub owner: {owner}')
@@ -245,9 +259,30 @@ def set_repository(owner, repo, root=ROOT):
     )
     readme = readme[:readme.index(start)] + links + readme[readme.index(end) + len(end):]
 
+    m = re.search(r'^( *)<!-- blueprint-link:start -->\n.*?^ *<!-- blueprint-link:end -->$', readme, re.M | re.S)
+    if not m or readme.count('<!-- blueprint-link:start -->') != 1:
+        raise ToolError('README.md must contain the blueprint-link markers once each')
+    indent = m.group(1)
+    readme = readme[:m.start()] + (
+        f'{indent}<!-- blueprint-link:start -->\n'
+        f'{indent}[![Import the notifications blueprint to Home Assistant]'
+        f'(https://my.home-assistant.io/badges/blueprint_import.svg)]({blueprint_import_link(url)})\n'
+        f'{indent}<!-- blueprint-link:end -->') + readme[m.end():]
+
+    blueprint_path = root / BLUEPRINT
+    blueprint = None
+    if blueprint_path.exists():
+        blueprint, n_src = re.subn(r'^  source_url: .*$', f'  source_url: {blueprint_url(url)}',
+                                   read(blueprint_path), flags=re.M)
+        blueprint, n_author = re.subn(r'^  author: .*$', f'  author: {owner}', blueprint, flags=re.M)
+        if n_src != 1 or n_author != 1:
+            raise ToolError(f'{BLUEPRINT} must contain one source_url: line and one author: line')
+
     write(config_path, config)
     write(root / 'repository.yaml', repository)
     write(readme_path, readme)
+    if blueprint is not None:
+        write(blueprint_path, blueprint)
     if (root / 'docs' / 'index.html').exists():
         sync_docs(root)
     return url, image, slug

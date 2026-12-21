@@ -44,6 +44,72 @@ Changed defaults only apply if you have never saved this app's configuration; ot
 - **MCP on the host loopback.** The app uses host networking for Apple TV discovery, so when MCP is on, `127.0.0.1:<service_port>` is the host's loopback: Home Assistant Core and other host-network apps on this machine can reach `/mcp` there, and the token is what protects it. Nothing else of atvloadly's API is reachable there. With MCP off, nothing of atvloadly's is reachable outside Ingress.
 - **Relative URLs from upstream.** Ingress works because atvloadly builds every web UI URL relative to the page. CI loads the real web UI through the proxy and fails if any URL would leave the Ingress path, so an upstream update that breaks this fails CI instead of reaching you.
 
+## Notifications
+
+Optional. atvloadly can send a notification when apps fail to refresh, when an update check finds something and when apps were updated, plus the test from its settings page. The [notifications blueprint](https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/blueprints/automation/apple-tv-app-manager-notifications.yaml) passes them to your phones and tablets through the Home Assistant Companion App. The setup steps are in the [README](https://github.com/MrAlexJRoberts/ha-atvloadly#configure-notifications), and the [setup guide](https://mralexjroberts.github.io/ha-atvloadly/#configure-notifications) can generate the webhook ID and the URL for you.
+
+How it works: atvloadly sends a POST to `http://127.0.0.1:8123/api/webhook/<webhook ID>`. This app runs on the host network, so that address is Home Assistant on the same machine. The automation made from the blueprint takes the title and the message from that request and sends them with **Send a notification message** (`notify.send_message`) to the Companion App devices you chose, or to every Companion App device registered at that moment. Nothing changes in the app itself: no new port, no new permissions, and the web UI is still only reachable through Ingress.
+
+- Only `title` and `message` are read. Who gets the notification is set in the automation, and anything else in the request (targets, actions, extra data) is ignored.
+- A missing or empty title becomes "Apple TV App Manager", and a missing or empty message becomes "atvloadly sent a notification without a message." Both are trimmed. Titles are cut at 200 characters and messages at 1,000, to stay within the Companion App's size limit for a notification.
+- A message that's one bare word, like `request_location_update`, gets `atvloadly: ` in front of it, because the Companion App treats some single words as commands.
+- Notifications are queued and sent one at a time, in order, up to 20 waiting.
+- A chosen device that's unavailable or no longer exists is skipped, and the Home Assistant log says so (`blueprints.apple_tv_app_manager.notifications`). If sending to one device fails, Home Assistant logs `Error sending notification to <device>` and the others still get it. With no device to send to, nothing is sent and the log says why.
+
+To change who gets notified, open the automation (**Settings → Automations & scenes**), change **Send to** or **Devices** and save. The webhook ID stays the same, so atvloadly needs no change. With **Every Companion App device**, a phone you sign in later is included without editing anything.
+
+Home Assistant doesn't update an imported blueprint by itself. To get a newer version, open **Settings → Automations & scenes → Blueprints**, then the blueprint's **⋮** menu, and select **Re-import blueprint**. Your automation and its settings stay as they are.
+
+To change the webhook ID, for example if it was shared by mistake: make a new one, put it in the automation and at the end of the URL in atvloadly's settings, save both, and send a test.
+
+Security:
+
+- The webhook only accepts POST requests from this machine and your local network (private, link-local and loopback addresses). Requests from the internet, including through Home Assistant Cloud, are refused. Any device on your local network can still reach it, so the webhook ID is what stops others sending you notifications. Treat it like a password.
+- When Home Assistant refuses a webhook request (wrong method, remote address, a body it can't read), its log includes the webhook ID. Remove it before you share a log.
+- Don't reuse a webhook ID from another automation. Two automations with the same ID both run.
+
+### Home Assistant before 2026.5
+
+The blueprint needs 2026.5 or later, which gives each Companion App device a notify entity. Older versions refuse to import it ("Requires at least Home Assistant 2026.5.0"). On those, create an automation, switch the editor to **Edit in YAML**, paste this and replace `YOUR-WEBHOOK-ID` and `YOUR_DEVICE`. The device's action is listed under **Developer tools → Actions** as `notify.mobile_app_…`. For more devices, copy the action once per device.
+
+<!-- legacy-automation:start -->
+```yaml
+alias: atvloadly notifications
+triggers:
+  - trigger: webhook
+    webhook_id: YOUR-WEBHOOK-ID
+    allowed_methods:
+      - POST
+    local_only: true
+actions:
+  - action: notify.mobile_app_YOUR_DEVICE
+    data: >-
+      {%- set body = trigger.json if trigger.json is defined and trigger.json is mapping else {} -%}
+      {%- set title = body.title | default('', true) | string | trim -%}
+      {%- set message = body.message | default('', true) | string | trim -%}
+      {%- set message = message or 'atvloadly sent a notification without a message.' -%}
+      {{ {'title': title or 'Apple TV App Manager',
+          'message': 'atvloadly: ' ~ message if message is match('[A-Za-z0-9_]+$') else message} }}
+mode: queued
+max: 20
+```
+<!-- legacy-automation:end -->
+
+Set atvloadly up the same way as for the blueprint. After updating to 2026.5 or later you can keep this automation, or switch to the blueprint: disable this one first, or give the new one its own webhook ID.
+
+### Existing notification automations
+
+An automation you already made for atvloadly's webhook keeps working, and nothing in this app changes it. If you move to the blueprint, either reuse its webhook ID and disable the old automation, or give the blueprint a new ID and change atvloadly's URL to match. If each notification arrives twice, two automations are using the same ID.
+
+### Troubleshooting notifications
+
+- **The test says it was sent, but nothing arrives, and the automation has no new trace.** Home Assistant answers every webhook request the same way, even when the ID matches nothing, so atvloadly can't tell. Check that the URL ends with exactly the webhook ID in the automation (it's case-sensitive), that **Content-Type** is `application/json`, and that you selected **Save** in atvloadly's settings and in the automation.
+- **The test fails with `responded with status code: 405`.** **HTTP Method** isn't POST.
+- **The test fails with `connection refused`.** Nothing is answering on `127.0.0.1:8123`. If you changed Home Assistant's `server_port`, use that port. A Home Assistant that serves HTTPS itself (an `ssl_certificate` under `http:`) isn't covered by this setup.
+- **There's a trace, but no notification.** Open the trace. "No Companion App device to notify" means no device was chosen, or none can receive notifications right now. The log names devices that were skipped. If the trace shows the notification was sent, check the Companion App's notification permission on the phone.
+- **A phone or tablet isn't in the device list.** The list shows the notify entities of the Companion App (Mobile App integration). They appear in Home Assistant 2026.5 and later, once the Companion App is signed in to this Home Assistant with notifications allowed. Open the app on the device, then check **Settings → Devices & services → Mobile App**.
+- **Only some devices get it.** With **The devices chosen below**, only those devices get notifications; pick more under **Devices**, or switch to **Every Companion App device**. The log says if one was skipped or failed.
+
 ## Log messages worth knowing
 
 - `READY: upstream API, protected proxy and discovery sockets healthy`: startup completed.
