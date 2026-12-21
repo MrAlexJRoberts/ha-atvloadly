@@ -400,6 +400,35 @@ class TestRegistryAndRelease(unittest.TestCase):
         self.assertEqual(self.plan('v0.9.2', self.D1)[0], 'skip')
         self.assertEqual(self.plan('v0.10.0', self.D1)[0], 'create')
 
+    def test_upstream_plan_checks_the_pin_before_the_pull_request(self):
+        # R-05: an open pull request used to be trusted before the branch pin
+        # was compared with the proposed image.
+        pr = [{'number': 7, 'state': 'OPEN'}]
+        with self.assertRaises(repo_tool.ToolError):
+            self.plan('v0.9.4', self.D1, branch_pin='v0.9.4@' + self.D2, prs=pr)
+        with self.assertRaises(repo_tool.ToolError):
+            self.plan('v0.9.4', self.D1, branch_pin='unreadable', prs=[{'number': 7, 'state': 'CLOSED'}])
+        with self.assertRaises(repo_tool.ToolError):
+            self.plan('v0.9.4', self.D1, branch_pin=None, prs=pr)  # open PR, branch gone
+
+    def test_ci_plan(self):
+        head, older = 'a' * 40, 'b' * 40
+        runs = lambda *r: [dict(zip(('headSha', 'status', 'conclusion', 'url'), x)) for x in r]
+        self.assertEqual(repo_tool.plan_ci(head, [])[0], 'dispatch')
+        # A run on an older commit doesn't count for the current head.
+        self.assertEqual(repo_tool.plan_ci(head, runs((older, 'completed', 'success', 'u')))[0], 'dispatch')
+        self.assertEqual(repo_tool.plan_ci(head, runs((head, 'in_progress', '', 'u')))[0], 'running')
+        self.assertEqual(repo_tool.plan_ci(head, runs((head, 'completed', 'success', 'u')))[0], 'ok')
+        for conclusion in ('failure', 'cancelled', 'timed_out'):
+            action, message = repo_tool.plan_ci(head, runs((head, 'completed', conclusion, 'https://x/run/1')))
+            self.assertEqual(action, 'failed', conclusion)
+            self.assertIn('https://x/run/1', message)
+        # The newest run for the head decides.
+        self.assertEqual(repo_tool.plan_ci(head, runs((head, 'completed', 'success', 'u'),
+                                                      (head, 'completed', 'failure', 'u')))[0], 'ok')
+        with self.assertRaises(repo_tool.ToolError):
+            repo_tool.plan_ci('', [])
+
     def test_upstream_plan_same_tag_new_digest(self):
         # Upstream re-published the pinned tag: a new branch of its own, even
         # if the branch for the old digest is still around.
