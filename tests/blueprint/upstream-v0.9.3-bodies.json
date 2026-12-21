@@ -1,0 +1,68 @@
+{
+  "about": "Request bodies atvloadly v0.9.3 sends with content type application/json and the body {\"title\":\"{{title}}\",\"message\":\"{{message}}\"}. Made by running upstream's isJSONContentType, sanitizeJSONTemplateValue and BuildPayload (internal/notify/notify.go at v0.9.3, copied verbatim) and nikoksr/notify v0.41.0's JSON marshalling. title and message are what Home Assistant should receive (invalid UTF-8 is dropped by upstream).",
+  "bodies": [
+    {
+      "name": "test button",
+      "title": "atvloadly",
+      "message": "test message",
+      "content_type": "application/json",
+      "body_base64": "eyJtZXNzYWdlIjoidGVzdCBtZXNzYWdlIiwidGl0bGUiOiJhdHZsb2FkbHkifQ=="
+    },
+    {
+      "name": "refresh failed",
+      "title": "atvloadly refresh task execution failed",
+      "message": "Nuvio TV: Authentication SRP error 503\n\nYouTube: \"device not paired\"\n\n",
+      "content_type": "application/json",
+      "body_base64": "eyJtZXNzYWdlIjoiTnV2aW8gVFY6IEF1dGhlbnRpY2F0aW9uIFNSUCBlcnJvciA1MDNcblxuWW91VHViZTogXCJkZXZpY2Ugbm90IHBhaXJlZFwiXG5cbiIsInRpdGxlIjoiYXR2bG9hZGx5IHJlZnJlc2ggdGFzayBleGVjdXRpb24gZmFpbGVkIn0="
+    },
+    {
+      "name": "quotes and backslashes",
+      "title": "Say \"hi\"",
+      "message": "C:\\path\\to\\file \"quoted\" 'single' \\n literal",
+      "content_type": "application/json",
+      "body_base64": "eyJtZXNzYWdlIjoiQzpcXHBhdGhcXHRvXFxmaWxlIFwicXVvdGVkXCIgJ3NpbmdsZScgXFxuIGxpdGVyYWwiLCJ0aXRsZSI6IlNheSBcImhpXCIifQ=="
+    },
+    {
+      "name": "unicode",
+      "title": "Mises à jour ✓ 日本語",
+      "message": "Ünïcødé — emoji 📺🍎, RTL שלום مرحبا, zero-width a​b",
+      "content_type": "application/json",
+      "body_base64": "eyJtZXNzYWdlIjoiw5xuw69jw7hkw6kg4oCUIGVtb2ppIPCfk7rwn42OLCBSVEwg16nXnNeV150g2YXYsdit2KjYpywgemVyby13aWR0aCBh4oCLYiIsInRpdGxlIjoiTWlzZXMgw6Agam91ciDinJMg5pel5pys6KqeIn0="
+    },
+    {
+      "name": "html characters",
+      "title": "<b>bold</b> & co",
+      "message": "<script>alert(1)</script> &    ",
+      "content_type": "application/json",
+      "body_base64": "eyJtZXNzYWdlIjoiXHUwMDNjc2NyaXB0XHUwMDNlYWxlcnQoMSlcdTAwM2Mvc2NyaXB0XHUwMDNlIFx1MDAyNiBcdTIwMjggXHUyMDI5IiwidGl0bGUiOiJcdTAwM2NiXHUwMDNlYm9sZFx1MDAzYy9iXHUwMDNlIFx1MDAyNiBjbyJ9"
+    },
+    {
+      "name": "control characters",
+      "title": "tab\there",
+      "message": "bell\u0007 null\u0000 escape\u001b[31m end\r\nCRLF",
+      "content_type": "application/json",
+      "body_base64": "eyJtZXNzYWdlIjoiYmVsbFx1MDAwNyBudWxsXHUwMDAwIGVzY2FwZVx1MDAxYlszMW0gZW5kXHJcbkNSTEYiLCJ0aXRsZSI6InRhYlx0aGVyZSJ9"
+    },
+    {
+      "name": "invalid utf-8",
+      "title": "bad  bytes",
+      "message": "half  euro",
+      "content_type": "application/json",
+      "body_base64": "eyJtZXNzYWdlIjoiaGFsZiAgZXVybyIsInRpdGxlIjoiYmFkICBieXRlcyJ9"
+    },
+    {
+      "name": "template-looking text",
+      "title": "{{ states('sun.sun') }}",
+      "message": "{% for x in range(3) %}{{x}}{% endfor %} {{title}} ${HOME} $(id)",
+      "content_type": "application/json",
+      "body_base64": "eyJtZXNzYWdlIjoieyUgZm9yIHggaW4gcmFuZ2UoMykgJX17e3h9fXslIGVuZGZvciAlfSB7e3RpdGxlfX0gJHtIT01FfSAkKGlkKSIsInRpdGxlIjoie3sgc3RhdGVzKCdzdW4uc3VuJykgfX0ifQ=="
+    },
+    {
+      "name": "multiline update notice",
+      "title": "atvloadly: app updates",
+      "message": "Nuvio TV: 1.2.3 is available\nKodi: update needs attention: HTTP 404 from https://example.invalid/x.ipa?a=1&b=2\n",
+      "content_type": "application/json",
+      "body_base64": "eyJtZXNzYWdlIjoiTnV2aW8gVFY6IDEuMi4zIGlzIGF2YWlsYWJsZVxuS29kaTogdXBkYXRlIG5lZWRzIGF0dGVudGlvbjogSFRUUCA0MDQgZnJvbSBodHRwczovL2V4YW1wbGUuaW52YWxpZC94LmlwYT9hPTFcdTAwMjZiPTJcbiIsInRpdGxlIjoiYXR2bG9hZGx5OiBhcHAgdXBkYXRlcyJ9"
+    }
+  ]
+}

@@ -87,6 +87,16 @@ li+li{margin-top:14px}
 li:before{content:counter(steps);font:550 12px/1 var(--mono);display:grid;place-items:center;width:23px;height:23px;border:1px solid var(--line);color:var(--text);position:absolute;left:0;top:1px;border-radius:50%}
 .copy-field{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 8px 8px 16px;border-radius:var(--radius);border:1px solid var(--line);background:var(--panel);margin:19px 0 11px}
 .copy-field code{padding:0;background:none;color:var(--text);font-size:13px;min-width:0}
+ul{list-style:disc;padding-left:1.25em;margin:10px 0 0}
+ul>li{padding-left:2px;counter-increment:none}
+ul>li:before{display:none}
+ul>li+li{margin-top:3px}
+li .actions{margin-top:14px}
+.webhook-tool{margin:16px 0 4px}
+.webhook-tool .copy-field{margin:6px 0 14px}
+.field-label{font-size:13px;font-weight:600;color:var(--fg);margin:0}
+.field-note{font-size:13px;color:var(--muted);margin:-6px 0 0}
+.field-actions{display:flex;gap:2px;flex:none}
 .copy-field .quiet{color:var(--accent)}
 .copy-field .quiet:hover{background:var(--raised)}
 details{border-bottom:1px solid var(--line);padding:0}
@@ -143,6 +153,7 @@ th{background:var(--panel);color:var(--fg)}
 [data-view=gh] li{padding-left:0}
 [data-view=gh] li+li{margin-top:.25em}
 [data-view=gh] li:before{display:none}
+[data-view=gh] ul{padding-left:2em;margin:0}
 [data-view=gh] code{background:color-mix(in srgb,var(--muted) 15%,transparent);padding:.2em .4em}
 [data-view=gh] blockquote{font-size:1em;background:none;border-color:var(--tip);border-radius:0;margin:0 0 16px;padding:8px 16px}
 [data-view=gh] .tip-label{color:var(--tip);font-size:1em}
@@ -159,7 +170,7 @@ textarea{display:block;width:100%;padding:14px;background:var(--panel);color:var
 dialog form{display:flex;justify-content:end;margin-top:15px}
 dialog .button{padding:8px 14px}
 @media(max-width:1000px){.mark{right:6%;width:133px}.layout{grid-template-columns:183px minmax(0,1fr);gap:36px}.headline{width:74%}h1{font-size:4.95vw}.hero{min-height:304px}}
-@media(max-width:820px){.bar{grid-template-columns:auto 1fr auto;gap:10px}.modes{justify-self:center}.modes button{font-size:12px;padding:6px 8px}.tools{gap:5px}.layout{grid-template-columns:1fr;gap:0;padding:26px 0 60px}aside nav{display:flex;flex-wrap:wrap;gap:6px 19px;position:static;margin-bottom:30px}aside .small,aside .jump:nth-of-type(5),aside .jump:nth-of-type(6){display:none}aside .jump,aside .refs a{padding:0;border:none;line-height:1.8}aside .refs{display:contents}main{width:100%}.mark{width:108px;right:5%}.hero{padding:38px 0}.headline{width:74%}.orbit:after{display:none}h1{font-size:5.35vw}.dek{font-size:16px}.actions{gap:10px}.button{padding:11px 13px;gap:8px}.copy-field .quiet span{display:none}}
+@media(max-width:820px){.bar{grid-template-columns:auto 1fr auto;gap:10px}.modes{justify-self:center}.modes button{font-size:12px;padding:6px 8px}.tools{gap:5px}.layout{grid-template-columns:1fr;gap:0;padding:26px 0 60px}aside nav{display:flex;flex-wrap:wrap;gap:6px 19px;position:static;margin-bottom:30px}aside .small,aside .jump:nth-of-type(6),aside .jump:nth-of-type(7){display:none}aside .jump,aside .refs a{padding:0;border:none;line-height:1.8}aside .refs{display:contents}main{width:100%}.mark{width:108px;right:5%}.hero{padding:38px 0}.headline{width:74%}.orbit:after{display:none}h1{font-size:5.35vw}.dek{font-size:16px}.actions{gap:10px}.button{padding:11px 13px;gap:8px}.copy-field .quiet span{display:none}}
 @media(max-width:660px){:root{--gutter:20px;--bar:59px}.tools .copy-md{border:0;padding:8px}.tools .copy-md span,.repo .ui:last-child{display:none}.modes button{padding:6px 9px}.repo{font-size:13px;gap:6px}.repo .ui:first-child{width:17px}.bar{gap:4px}.tools{gap:0}.headline{width:100%}.mark{position:relative;right:0;width:56px;margin-bottom:18px}.orbit{width:200%;opacity:.45}.hero{display:block;padding:28px 0 30px;min-height:0}.orbit{display:none}.headline .small{display:none}h1{font-size:clamp(32px,6.7vw,41px);margin:0 0 12px;line-height:1.09;max-width:100%}h2{font-size:24px}.dek{max-width:490px;font-size:16px}.dek br{display:none}.actions{margin-top:21px;gap:8px}.button{padding:12px 12px;font-size:14px}.layout{padding-top:20px}aside .jump:first-of-type{display:none}aside nav{margin-bottom:25px}.copy-field code{font-size:12px}.copy-field{padding-left:12px}li{padding-left:33px}li:before{width:21px;height:21px;top:2px}section+section{padding-top:26px;margin-top:26px}blockquote{padding:14px}summary{gap:10px}th,td{padding:7px}tr td:first-child{width:36%}[data-view=gh] article{padding:0;border:0;margin:28px auto 46px}[data-view=gh] .mark{margin:auto}[data-view=gh] .dek br{display:initial}[data-view=gh] .jumps{line-height:1.9}}
 @media(max-width:460px){.repo span{display:none}.repo .ui:first-child{width:20px;height:20px}.bar{grid-template-columns:1fr auto 1fr;gap:0}.modes button{font-size:12px}.tools .quiet{padding:7px}.button{font-size:13px}.mark{margin-left:2px}.orbit{display:none}h1{font-size:clamp(31px,7.8vw,36px)}.actions{column-gap:10px}.actions .button{padding-inline:11px}.copy-field .quiet{padding:6px}.notice{font-size:12px}}
 @media(max-width:365px){:root{--gutter:15px}.modes button{padding-inline:6px}.actions .button{font-size:12px;padding:11px 8px}.bar{grid-template-columns:1fr auto auto;gap:4px}h1{font-size:29px}.tools .quiet{padding:5px}}
@@ -171,6 +182,7 @@ dialog .button{padding:8px 14px}
 <defs>
 <symbol id="i-out" viewBox="0 0 24 24"><path d="M6 18 18 6M7 6h11v11"/></symbol>
 <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6c-2.5-2-5.5-2-10-2v15c4 0 7.5 0 10 2 2.5-2 6-2 10-2V4c-4.5 0-7.5 0-10 2Zm0 0v15"/></symbol>
+<symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.4 5.7M20 4v7h-7"/></symbol>
 <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2.5"/><path d="M16 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2"/></symbol>
 <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.4"/><path d="M12 1v2.4m0 17.2V23M1 12h2.4m17.2 0H23M4.2 4.2l1.7 1.7m12.2 12.2 1.7 1.7M4.2 19.8l1.7-1.7M18.1 5.9l1.7-1.7"/></symbol>
 <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 13A9.3 9.3 0 0 1 11 3 9.3 9.3 0 1 0 21 13Z"/></symbol>
@@ -195,9 +207,9 @@ dialog .button{padding:8px 14px}
 <span class="orbit guide-only" aria-hidden="true"><i></i><i></i><i></i></span></div><div class="headline"><p class="small guide-only">Home Assistant OS</p><h1 id="apple-tv-app-manager">Apple TV App Manager</h1>
 <p class="dek"><strong>Sideload apps on Apple TV and iPhone from Home Assistant.</strong><br>
 <a href="https://github.com/bitxeno/atvloadly" target="_blank" rel="noopener noreferrer">atvloadly</a> can refresh your apps automatically before their signatures expire.</p>
-<p class="gh-only"><strong><a href="https://mralexjroberts.github.io/ha-atvloadly/" target="_blank" rel="noopener noreferrer">Open the interactive setup guide →</a></strong></p><p class="gh-only jumps"><a href="#install-in-home-assistant">Install</a>  ·  <a href="#pair-a-device">Pair a device</a>  ·  <a href="#troubleshooting">Troubleshooting</a>  ·  <a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/atvloadly/DOCS.md" target="_blank" rel="noopener noreferrer">Documentation</a>  ·  <a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/atvloadly/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a></p>
+<p class="gh-only"><strong><a href="https://mralexjroberts.github.io/ha-atvloadly/" target="_blank" rel="noopener noreferrer">Open the interactive setup guide →</a></strong></p><p class="gh-only jumps"><a href="#install-in-home-assistant">Install</a>  ·  <a href="#pair-a-device">Pair a device</a>  ·  <a href="#configure-notifications">Configure notifications</a>  ·  <a href="#troubleshooting">Troubleshooting</a>  ·  <a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/atvloadly/DOCS.md" target="_blank" rel="noopener noreferrer">Documentation</a>  ·  <a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/atvloadly/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a></p>
 <div class="guide-only actions"><a href="https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https://github.com/MrAlexJRoberts/ha-atvloadly" target="_blank" rel="noopener noreferrer" class="button">Add app repository<svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-out"></use></svg></a><a href="https://my.home-assistant.io/redirect/supervisor_app/?app=d37c76ea_atvloadly&amp;repository_url=https://github.com/MrAlexJRoberts/ha-atvloadly" target="_blank" rel="noopener noreferrer" class="button">Show app<svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-out"></use></svg></a></div></div></header>
-<div class="layout"><aside class="guide-only"><nav aria-label="Contents"><p class="small">On this page</p><a class="jump" href="#install-in-home-assistant" aria-current="location">Install in Home Assistant</a><a class="jump" href="#pair-a-device">Pair a device</a><a class="jump" href="#install-your-first-app">Install your first app</a><a class="jump" href="#troubleshooting">Troubleshooting</a><a class="jump" href="#access-and-security">Access and security</a><a class="jump" href="#project-and-licence">Project and licence</a><div class="refs"><a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/atvloadly/DOCS.md" target="_blank" rel="noopener noreferrer" class="">Documentation<svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-out"></use></svg></a><a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/atvloadly/CHANGELOG.md" target="_blank" rel="noopener noreferrer" class="">Changelog<svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-out"></use></svg></a></div></nav></aside><main id="steps"><section aria-labelledby="install-in-home-assistant"><h2 id="install-in-home-assistant">Install in Home Assistant</h2>
+<div class="layout"><aside class="guide-only"><nav aria-label="Contents"><p class="small">On this page</p><a class="jump" href="#install-in-home-assistant" aria-current="location">Install in Home Assistant</a><a class="jump" href="#pair-a-device">Pair a device</a><a class="jump" href="#install-your-first-app">Install your first app</a><a class="jump" href="#configure-notifications">Configure notifications</a><a class="jump" href="#troubleshooting">Troubleshooting</a><a class="jump" href="#access-and-security">Access and security</a><a class="jump" href="#project-and-licence">Project and licence</a><div class="refs"><a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/atvloadly/DOCS.md" target="_blank" rel="noopener noreferrer" class="">Documentation<svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-out"></use></svg></a><a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/atvloadly/CHANGELOG.md" target="_blank" rel="noopener noreferrer" class="">Changelog<svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-out"></use></svg></a></div></nav></aside><main id="steps"><section aria-labelledby="install-in-home-assistant"><h2 id="install-in-home-assistant">Install in Home Assistant</h2>
 <p>Prebuilt for <strong>Home Assistant OS</strong> on <code>amd64</code> and <code>aarch64</code>.</p>
 <ol>
 <li>Select <strong>Add app repository</strong> and confirm <strong>Add</strong>. You only need to do this once.</li>
@@ -240,6 +252,44 @@ dialog .button{padding:8px 14px}
 <div class="tip-label"><svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-light"></use></svg>Tip</div><p><strong>Apple TV refresh schedule</strong><br>
 Home Assistant stops the manager during backups. In <strong>Settings → Auto Refresh App</strong>, enable automatic refresh and choose a window that ends before your backup starts.</p>
 </blockquote>
+</section><section aria-labelledby="configure-notifications"><h2 id="configure-notifications">Configure notifications</h2>
+<p>Optional. atvloadly can tell you when an app fails to refresh or has an update. This sends those notifications to your phone or tablet through the <a href="https://companion.home-assistant.io/" target="_blank" rel="noopener noreferrer">Home Assistant Companion App</a>. You need Home Assistant 2026.5 or later and the Companion App signed in on each device.</p>
+<ol>
+<li>
+<p>Import the blueprint, then create an automation from it.</p>
+<p class="gh-only badges"><a href="https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FMrAlexJRoberts%2Fha-atvloadly%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fapple-tv-app-manager-notifications.yaml" target="_blank" rel="noopener noreferrer" class="badge">Import the notifications blueprint to Home Assistant</a></p>
+<div class="guide-only actions"><a href="https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FMrAlexJRoberts%2Fha-atvloadly%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fapple-tv-app-manager-notifications.yaml" target="_blank" rel="noopener noreferrer" class="button">Import blueprint<svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-out"></use></svg></a></div>
+</li>
+<li>
+<p>Enter a webhook ID. Make it long and random: <span class="gh-only">the <a href="https://mralexjroberts.github.io/ha-atvloadly/#configure-notifications" target="_blank" rel="noopener noreferrer">setup guide</a> can generate one in your browser</span><span class="guide-only">this page made one below, in your browser</span>. Choose the devices to notify, or <strong>Every Companion App device</strong>, and save the automation.</p>
+<div class="guide-only webhook-tool">
+<p class="field-label" id="webhook-id-label">Webhook ID</p>
+<div class="copy-field"><code id="webhook-id" aria-labelledby="webhook-id-label">Turn on JavaScript to make one here, or use a password generator.</code><span class="field-actions"><button type="button" class="quiet" id="new-webhook-id" aria-label="Make a new webhook ID" title="Make a new webhook ID"><svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-refresh"></use></svg><span>New</span></button><button type="button" class="quiet" data-copy="webhook-id" aria-label="Copy webhook ID" title="Copy webhook ID"><svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-copy"></use></svg><span>Copy</span></button></span></div>
+<p class="field-note">32 random bytes from your browser's Web Crypto. It isn't sent anywhere or saved, so reloading the page makes a new one.</p>
+</div>
+</li>
+<li>
+<p>In the web interface, open <strong>Settings</strong>. Under <strong>Notifications</strong>, turn on <strong>Enable</strong> and set:</p>
+<ul>
+<li><strong>Notification Type</strong>: Webhook</li>
+<li><strong>URL</strong>: <code>http://127.0.0.1:8123/api/webhook/</code> followed by your webhook ID</li>
+<li><strong>HTTP Method</strong>: POST</li>
+<li><strong>Content-Type</strong>: <code>application/json</code></li>
+<li><strong>HTTP Headers</strong>: leave empty</li>
+<li><strong>Request Body</strong>: <code>{"title":"{{title}}","message":"{{message}}"}</code></li>
+</ul>
+<div class="guide-only webhook-tool">
+<p class="field-label" id="webhook-url-label">URL</p>
+<div class="copy-field"><code id="webhook-url" aria-labelledby="webhook-url-label">http://127.0.0.1:8123/api/webhook/&lt;webhook ID&gt;</code><button type="button" class="quiet" data-copy="webhook-url" aria-label="Copy webhook URL" title="Copy webhook URL"><svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-copy"></use></svg><span>Copy</span></button></div>
+<p class="field-label" id="webhook-body-label">Request Body</p>
+<div class="copy-field"><code id="webhook-body" aria-labelledby="webhook-body-label">{"title":"{{title}}","message":"{{message}}"}</code><button type="button" class="quiet" data-copy="webhook-body" aria-label="Copy request body" title="Copy request body"><svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-copy"></use></svg><span>Copy</span></button></div>
+</div>
+</li>
+<li>
+<p>Select <strong>Save</strong>, then <strong>Send Test Notification</strong>. Each chosen device should show "atvloadly" with the text "test message".</p>
+</li>
+</ol>
+<p>Importing the blueprint doesn't set up atvloadly for you, so step 3 is always needed. Keep the webhook ID private: anyone on your network who knows it can send notifications to your devices. To change who gets notified, edit the automation. atvloadly's settings stay the same. Using Home Assistant before 2026.5, or want more detail? See <a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/atvloadly/DOCS.md#notifications" target="_blank" rel="noopener noreferrer">Notifications</a> in the documentation.</p>
 </section><section aria-labelledby="troubleshooting"><h2 id="troubleshooting">Troubleshooting</h2>
 <details>
 <summary><strong>My Apple TV doesn't appear in the device list</strong></summary>
@@ -250,6 +300,10 @@ Home Assistant stops the manager during backups. In <strong>Settings → Auto Re
 <summary><strong>Why hasn't an app refreshed?</strong></summary>
 <p>Check that <strong>Auto Refresh App</strong> is enabled and the device is reachable. For an iPhone, check <strong>iPhone Auto Refresh</strong> and unlock the phone on Wi-Fi.</p>
 <p>Apps signed with an <a href="https://github.com/bitxeno/atvloadly#external-certificate-p12-signing" target="_blank" rel="noopener noreferrer">external certificate</a> don't refresh automatically. Install the app again with a renewed provisioning profile or certificate.</p>
+</details>
+<details>
+<summary><strong>The test notification doesn't arrive</strong></summary>
+<p>Open the automation's <strong>Traces</strong>. If there's no new trace, the request didn't reach it: check the URL in atvloadly ends with exactly the webhook ID in the automation, with <strong>Content-Type</strong> <code>application/json</code> and <strong>HTTP Method</strong> POST, and that you selected <strong>Save</strong> in both places. If there is a trace, check the devices it lists. Only devices with the Companion App signed in to this Home Assistant can be chosen. More checks are in <a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/atvloadly/DOCS.md#troubleshooting-notifications" target="_blank" rel="noopener noreferrer">Notifications</a>.</p>
 </details>
 <details>
 <summary><strong>How do I restore a previous version?</strong></summary>
@@ -281,6 +335,14 @@ Home Assistant stops the manager during backups. In <strong>Settings → Auto Re
 <tr>
 <td><a href="https://github.com/MrAlexJRoberts/ha-atvloadly/tree/main/tests/integration/" target="_blank" rel="noopener noreferrer"><code>tests/integration/</code></a></td>
 <td>Tests that load the web UI through Ingress with a simulated Supervisor</td>
+</tr>
+<tr>
+<td><a href="https://github.com/MrAlexJRoberts/ha-atvloadly/tree/main/blueprints/" target="_blank" rel="noopener noreferrer"><code>blueprints/</code></a></td>
+<td>The notifications blueprint for Home Assistant</td>
+</tr>
+<tr>
+<td><a href="https://github.com/MrAlexJRoberts/ha-atvloadly/tree/main/tests/blueprint/" target="_blank" rel="noopener noreferrer"><code>tests/blueprint/</code></a></td>
+<td>Tests of the blueprint in a real Home Assistant, and of the setup guide's notification tools</td>
 </tr>
 <tr>
 <td><a href="https://github.com/MrAlexJRoberts/ha-atvloadly/tree/main/scripts/" target="_blank" rel="noopener noreferrer"><code>scripts/</code></a></td>
@@ -315,7 +377,7 @@ Home Assistant stops the manager during backups. In <strong>Settings → Auto Re
 
 **[Open the interactive setup guide →](https://mralexjroberts.github.io/ha-atvloadly/)**
 
-[Install](#install-in-home-assistant) &amp;nbsp;·&amp;nbsp; [Pair a device](#pair-a-device) &amp;nbsp;·&amp;nbsp; [Troubleshooting](#troubleshooting) &amp;nbsp;·&amp;nbsp; [Documentation](atvloadly/DOCS.md) &amp;nbsp;·&amp;nbsp; [Changelog](atvloadly/CHANGELOG.md)
+[Install](#install-in-home-assistant) &amp;nbsp;·&amp;nbsp; [Pair a device](#pair-a-device) &amp;nbsp;·&amp;nbsp; [Configure notifications](#configure-notifications) &amp;nbsp;·&amp;nbsp; [Troubleshooting](#troubleshooting) &amp;nbsp;·&amp;nbsp; [Documentation](atvloadly/DOCS.md) &amp;nbsp;·&amp;nbsp; [Changelog](atvloadly/CHANGELOG.md)
 
 &lt;/div&gt;
 
@@ -373,6 +435,28 @@ Apps signed with a [free Apple Account](https://developer.apple.com/help/account
 &gt; **Apple TV refresh schedule**&lt;br&gt;
 &gt; Home Assistant stops the manager during backups. In **Settings → Auto Refresh App**, enable automatic refresh and choose a window that ends before your backup starts.
 
+## Configure notifications
+
+Optional. atvloadly can tell you when an app fails to refresh or has an update. This sends those notifications to your phone or tablet through the [Home Assistant Companion App](https://companion.home-assistant.io/). You need Home Assistant 2026.5 or later and the Companion App signed in on each device.
+
+1. Import the blueprint, then create an automation from it.
+
+   &lt;!-- blueprint-link:start --&gt;
+   [![Import the notifications blueprint to Home Assistant](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FMrAlexJRoberts%2Fha-atvloadly%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fapple-tv-app-manager-notifications.yaml)
+   &lt;!-- blueprint-link:end --&gt;
+
+2. Enter a webhook ID. Make it long and random: the [setup guide](https://mralexjroberts.github.io/ha-atvloadly/#configure-notifications) can generate one in your browser. Choose the devices to notify, or **Every Companion App device**, and save the automation.
+3. In the web interface, open **Settings**. Under **Notifications**, turn on **Enable** and set:
+   - **Notification Type**: Webhook
+   - **URL**: `http://127.0.0.1:8123/api/webhook/` followed by your webhook ID
+   - **HTTP Method**: POST
+   - **Content-Type**: `application/json`
+   - **HTTP Headers**: leave empty
+   - **Request Body**: `{"title":"{{title}}","message":"{{message}}"}`
+4. Select **Save**, then **Send Test Notification**. Each chosen device should show "atvloadly" with the text "test message".
+
+Importing the blueprint doesn't set up atvloadly for you, so step 3 is always needed. Keep the webhook ID private: anyone on your network who knows it can send notifications to your devices. To change who gets notified, edit the automation. atvloadly's settings stay the same. Using Home Assistant before 2026.5, or want more detail? See [Notifications](atvloadly/DOCS.md#notifications) in the documentation.
+
 ## Troubleshooting
 
 &lt;details&gt;
@@ -390,6 +474,13 @@ If your host has multiple network interfaces, look for `network_interface auto` 
 Check that **Auto Refresh App** is enabled and the device is reachable. For an iPhone, check **iPhone Auto Refresh** and unlock the phone on Wi-Fi.
 
 Apps signed with an [external certificate](https://github.com/bitxeno/atvloadly#external-certificate-p12-signing) don't refresh automatically. Install the app again with a renewed provisioning profile or certificate.
+
+&lt;/details&gt;
+
+&lt;details&gt;
+&lt;summary&gt;&lt;strong&gt;The test notification doesn't arrive&lt;/strong&gt;&lt;/summary&gt;
+
+Open the automation's **Traces**. If there's no new trace, the request didn't reach it: check the URL in atvloadly ends with exactly the webhook ID in the automation, with **Content-Type** `application/json` and **HTTP Method** POST, and that you selected **Save** in both places. If there is a trace, check the devices it lists. Only devices with the Companion App signed in to this Home Assistant can be chosen. More checks are in [Notifications](atvloadly/DOCS.md#troubleshooting-notifications).
 
 &lt;/details&gt;
 
@@ -418,6 +509,8 @@ Read the [maintenance guide](MAINTAINING.md) for local test commands and the rel
 | [`atvloadly/`](atvloadly/) | Home Assistant configuration, Nginx Ingress gateway, private Avahi discovery and watchdog |
 | [`tests/unit/`](tests/unit/) | Offline tests for configuration, startup scripts and the Ingress proxy |
 | [`tests/integration/`](tests/integration/) | Tests that load the web UI through Ingress with a simulated Supervisor |
+| [`blueprints/`](blueprints/) | The notifications blueprint for Home Assistant |
+| [`tests/blueprint/`](tests/blueprint/) | Tests of the blueprint in a real Home Assistant, and of the setup guide's notification tools |
 | [`scripts/`](scripts/) | Versioning, upstream image pinning, packaging and data migration |
 | [`.github/workflows/`](.github/workflows/) | CI, vulnerability scans, image publishing and daily upstream update checks |
 
@@ -475,9 +568,25 @@ for(const button of modes)button.onclick=()=>{
   window.scrollTo({top:0,behavior:'instant'});
   paintNav();
 };
+// What each copy button copies, its confirmation and the fallback dialog's title.
+const copies={
+  md:{from:()=>select('#markdown').value,done:'Markdown copied',title:'Copy Markdown'},
+  repo:{from:()=>select('#repo-address').textContent,done:'Repository URL copied',title:'Copy repository URL'},
+  'webhook-id':{from:()=>webhookId,done:'Webhook ID copied',title:'Copy webhook ID'},
+  'webhook-url':{from:()=>webhookId&&webhookBase+webhookId,done:'Webhook URL copied',title:'Copy webhook URL'},
+  'webhook-body':{from:()=>select('#webhook-body').textContent,done:'Request body copied',title:'Copy request body'}
+};
+function feedback(text){
+  const hint=select('#feedback');
+  hint.textContent=text;
+  hint.classList.add('on');
+  clearTimeout(feedbackTimeout);
+  feedbackTimeout=setTimeout(()=>hint.classList.remove('on'),2000);
+}
 async function copyText(which){
-  const isMarkdown=which==='md';
-  const value=isMarkdown?select('#markdown').value:select('#repo-address').textContent;
+  const copy=copies[which];
+  const value=copy.from();
+  if(!value)return;
   let ok=false;
   if(navigator.clipboard && navigator.clipboard.writeText){
     try{await navigator.clipboard.writeText(value);ok=true;}catch(e){}
@@ -494,19 +603,33 @@ async function copyText(which){
     if(before)before.focus({preventScroll:true});
   }
   if(ok){
-    const hint=select('#feedback');
-    hint.textContent=isMarkdown?'Markdown copied':'Repository URL copied';
-    hint.classList.add('on');
-    clearTimeout(feedbackTimeout);
-    feedbackTimeout=setTimeout(()=>hint.classList.remove('on'),2000);
+    feedback(copy.done);
   }else{
     const dlg=select('dialog'), area=select('dialog textarea');
-    select('#copy-heading').textContent=isMarkdown?'Copy Markdown':'Copy repository URL';
+    select('#copy-heading').textContent=copy.title;
     area.value=value;
-    area.rows=isMarkdown?12:3;
+    area.rows=which==='md'?12:3;
     dlg.showModal();
     area.focus();area.select();
   }
+}
+// The webhook ID is made here, from the browser's Web Crypto, and only kept
+// in this page: it is never sent anywhere, stored or put in the address.
+const webhookBase='http://127.0.0.1:8123/api/webhook/';
+let webhookId='';
+function newWebhookId(){
+  const bytes=new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  webhookId='atvloadly-'+btoa(String.fromCharCode(...bytes)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+  select('#webhook-id').textContent=webhookId;
+  select('#webhook-url').textContent=webhookBase+webhookId;
+}
+if(window.crypto&&crypto.getRandomValues){
+  newWebhookId();
+  select('#new-webhook-id').onclick=()=>{newWebhookId();feedback('New webhook ID made');};
+}else{
+  select('#webhook-id').textContent="This browser can't make one. Use a password generator for a long random ID.";
+  for(const b of all('#new-webhook-id,[data-copy=webhook-id],[data-copy=webhook-url]'))b.hidden=true;
 }
 for(const b of all('[data-copy]'))b.onclick=()=>copyText(b.dataset.copy);
 let opened=[];
