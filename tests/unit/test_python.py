@@ -29,7 +29,6 @@ def load(name, path):
 
 repo_tool = load('repo_tool', ROOT / 'scripts' / 'repo_tool.py')
 render = load('render_runtime_config', ROOT / 'atvloadly' / 'render-runtime-config.py')
-signature = load('ingress_signature_check', ROOT / 'atvloadly' / 'ingress-signature-check.py')
 ingress = load('ingress_check', ROOT / 'tests' / 'integration' / 'ingress_check.py')
 mcp_check = load('mcp_check', ROOT / 'tests' / 'integration' / 'mcp_check.py')
 http_health = load('http_health', ROOT / 'atvloadly' / 'http-health.py')
@@ -262,47 +261,6 @@ class TestSyncDocs(RepoCopy):
     def test_set_repository_keeps_the_copy_in_sync(self):
         repo_tool.set_repository('someone', 'fork', self.tmp)
         self.assertFalse(repo_tool.sync_docs(self.tmp, check=True))
-
-
-class TestRefreshRewrites(RepoCopy):
-    TEMPLATE = 'atvloadly/ingress-nginx.conf.template'
-
-    def binary(self, *chunks):
-        path = self.tmp / f'atvloadly-{len(list(self.tmp.glob("atvloadly-*")))}'
-        path.write_bytes(b'\x00\x7fELF '.join(chunk.encode() for chunk in chunks))
-        return path
-
-    def test_points_the_preloader_rule_at_the_new_names(self):
-        binary = self.binary('var', 'Ab={},Cd="/",Ef=function(e,t){', 'end')
-        old, new = repo_tool.refresh_rewrites([binary], 'v9.9.9', root=self.tmp)
-        self.assertNotEqual(old, new)
-        self.assertEqual(new, 'Ab={},Cd="/",Ef=function')
-        text = self.text(self.TEMPLATE)
-        self.assertIn("""sub_filter 'Ab={},Cd="/",Ef=function' 'Ab={},Cd="$http_x_ingress_path/",Ef=function';""", text)
-        self.assertNotIn(f"sub_filter '{old}'", text)
-        self.assertIn('# ---- Build-specific rewrites (atvloadly v9.9.9) ', text)
-        self.assertEqual(repo_tool.refresh_rewrites([binary], 'v9.9.9', root=self.tmp), (new, new))
-
-    def test_refuses_no_match_several_matches_or_disagreeing_binaries(self):
-        before = self.text(self.TEMPLATE)
-        cases = (
-            [self.binary('no preloader here')],
-            [self.binary('Ab={},Cd="/",Ef=function', 'Gh={},Ij="/",Kl=function')],
-            [self.binary('Ab={},Cd="/",Ef=function'), self.binary('Gh={},Ij="/",Kl=function')],
-        )
-        for binaries in cases:
-            with self.assertRaises(repo_tool.ToolError):
-                repo_tool.refresh_rewrites(binaries, root=self.tmp)
-        with self.assertRaises(repo_tool.ToolError):
-            repo_tool.refresh_rewrites([self.binary('Ab={},Cd="/",Ef=function')], 'v9.9', root=self.tmp)
-        self.assertEqual(self.text(self.TEMPLATE), before)
-
-    def test_keeps_the_stub_bundle_in_step(self):
-        shutil.copytree(ROOT / 'tests' / 'fixtures', self.tmp / 'tests' / 'fixtures')
-        repo_tool.refresh_rewrites([self.binary('Ab={},Cd="/",Ef=function')], root=self.tmp)
-        stub = self.text('tests/fixtures/stub-bundle.js')
-        self.assertIn('Ab={},Cd="/",Ef=function(', stub)
-        self.assertEqual(len(repo_tool.PRELOADER_RE.findall(stub.encode())), 1)
 
 
 class TestRenderRuntimeConfig(unittest.TestCase):
@@ -842,19 +800,32 @@ class TestIngressCheck(unittest.TestCase):
         self.assertIn('stopped after 10 assets with 5 more not checked', failures[0])
 
 
-class TestSignatureCheck(unittest.TestCase):
-    def test_against_stub_bundle(self):
-        tmp = pathlib.Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp)
-        template = ROOT / 'atvloadly' / 'ingress-nginx.conf.template'
-        bundle = (ROOT / 'tests' / 'fixtures' / 'stub-bundle.js').read_bytes()
-        good = tmp / 'good.bin'
-        good.write_bytes(os.urandom(512) + bundle + os.urandom(512))
-        bad = tmp / 'bad.bin'
-        bad.write_bytes(repo_tool.PRELOADER_RE.sub(b'Zz={},Yy="/",Xx=function', bundle))
-        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            self.assertEqual(signature.main(str(template), str(good)), 0)
-            self.assertEqual(signature.main(str(template), str(bad)), 1)
+class TestFindProblems(unittest.TestCase):
+    IP = '/api/hassio_ingress/CItoken'
+    CALLS = 'getVersion:()=>l({url:"/api/version",method:"get"}),getDevice:e=>l({url:`/api/devices/${e}`,method:"get"})'
+
+    def problems(self, text):
+        return ingress.find_problems(text, self.IP, 'api.js')
+
+    def test_axios_urls_pass_with_a_relative_base(self):
+        # As in atvloadly v0.9.3: the client resolves "/api/..." against "./".
+        self.assertEqual(self.problems('const l=er.create({baseURL:"./",timeout:5e3});' + self.CALLS), [])
+
+    def test_axios_urls_fail_without_a_relative_base(self):
+        for base in ('', 'const l=er.create({baseURL:"/",timeout:5e3});'):
+            self.assertEqual(len(self.problems(base + self.CALLS)), 2)
+
+    def test_axios_urls_already_prefixed_are_doubled(self):
+        # What the old "/api proxy rewrite does to atvloadly v0.9.3's client.
+        text = 'const l=er.create({baseURL:"./"});l({url:"/api/hassio_ingress/CItoken/api/version"})'
+        problems = self.problems(text)
+        self.assertEqual(len(problems), 1)
+        self.assertIn('doubled', problems[0])
+
+    def test_only_api_urls_given_to_axios_are_accepted(self):
+        base = 'const l=er.create({baseURL:"./"});'
+        for text in ('const u="/api/version";', 'l({url:"/apps/1/icon"})', 'fetch(`/api/x`)'):
+            self.assertEqual(len(self.problems(base + text)), 1, text)
 
 
 if __name__ == '__main__':

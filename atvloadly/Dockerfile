@@ -21,7 +21,7 @@ COPY run-haos.sh /run-haos.sh
 COPY healthcheck.sh /usr/local/bin/atv-healthcheck
 COPY avahi-log-filter.awk /usr/local/share/atvloadly/avahi-log-filter.awk
 COPY ingress-nginx.conf.template /etc/atvloadly/ingress-nginx.conf.template
-COPY ingress-signature-check.py render-runtime-config.py http-health.py patch-upstream-entrypoint.sh /usr/local/share/atvloadly/
+COPY render-runtime-config.py http-health.py patch-upstream-entrypoint.sh /usr/local/share/atvloadly/
 
 # Keep upstream's initialisation (pairing records, usbmuxd, signing libraries,
 # developer disk images), but run the server from the restrictive runtime
@@ -32,12 +32,6 @@ RUN test -s /keep/config.yaml \
  && test -x /usr/bin/atvloadly \
  && sh /usr/local/share/atvloadly/patch-upstream-entrypoint.sh /entrypoint.sh /entrypoint-haos-secure.sh \
  && chmod 0755 /run-haos.sh /usr/local/bin/atv-healthcheck
-
-# Fails the build if the pinned frontend no longer contains every string in
-# the template's build-specific rewrite block: an upstream update changed the
-# compiled JavaScript and the Ingress rewrites need review.
-RUN python3 -I /usr/local/share/atvloadly/ingress-signature-check.py \
-      /etc/atvloadly/ingress-nginx.conf.template /usr/bin/atvloadly
 
 LABEL io.hass.version="${BUILD_VERSION}" \
       io.hass.type="app" \

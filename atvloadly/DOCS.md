@@ -17,9 +17,9 @@ A free Apple account signs apps for 7 days, allows 3 sideloaded apps per device 
 ## How it fits together
 
 - **atvloadly** runs with a runtime copy of its config that forces `listen_addr: 127.0.0.1`. The wrapper never edits your persisted `/data/config.yaml`.
-- **Nginx Ingress gateway** listens on TCP 18099 on the hassio bridge address (normally `172.30.32.1`), so the port is not reachable from your LAN. It admits only the Supervisor's Ingress proxy (`172.30.32.2`), rewrites the web UI's root-absolute URLs into the Ingress path, and returns 404 for `/mcp`.
+- **Nginx Ingress gateway** listens on TCP 18099 on the hassio bridge address (normally `172.30.32.1`), so the port is not reachable from your LAN. It admits only the Supervisor's Ingress proxy (`172.30.32.2`) and returns 404 for `/mcp`. atvloadly's web UI uses relative URLs, so it works inside the Ingress path without any rewriting; the gateway only adds the layout styles to the page.
 - **Private D-Bus and Avahi** inside the app discover Apple TVs on the chosen interface. atvloadly only browses (`_apple-mobdev2._tcp`, `_remotepairing._tcp`, `_remotepairing-manual-pairing._tcp`), so publishing is off by default.
-- **Supervision**: every 15 seconds the start script checks that D-Bus, Avahi, Nginx and atvloadly are running and that their sockets accept connections. Every 5 minutes it also asks atvloadly's `/healthcheck` whether it is answering (one line in atvloadly's log each time), so a backend that accepts connections but has stopped responding is caught too. If a component exits, the app stops at once. It also stops after three failed socket checks in a row, or three failed HTTP checks in a row (retried every minute, each with a 10-second limit). The log names the component. Apps with expired signatures are reported once and never cause a stop: that is atvloadly working, with apps to refresh. The app does not restart itself: turn on **Watchdog** on the Info tab and the Supervisor restarts it (with increasing delays if it keeps failing).
+- **Supervision**: every 15 seconds the start script checks that D-Bus, Avahi, Nginx and atvloadly are running and that their sockets accept connections. Every 5 minutes it also asks atvloadly's `/healthcheck` whether it is answering, so a backend that accepts connections but has stopped responding is caught too. If a component exits, the app stops at once. It also stops after three failed socket checks in a row, or three failed HTTP checks in a row (retried every minute, each with a 10-second limit). The log names the component. Apps with expired signatures are reported once and never cause a stop: that is atvloadly working, with apps to refresh. The app does not restart itself: turn on **Watchdog** on the Info tab and the Supervisor restarts it (with increasing delays if it keeps failing).
 
 ## Options
 
@@ -40,7 +40,7 @@ Changed defaults only apply if you have never saved this app's configuration; ot
 ## Security limits
 
 - **Host loopback is shared.** The app uses host networking, so `127.0.0.1:<service_port>` is the host's loopback. Home Assistant Core and other host-network apps on this machine can call atvloadly's API there without signing in. It is not reachable from your LAN. When MCP is on, `/mcp` also needs the token.
-- **Build-specific rewrites.** The Ingress URL rewrites match exact strings in upstream's compiled JavaScript. Every image build checks that each string still exists in the pinned binary, and CI loads the real web UI through the proxy and fails if any URL would leave the Ingress path. An upstream update that changes the bundle therefore fails CI instead of reaching you.
+- **Relative URLs from upstream.** Ingress works because atvloadly builds every web UI URL relative to the page. CI loads the real web UI through the proxy and fails if any URL would leave the Ingress path, so an upstream update that breaks this fails CI instead of reaching you.
 
 ## Log messages worth knowing
 
@@ -53,8 +53,6 @@ Changed defaults only apply if you have never saved this app's configuration; ot
 - `ERROR: Avahi exited unexpectedly` (or D-Bus, the Ingress proxy, atvloadly): that component stopped, so the app stopped. With Watchdog on, the Supervisor starts it again.
 - `HTTP check: atvloadly reports apps with expired signatures`: some enabled apps need refreshing (**Refresh** in the web UI, or check the account under **Accounts**). The app keeps running, and logs again when none are expired.
 - `HTTP check failed (1/3): no answer within 10s` (or `database error`): atvloadly did not answer its health check, or could not read its database. The app stops after three in a row, or logs `HTTP check passing again` if it recovers.
-- `GET | /healthcheck` every 5 minutes in atvloadly's own log: the HTTP check above.
-- `ResolveHostName() failed: Timeout reached`, just before `Avahi discovery started...`: harmless. atvloadly looks up this host's own `.local` name only to log it, and nothing answers because address publishing is off (`avahi_publish_addresses`). Discovery starts a few seconds later as normal.
 - `MCP enabled on the loopback listener`: MCP is on and requests need the token.
 - `mcp_enabled is on but mcp_token is missing …`: MCP was asked for without a usable token, so it stays off.
 

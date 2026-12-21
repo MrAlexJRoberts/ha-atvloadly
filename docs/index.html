@@ -247,10 +247,6 @@ Home Assistant stops the manager during backups. In <strong>Settings → Auto Re
 <p>If your host has multiple network interfaces, look for <code>network_interface auto</code> in the app log. Discovery follows the IPv4 default route. If that picks the wrong network, set <a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/atvloadly/DOCS.md#options" target="_blank" rel="noopener noreferrer"><code>network_interface</code></a> to the interface on the Apple TV's network.</p>
 </details>
 <details>
-<summary><strong>The log shows <code>ResolveHostName() failed: Timeout reached</code></strong></summary>
-<p>If the next message says <code>Avahi discovery started</code>, you can ignore the timeout. It refers to the host's own <code>.local</code> name. See <a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/atvloadly/DOCS.md#log-messages-worth-knowing" target="_blank" rel="noopener noreferrer">startup log messages</a>.</p>
-</details>
-<details>
 <summary><strong>Why hasn't an app refreshed?</strong></summary>
 <p>Check that <strong>Auto Refresh App</strong> is enabled and the device is reachable. For an iPhone, check <strong>iPhone Auto Refresh</strong> and unlock the phone on Wi-Fi.</p>
 <p>Apps signed with an <a href="https://github.com/bitxeno/atvloadly#external-certificate-p12-signing" target="_blank" rel="noopener noreferrer">external certificate</a> don't refresh automatically. Install the app again with a renewed provisioning profile or certificate.</p>
@@ -280,7 +276,7 @@ Home Assistant stops the manager during backups. In <strong>Settings → Auto Re
 </tr>
 <tr>
 <td><a href="https://github.com/MrAlexJRoberts/ha-atvloadly/tree/main/tests/unit/" target="_blank" rel="noopener noreferrer"><code>tests/unit/</code></a></td>
-<td>Offline tests for configuration, startup scripts and URL rewrites</td>
+<td>Offline tests for configuration, startup scripts and the Ingress proxy</td>
 </tr>
 <tr>
 <td><a href="https://github.com/MrAlexJRoberts/ha-atvloadly/tree/main/tests/integration/" target="_blank" rel="noopener noreferrer"><code>tests/integration/</code></a></td>
@@ -380,25 +376,11 @@ Apps signed with a [free Apple Account](https://developer.apple.com/help/account
 ## Troubleshooting
 
 &lt;details&gt;
-&lt;summary&gt;&lt;strong&gt;Apple ID login fails with &lt;code&gt;Authentication SRP error 503&lt;/code&gt;&lt;/strong&gt;&lt;/summary&gt;
-
-This is a known problem with the default anisette server, not your account or this app. The server changed the Mac identity it sends, and Apple now refuses logins that use it ([bitxeno/atvloadly#340](https://github.com/bitxeno/atvloadly/issues/340)). A fix is waiting for review upstream in [bitxeno/PlumeImpactor#7](https://github.com/bitxeno/PlumeImpactor/pull/7). This app will be updated once it's released.
-
-&lt;/details&gt;
-
-&lt;details&gt;
 &lt;summary&gt;&lt;strong&gt;My Apple TV doesn't appear in the device list&lt;/strong&gt;&lt;/summary&gt;
 
 Keep the pairing screen open and check that Home Assistant and the Apple TV are on the same local network. Refresh the list.
 
 If your host has multiple network interfaces, look for `network_interface auto` in the app log. Discovery follows the IPv4 default route. If that picks the wrong network, set [`network_interface`](atvloadly/DOCS.md#options) to the interface on the Apple TV's network.
-
-&lt;/details&gt;
-
-&lt;details&gt;
-&lt;summary&gt;&lt;strong&gt;The log shows &lt;code&gt;ResolveHostName() failed: Timeout reached&lt;/code&gt;&lt;/strong&gt;&lt;/summary&gt;
-
-If the next message says `Avahi discovery started`, you can ignore the timeout. It refers to the host's own `.local` name. See [startup log messages](atvloadly/DOCS.md#log-messages-worth-knowing).
 
 &lt;/details&gt;
 
@@ -434,7 +416,7 @@ Read the [maintenance guide](MAINTAINING.md) for local test commands and the rel
 | Directory | What's inside |
 | --- | --- |
 | [`atvloadly/`](atvloadly/) | Home Assistant configuration, Nginx Ingress gateway, private Avahi discovery and watchdog |
-| [`tests/unit/`](tests/unit/) | Offline tests for configuration, startup scripts and URL rewrites |
+| [`tests/unit/`](tests/unit/) | Offline tests for configuration, startup scripts and the Ingress proxy |
 | [`tests/integration/`](tests/integration/) | Tests that load the web UI through Ingress with a simulated Supervisor |
 | [`scripts/`](scripts/) | Versioning, upstream image pinning, packaging and data migration |
 | [`.github/workflows/`](.github/workflows/) | CI, vulnerability scans, image publishing and daily upstream update checks |

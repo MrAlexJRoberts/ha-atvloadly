@@ -1,8 +1,7 @@
 name: Upstream update
 
 # Checks for a new atvloadly release and proposes it as a pull request that
-# pins the new image digest, bumps the app version, adds a changelog entry and
-# refreshes the Ingress preloader rewrite from the new binary.
+# pins the new image digest, bumps the app version and adds a changelog entry.
 # CI is started on the PR branch explicitly, because pull requests opened with
 # the workflow token do not trigger other workflows (workflow_dispatch is
 # exempt). Nothing is merged automatically.
@@ -98,23 +97,6 @@ jobs:
           git switch -c "$BRANCH"
           version="$(python3 -I scripts/repo_tool.py bump-upstream --tag "$TAG" --digest "$DIGEST")"
 
-          # The Vite preloader's minified names change whenever upstream
-          # rebuilds its frontend, so take them from the new binary.
-          cid="$(docker create --platform linux/amd64 "$UPSTREAM_IMAGE@$DIGEST")"
-          docker cp "$cid:/usr/bin/atvloadly" "$RUNNER_TEMP/atvloadly"
-          docker rm "$cid" >/dev/null
-          if rewrites="$(python3 -I scripts/repo_tool.py refresh-rewrites --binary "$RUNNER_TEMP/atvloadly" --tag "$TAG" 2>&1)"; then
-            rewrites_note="Ingress rewrites: $rewrites."
-          else
-            echo "::warning::$rewrites"
-            rewrites_note="**The Ingress preloader rewrite needs updating by hand:** $rewrites"
-          fi
-          if signatures="$(python3 -I atvloadly/ingress-signature-check.py atvloadly/ingress-nginx.conf.template "$RUNNER_TEMP/atvloadly" 2>&1)"; then
-            signatures_note="Every build-specific rewrite string is present in the new binary."
-          else
-            signatures_note="**Some build-specific rewrite strings are missing from the new binary**, so the image build will fail until the template is updated."
-          fi
-
           git commit -am "chore(upstream): atvloadly $TAG (app $version)"
           git push origin "$BRANCH"
 
@@ -123,21 +105,11 @@ jobs:
 
           This pins \`$UPSTREAM_IMAGE:$TAG@$DIGEST\` and bumps the app to **$version**.
 
-          $rewrites_note $signatures_note
-
-          <details><summary>Signature check against the new binary</summary>
-
-          \`\`\`
-          $signatures
-          \`\`\`
-
-          </details>
-
           CI (started on this branch) checks:
-          - the image builds for amd64 and aarch64, including the Ingress rewrite signature check against the new binary;
+          - the image builds for amd64 and aarch64, including the check that the upstream entrypoint still runs the server from the loopback runtime config;
           - the integration test: the web UI and every asset load through the Ingress proxy with no URL escaping the Ingress path, the API answers, \`/mcp\` is blocked, a WebSocket upgrades, and the app is healthy and stops cleanly.
 
-          **If the signature check or integration test fails**, upstream changed its compiled frontend in a way the automatic preloader refresh can't cover. Look at the failure, then update the build-specific block in \`atvloadly/ingress-nginx.conf.template\` (rules whose strings are gone can be removed if the integration test passes without them, for example once upstream uses relative URLs).
+          **If the integration test reports a root-absolute URL**, upstream's frontend has stopped keeping every URL relative to the page (atvloadly v0.9.3+ does, so the Ingress proxy rewrites no URLs). Report it upstream rather than adding a proxy rewrite back; see MAINTAINING.md.
 
           Before merging, consider the upstream release notes for database or config migrations. After merging, Publish builds the images, and Home Assistant offers the update. Check Apple TV pairing and one install after updating.
           EOF

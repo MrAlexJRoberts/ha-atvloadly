@@ -40,6 +40,7 @@ echo "== Static checks"
 check "shellcheck run-haos.sh" shellcheck -s bash "$ADDON/run-haos.sh"
 check "shellcheck healthcheck.sh" shellcheck -s bash "$ADDON/healthcheck.sh"
 check "shellcheck patch-upstream-entrypoint.sh" shellcheck -s sh "$ADDON/patch-upstream-entrypoint.sh"
+check "run-haos.sh clears atvloadly's MCP and listen-address environment overrides" grep -qx 'unset MCP_ENABLED MCP_TOKEN LISTEN_ADDR' "$ADDON/run-haos.sh"
 check "shellcheck repository scripts" bash -c "shellcheck -s bash '$ROOT'/scripts/*.sh '$ROOT'/tests/unit/*.sh '$ROOT'/tests/integration/*.sh"
 check "config.yaml parses" python3 -I -c "import yaml,sys; yaml.safe_load(open(sys.argv[1]))" "$ADDON/config.yaml"
 check "translations parse" python3 -I -c "import yaml,sys; yaml.safe_load(open(sys.argv[1]))" "$ADDON/translations/en.yaml"
@@ -69,7 +70,7 @@ assert set(cfg["arch"]) == {"amd64", "aarch64"}, cfg["arch"]
 PY_OPTS
 
 echo "== Python unit tests"
-check "repo_tool, render-runtime-config and signature check (unittest)" python3 -I "$HERE/test_python.py"
+check "repo_tool, render-runtime-config and checkers (unittest)" python3 -I "$HERE/test_python.py"
 
 echo "== Migration script (stub docker)"
 # The wrapper's own checks, and the hand-off to the helper, with a stand-in for
@@ -136,22 +137,8 @@ scan_down() {
 check "scan: report, SBOM and origin summary from the scanner's output" scan_ok
 check "scan: a scanner failure is reported as an error but does not fail the step" scan_down
 
-echo "== Ingress signature check"
-python3 -I - "$FIXTURES/stub-bundle.js" "$WORK/fakebin" <<'PY'
-import os, sys
-js = open(sys.argv[1], 'rb').read()
-with open(sys.argv[2], 'wb') as f:
-    f.write(os.urandom(4096) + js + os.urandom(4096))
-PY
-check "all signatures present in synthetic binary" python3 -I "$ADDON/ingress-signature-check.py" "$ADDON/ingress-nginx.conf.template" "$WORK/fakebin"
-grep -v '`/apps/' "$FIXTURES/stub-bundle.js" > "$WORK/stub-missing.js"
-python3 -I -c "import sys; open(sys.argv[2],'wb').write(open(sys.argv[1],'rb').read())" "$WORK/stub-missing.js" "$WORK/fakebin-missing"
-check "missing signature fails the check" bash -c "! python3 -I '$ADDON/ingress-signature-check.py' '$ADDON/ingress-nginx.conf.template' '$WORK/fakebin-missing'"
-grep -v 'Build-specific rewrites' "$ADDON/ingress-nginx.conf.template" > "$WORK/no-markers.template"
-check "template without markers fails the check" bash -c "! python3 -I '$ADDON/ingress-signature-check.py' '$WORK/no-markers.template' '$WORK/fakebin'"
-
 echo "== Upstream entrypoint rewrite"
-for variant in upstream-v0.8.9 upstream-v0.9.1; do
+for variant in upstream-v0.8.9 upstream-v0.9.1 upstream-v0.9.3; do
   out="$WORK/entrypoint-$variant.sh"
   if sh "$ADDON/patch-upstream-entrypoint.sh" "$FIXTURES/entrypoint-$variant.sh" "$out" \
      && grep -q '^exec /usr/bin/atvloadly server .* -c /run/atvloadly-secure-config.yaml' "$out" \
@@ -164,6 +151,10 @@ for variant in upstream-v0.8.9 upstream-v0.9.1; do
 done
 printf '#!/bin/sh\n/usr/bin/atvloadly server -p 80 -c /data/other.yaml\n' > "$WORK/ep-other.sh"
 check "entrypoint with another config path fails the build" bash -c "! sh '$ADDON/patch-upstream-entrypoint.sh' '$WORK/ep-other.sh' '$WORK/ep-other.out' 2>/dev/null"
+printf '#!/bin/sh\nexec /usr/bin/atvloadly server -p 80 -c "${CONFIG_FILE:-/data/other.yaml}"\n' > "$WORK/ep-other-env.sh"
+check "entrypoint with another CONFIG_FILE default fails the build" bash -c "! sh '$ADDON/patch-upstream-entrypoint.sh' '$WORK/ep-other-env.sh' '$WORK/ep-other-env.out' 2>/dev/null"
+printf '#!/bin/sh\nexec /usr/bin/atvloadly server -p 80 -c "${CONFIG_FILE:-/data/config.yaml}" --listen-addr 0.0.0.0\n' > "$WORK/ep-listen.sh"
+check "entrypoint that sets its own listen address fails the build" bash -c "! sh '$ADDON/patch-upstream-entrypoint.sh' '$WORK/ep-listen.sh' '$WORK/ep-listen.out' 2>/dev/null"
 printf '#!/bin/sh\n/usr/bin/atvloadly server -c /data/config.yaml\n/usr/bin/atvloadly server -c /data/config.yaml\n' > "$WORK/ep-two.sh"
 check "entrypoint with two server lines fails the build" bash -c "! sh '$ADDON/patch-upstream-entrypoint.sh' '$WORK/ep-two.sh' '$WORK/ep-two.out' 2>/dev/null"
 check "Dockerfile runs the entrypoint patch script" grep -q 'patch-upstream-entrypoint.sh /entrypoint.sh /entrypoint-haos-secure.sh' "$ADDON/Dockerfile"
@@ -217,7 +208,7 @@ check "no all-interfaces fallback for the Ingress listener" \
 echo "== Nginx gateway"
 mkdir -p "$WORK/www/assets"
 cp "$FIXTURES/stub-bundle.js" "$WORK/www/assets/index.js"
-printf '<!doctype html><html><head><script type="module" src="/assets/index.js"></script></head><body></body></html>\n' > "$WORK/www/index.html"
+printf '<!doctype html><html><head><script type="module" src="./assets/index.js"></script></head><body></body></html>\n' > "$WORK/www/index.html"
 printf '{"href":"/","path":"/apps/1/icon"}\n' > "$WORK/www/api.json"
 # Render exactly as run-haos.sh does, listening on loopback for the test.
 sed -e "s/{{BACKEND_PORT}}/5533/g" -e "s/{{INGRESS_LISTEN}}/127.0.0.1:18099/g" \
@@ -234,34 +225,20 @@ sleep 1
 nginx -c "$WORK/nginx.conf" </dev/null >/dev/null 2>"$WORK/nginx.err"
 sleep 0.5
 IP='/api/hassio_ingress/AbC123_tok'
-# The preloader's minified names change with every upstream build; take them
-# from the template, which the stub bundle must match.
-PRE="$(grep -oE '[A-Za-z_$][A-Za-z0-9_$]{0,3}=\{\},[A-Za-z_$][A-Za-z0-9_$]{0,3}="/",[A-Za-z_$][A-Za-z0-9_$]{0,3}=function' "$ADDON/ingress-nginx.conf.template" | head -n 1)"
-grep -qF -- "$PRE" "$FIXTURES/stub-bundle.js" && ok "stub bundle uses the template's preloader ($PRE)" \
-  || bad "stub bundle preloader differs from the template's ($PRE): run repo_tool.py refresh-rewrites"
-JS="$("${C[@]}" -H "X-Ingress-Path: $IP" http://127.0.0.1:18099/assets/index.js)"
-for expect in \
-  "${PRE/=\"\/\",/=\"$IP\/\",}" \
-  '{href:"#/home",class:"btn btn-ghost rounded-btn atv-brand min-w-0"}' \
-  '`/api/hassio_ingress/AbC123_tok/apps/${e.ID}/icon`' \
-  '`/api/hassio_ingress/AbC123_tok/apps/${e.ID}/log`' \
-  '`/api/hassio_ingress/AbC123_tok/apps/${e}/custom-icon`' \
-  'window.location.host}/api/hassio_ingress/AbC123_tok/ws/tools/scan' \
-  'location.host+"/api/hassio_ingress/AbC123_tok/ws/install"' \
-  '`/api/hassio_ingress/AbC123_tok/api/apps/${id}/refresh`' \
-  '"/api/hassio_ingress/AbC123_tok/img/dummy.jpg"'; do
-  if [[ "$JS" == *"$expect"* ]]; then ok "JS rewritten: $expect"; else bad "JS rewrite missing: $expect"; fi
-done
-if [[ "$JS" != *'`/apps/'* && "$JS" != *'{href:"/",class'* ]]; then ok "no root-absolute /apps/ or brand href left"; else bad "root-absolute URL left in JS"; fi
+# atvloadly v0.9.3+ builds every URL relative to the page, so the proxy must
+# pass JavaScript through byte for byte: rewriting "/api/..." here would double
+# the Ingress path for the API client, which resolves it against "./".
+"${C[@]}" -H "X-Ingress-Path: $IP" -o "$WORK/served.js" http://127.0.0.1:18099/assets/index.js
+cmp -s "$WORK/served.js" "$FIXTURES/stub-bundle.js" && ok "JavaScript passes through unchanged" || bad "JavaScript was rewritten"
 HTML="$("${C[@]}" -H "X-Ingress-Path: $IP" http://127.0.0.1:18099/index.html)"
 [[ "$(grep -o 'haos-atv-fluid-layout' <<<"$HTML" | wc -l)" == 1 ]] && ok "layout style injected once into HTML" || bad "layout style injection"
-[[ "$HTML" == *"src=\"$IP/assets/index.js\""* ]] && ok "HTML asset path rewritten" || bad "HTML asset path"
+[[ "$HTML" == *'src="./assets/index.js"'* && "$HTML" != *"$IP"* ]] && ok "HTML asset path left relative" || bad "HTML asset path"
 JSON="$("${C[@]}" -H "X-Ingress-Path: $IP" http://127.0.0.1:18099/api.json)"
 [[ "$JSON" == '{"href":"/","path":"/apps/1/icon"}' ]] && ok "JSON responses untouched" || bad "JSON was rewritten: $JSON"
 check "integration checker passes the stub UI through the proxy" \
   python3 -I "$ROOT/tests/integration/ingress_check.py" --base http://127.0.0.1:18099 --ingress-path "$IP" --skip-api --skip-ws
 printf 'const u="/apps/1/icon";\n' > "$WORK/bad.js"
-check "integration checker flags an unrewritten URL" bash -c "! python3 -I '$ROOT/tests/integration/ingress_check.py' --scan '$WORK/bad.js' --ingress-path '$IP' >/dev/null"
+check "integration checker flags a root-absolute URL" bash -c "! python3 -I '$ROOT/tests/integration/ingress_check.py' --scan '$WORK/bad.js' --ingress-path '$IP' >/dev/null"
 for p in /mcp /MCP /mcp/ /Mcp/x //mcp /m%63p /x/../mcp /mcp?x=1; do
   code="$("${C[@]}" --path-as-is -o /dev/null -w '%{http_code}' -H "X-Ingress-Path: $IP" "http://127.0.0.1:18099$p")"
   [[ "$code" == 404 ]] && ok "MCP blocked: $p" || bad "MCP not blocked: $p -> $code"

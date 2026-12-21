@@ -16,11 +16,6 @@
       and its GHCR images, and print the app slug Home Assistant will use.
   repo_tool.py changelog-section VERSION
       Print the changelog entry for VERSION (used for release notes).
-  repo_tool.py refresh-rewrites --binary PATH [--binary PATH] [--tag vX.Y.Z]
-      Point the Vite preloader rewrite in ingress-nginx.conf.template (and the
-      stub bundle the unit tests use) at the minified names in the given
-      upstream binaries, which change between upstream builds. Fails if a
-      binary has no single preloader match.
   repo_tool.py sync-docs [--check]
       Copy README.md into the setup guide (docs/index.html), which carries it
       for its "copy as Markdown" button. With --check, only fail if the copy
@@ -73,18 +68,6 @@ DOCS_MARKDOWN_RE = re.compile(r'(<textarea id="markdown"[^>]*>)(.*?)(</textarea>
 PACKAGE_MTIME = 1767225600  # 2026-01-01T00:00:00Z, so packages are reproducible
 RELEASE_TAG_RE = re.compile(r'^v(\d+)\.(\d+)\.(\d+)$')
 CHANGELOG_TOP_RE = re.compile(r'^## (\d+)\.(\d+)\.(\d+) ', re.M)
-
-# Vite's module preloader, minified, e.g. Ir={},Mu="/",Ae=function. Its base
-# "/" is joined to assets/... at runtime, so it needs its own rewrite, and the
-# variable names change whenever upstream rebuilds its frontend.
-_NAME = r'[A-Za-z_$][A-Za-z0-9_$]{0,3}'
-PRELOADER_RE = re.compile((_NAME + r'=\{\},' + _NAME + r'="/",' + _NAME + r'=function').encode())
-PRELOADER_RULE_RE = re.compile(
-    r"^(?P<indent>[ \t]*)sub_filter '(?P<match>" + _NAME + r'=\{\},' + _NAME + r'="/",' + _NAME
-    + r"=function)' '[^'\n]*';$", re.M)
-BLOCK_HEADER_RE = re.compile(
-    r'^(?P<pre>[ \t]*# ---- Build-specific rewrites \(atvloadly )v\d+\.\d+\.\d+(?P<post>\) -*)$', re.M)
-
 
 class ToolError(Exception):
     pass
@@ -183,7 +166,7 @@ def bump_upstream(tag, digest, date=None, notes_url=None, root=ROOT):
         f'- Upstream atvloadly {tag} ([release notes]({notes_url})), pinned by digest `{digest[:19]}…`. '
         f'Previously {old_tag}.\n'
         '- Proposed automatically by the upstream workflow. Before publishing, CI builds both architectures, '
-        'checks the Ingress rewrite signatures against the new binary and loads the web UI through the proxy. '
+        'runs the app behind a simulated Supervisor and loads the web UI through the Ingress proxy. '
         'Check Apple TV pairing and an install after updating.\n\n'
     )
     write(config_path, config)
@@ -311,48 +294,6 @@ def changelog_section(version, root=ROOT):
     return m.group(0).strip() + '\n'
 
 
-def refresh_rewrites(binaries, tag=None, root=ROOT):
-    """Update the preloader rewrite from upstream binaries. Returns (old, new)."""
-    if tag is not None and not TAG_RE.match(tag):
-        raise ToolError(f'not a release tag: {tag!r}')
-    found = set()
-    for binary in binaries:
-        hits = sorted({m.decode('ascii') for m in PRELOADER_RE.findall(pathlib.Path(binary).read_bytes())})
-        if len(hits) != 1:
-            raise ToolError(f'{binary}: expected one Vite preloader, found {len(hits)} '
-                            f'({", ".join(hits) or "none"}); update the build-specific rewrites by hand')
-        found.update(hits)
-    if len(found) != 1:
-        raise ToolError(f'the binaries disagree on the Vite preloader: {", ".join(sorted(found))}')
-    new = found.pop()
-    path = root / 'atvloadly' / 'ingress-nginx.conf.template'
-    text = read(path)
-    rules = list(PRELOADER_RULE_RE.finditer(text))
-    if len(rules) != 1:
-        raise ToolError(f'{path}: expected one preloader sub_filter line, found {len(rules)}')
-    rule = rules[0]
-    old = rule.group('match')
-    target = new.replace('="/",', '="$http_x_ingress_path/",', 1)
-    updated = text[:rule.start()] + f"{rule.group('indent')}sub_filter '{new}' '{target}';" + text[rule.end():]
-    if tag is not None:
-        updated, count = BLOCK_HEADER_RE.subn(lambda m: m.group('pre') + tag + m.group('post'), updated)
-        if count != 1:
-            raise ToolError(f'{path}: build-specific block header not found')
-    fixture = root / 'tests' / 'fixtures' / 'stub-bundle.js'
-    fixture_text = None
-    if fixture.exists():
-        fixture_text = read(fixture)
-        stub = sorted(set(PRELOADER_RE.findall(fixture_text.encode())))
-        if len(stub) != 1:
-            raise ToolError(f'{fixture}: expected one Vite preloader, found {len(stub)}')
-        fixture_text = fixture_text.replace(stub[0].decode('ascii'), new)
-    if updated != text:
-        write(path, updated)
-    if fixture_text is not None:
-        write(fixture, fixture_text)
-    return old, new
-
-
 def git(root, *args):
     result = subprocess.run(['git', '-C', str(root), *args], capture_output=True, text=True)
     if result.returncode != 0:
@@ -403,9 +344,6 @@ def main(argv=None):
     r.add_argument('--repo', required=True)
     c = sub.add_parser('changelog-section')
     c.add_argument('version')
-    w = sub.add_parser('refresh-rewrites')
-    w.add_argument('--binary', action='append', required=True)
-    w.add_argument('--tag')
     sub.add_parser('check-release')
     d = sub.add_parser('sync-docs')
     d.add_argument('--check', action='store_true')
@@ -428,9 +366,6 @@ def main(argv=None):
             print(f'url:   {url}\nimage: {image}\nslug:  {slug}')
         elif args.cmd == 'changelog-section':
             sys.stdout.write(changelog_section(args.version))
-        elif args.cmd == 'refresh-rewrites':
-            old, new = refresh_rewrites(args.binary, args.tag)
-            print(f'preloader unchanged ({new})' if old == new else f'preloader {old} -> {new}')
         elif args.cmd == 'check-release':
             print(check_release())
         elif args.cmd == 'sync-docs':
