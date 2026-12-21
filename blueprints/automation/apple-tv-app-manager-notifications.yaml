@@ -1,5 +1,5 @@
 blueprint:
-  name: Apple TV App Manager — Notifications
+  name: Apple TV App Manager - Notifications
   description: >-
     Sends atvloadly's notifications (failed refreshes, app updates and the test
     notification) to your phones and tablets through the Home Assistant
