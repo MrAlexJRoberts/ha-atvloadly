@@ -23,8 +23,14 @@
 #     <slug>.pre-migration-<time> for rollback.
 # The source is never changed. The target's other files are replaced, not
 # merged, so no stale database or WAL file from the target survives. Folders
-# atvloadly rebuilds on every start are not copied. Only one run at a time
-# works on the Supervisor's app data.
+# atvloadly rebuilds on every start are not copied.
+#
+# One run at a time: a single helper process holds a lock on the Supervisor's
+# app data from its first check to the end of the swap (or of a rollback or
+# removal), and any other run is refused meanwhile. The lock only excludes
+# other runs of this script. It cannot stop the Supervisor itself starting
+# an app, for example for a scheduled backup, so keep both apps stopped until
+# the script has finished; it checks once more just before the swap.
 #
 # --rollback <time> puts the pre-migration folder of that run back (the
 # migrated data is kept as <slug>.migrated-<time>), including after a run
@@ -76,11 +82,9 @@ apps_stopped || exit 1
 # The Supervisor's own image is always present and has Python.
 HELPER="$(docker inspect hassio_supervisor --format '{{.Config.Image}}')"
 
-helper() {  # helper <action>
-  docker run --rm -i \
-    -v /mnt/data/supervisor:/sv \
-    -e FROM="$FROM" -e TO="$TO" -e APPLY="$APPLY" -e ACTION="$1" -e STAMP="$STAMP" \
-    --entrypoint python3 "$HELPER" -I - <<'IN_HELPER'
+# The helper's code goes on its command line, so its standard input is free
+# for the one question it asks during --apply (see below).
+HELPER_CODE="$(cat <<'IN_HELPER'
 """Migration helper. Runs as root in the Supervisor image, with the
 Supervisor's data folder at SV_ROOT (default /sv)."""
 import fcntl
@@ -260,7 +264,10 @@ def archive(src, src_slug, out, stamp):
         raise Refused(f'{out} is not a plain directory')
     os.chmod(out, 0o700)
     path = os.path.join(out, f'{src_slug}-{stamp}.tar.gz')
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        raise Refused(f'an archive for the time {stamp} already exists; wait a second and run again')
     skip = {f'{src_slug}/{r}' for r in REBUILT}
 
     def keep(info):
@@ -337,7 +344,13 @@ def remove_old(dst, stamp, show):
     return 0
 
 
-def main(env=os.environ):
+def stdin_answer():
+    """The script's answer to READY-TO-SWAP: one line on standard input.
+    End of input (the script stopped) counts as no."""
+    return sys.stdin.readline().strip()
+
+
+def main(env=os.environ, answer=stdin_answer):
     os.umask(0o077)
     root = env.get('SV_ROOT', '/sv')
     src_slug, dst_slug = env['FROM'], env['TO']
@@ -352,26 +365,40 @@ def main(env=os.environ):
         return '/mnt/data/supervisor' + path[len(root):] if path.startswith(root) else path
 
     src, dst = os.path.join(base, src_slug), os.path.join(base, dst_slug)
+    # Held until this process ends: from the first check to the end of the
+    # swap, so no other run can touch these folders in between.
     held = lock(base)
     try:
         if action == 'rollback':
             return rollback(dst, stamp, show)
         if action == 'remove-old':
             return remove_old(dst, stamp, show)
-        if action == 'swap':
-            return swap(dst, stamp, show)
-        return prepare(src, dst, src_slug, dst_slug, root, base, stamp, apply, show)
+        if action != 'migrate':
+            raise Refused(f'unknown action {action!r}')
+        staging = prepare(src, dst, src_slug, dst_slug, root, base, stamp, apply, show)
+        if staging is None:
+            return 0  # dry run
+        print('READY-TO-SWAP', flush=True)
+        reply = answer()
+        if reply != 'SWAP':
+            shutil.rmtree(staging, ignore_errors=True)
+            print('Stopped before the swap: nothing in the target was changed, and the copy was removed.')
+            return 1
+        return swap(dst, stamp, show)
     finally:
         os.close(held)
 
 
 def prepare(src, dst, src_slug, dst_slug, root, base, stamp, apply, show):
-    """Check, and with --apply archive and copy into the staging folder."""
+    """Check, and with --apply archive and copy into the staging folder.
+    Returns the staging folder, or None after a dry run."""
     staging = f'{dst}.migrating-{stamp}'
     old = f'{dst}.pre-migration-{stamp}'
     out = os.path.join(root, 'share', 'atvloadly-migration')
 
     # Leftovers of an interrupted run are this script's own staging folders.
+    # A run that is still going holds the lock, which this one now has, so
+    # any staging folder here belongs to a run that has stopped.
     for name in sorted(os.listdir(base)):
         if name.startswith(f'{dst_slug}.migrating-'):
             print(f'Removing the staging folder of an interrupted run: {name}')
@@ -383,6 +410,8 @@ def prepare(src, dst, src_slug, dst_slug, root, base, stamp, apply, show):
 
     real_dir(src, 'source data')
     real_dir(dst, 'target data (install the repository app first; it does not need to be started)')
+    if os.path.lexists(old) or os.path.lexists(f'{dst}.migrated-{stamp}'):
+        raise Refused(f'folders kept by a run at the time {stamp} already exist; wait a second and run again')
     if not os.listdir(src):
         raise Refused(f'source data is empty: {src}')
 
@@ -410,7 +439,7 @@ def prepare(src, dst, src_slug, dst_slug, root, base, stamp, apply, show):
                           f'{needed / 1e6:.1f} MB, {free / 1e6:.1f} MB free')
     if not apply:
         print('Dry run: nothing changed. Re-run with --apply to archive, copy and swap.')
-        return 0
+        return None
 
     print(f'Archived:       {show(archive(src, src_slug, out, stamp)).replace("/mnt/data/supervisor/share", "/share")}')
     os.mkdir(staging, 0o700)
@@ -422,12 +451,12 @@ def prepare(src, dst, src_slug, dst_slug, root, base, stamp, apply, show):
         print('Stopped before changing the target: nothing was changed.', file=sys.stderr)
         raise
     print(f'Copied:         {show(staging)} ({len(files)} files, every one checked against the source)')
-    return 0
+    return staging
 
 
 def swap(dst, stamp, show):
-    """Swap the checked copy of that run in, keeping the target's options.json
-    and the old target folder for rollback."""
+    """Swap the checked copy of this run in, keeping the target's options.json
+    and the old target folder for rollback. Called with the lock held."""
     staging, old = f'{dst}.migrating-{stamp}', f'{dst}.pre-migration-{stamp}'
     real_dir(staging, 'checked copy of that run')
     dst_st = real_dir(dst, 'target data')
@@ -472,16 +501,48 @@ if __name__ == '__main__':
     except Refused as err:
         sys.exit(f'Refused: {err}')
 IN_HELPER
+)"
+
+helper() {  # helper: runs the helper with this run's settings
+  docker run --rm -i \
+    -v /mnt/data/supervisor:/sv \
+    -e FROM="$FROM" -e TO="$TO" -e APPLY="$APPLY" -e ACTION="$ACTION" -e STAMP="$STAMP" \
+    --entrypoint python3 "$HELPER" -I -c "$HELPER_CODE"
 }
 
-if [[ "$ACTION" == migrate && "$APPLY" == true ]]; then
-  helper migrate
-  # The copy can take a while: make sure neither app was started meanwhile.
-  if ! apps_stopped; then
-    echo "Nothing in the target was changed. Run the migration again once both apps are stopped." >&2
-    exit 1
-  fi
-  helper swap
-else
-  helper "$ACTION"
+if [[ "$ACTION" != migrate || "$APPLY" != true ]]; then
+  helper < /dev/null
+  exit
 fi
+
+# --apply: the helper archives and copies, prints READY-TO-SWAP and waits,
+# still holding its lock. The copy can take a while, so check here that
+# neither app was started meanwhile, then answer SWAP or ABORT. If this
+# script stops before answering, the helper reads end of input, aborts and
+# removes its copy, and nothing in the target changes.
+PIPES="$(mktemp -d)"
+trap 'rm -rf "$PIPES"' EXIT
+mkfifo "$PIPES/answer" "$PIPES/output"
+helper < "$PIPES/answer" > "$PIPES/output" 2>&1 &
+helper_pid=$!
+exec 7> "$PIPES/answer" 8< "$PIPES/output"
+asked=false
+while IFS= read -r line <&8; do
+  if [[ "$line" == READY-TO-SWAP ]]; then
+    asked=true
+    break
+  fi
+  printf '%s\n' "$line"
+done
+if [[ "$asked" == true ]]; then
+  if apps_stopped; then
+    printf 'SWAP\n' >&7
+  else
+    printf 'ABORT\n' >&7
+    echo "An app was started during the copy. Nothing in the target was changed. Run the migration again once both apps are stopped." >&2
+  fi
+fi
+exec 7>&-
+cat <&8
+exec 8<&-
+wait "$helper_pid"

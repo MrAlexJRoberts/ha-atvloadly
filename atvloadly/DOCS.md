@@ -87,6 +87,7 @@ If you ran this app as a local install (built from `/addons/local`, slug `local_
 What `--apply` does:
 
 - It refuses if either app is running, if another run of the script is working, if there isn't room for the archive and the copy, or if the source holds a symlink pointing outside it or a device file. It skips sockets and the folders atvloadly rebuilds on start.
+- One run holds a lock from its first check until the swap is done, so no other run of the script can change these folders in between. The lock can't stop the Supervisor starting an app, for example for a scheduled backup. So keep both apps stopped, and don't start a backup or an update, until the script has finished.
 - It archives the source to `/share/atvloadly-migration/local_atvloadly-<time>.tar.gz`.
 - It copies the source into a new folder and checks the copy: every file against the source's SHA-256, and the database with SQLite's `quick_check`.
 - It checks again that both apps are still stopped, keeps the target's own configuration, and only then swaps the copy in. The old target folder is kept.

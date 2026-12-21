@@ -535,23 +535,39 @@ class TestMigration(unittest.TestCase):
         self.outside = self.root / 'outside.txt'
         self.outside.write_text('precious')
 
-    def run_helper(self, apply=True, action='migrate', stamp=STAMP):
-        """Run the helper as the script does: --apply runs migrate, then swap."""
-        actions = ['migrate', 'swap'] if action == 'migrate' and apply else [action]
+    def run_helper(self, apply=True, action='migrate', stamp=STAMP, answer='SWAP', source='local_atvloadly'):
+        """Run the helper in this process; at READY-TO-SWAP it gets `answer`."""
+        env = {'SV_ROOT': str(self.root), 'FROM': source, 'TO': 'd37_atvloadly',
+               'APPLY': 'true' if apply else 'false', 'ACTION': action, 'STAMP': stamp}
         out = io.StringIO()
         old_umask = os.umask(0o022)  # the helper must not depend on the caller's umask
         try:
             with redirect_stdout(out), redirect_stderr(out):
-                for step in actions:
-                    env = {'SV_ROOT': str(self.root), 'FROM': 'local_atvloadly', 'TO': 'd37_atvloadly',
-                           'APPLY': 'true' if apply else 'false', 'ACTION': step, 'STAMP': stamp}
-                    code = migrate.main(env)
-                    if code:
-                        break
+                return migrate.main(env, answer=answer if callable(answer) else (lambda: answer))
         finally:
             os.umask(old_umask)
             self.output = out.getvalue()
-        return code
+
+    def start_helper(self, stamp=STAMP, source='local_atvloadly'):
+        """Run the helper as its own process, as the script does, and wait
+        until it has copied and asks READY-TO-SWAP. Returns the process."""
+        import subprocess
+        code = (ROOT / 'scripts' / 'migrate-local-to-repo.sh').read_text()
+        import re
+        helper = self.root / 'helper.py'
+        helper.write_text(re.search(r"<<'IN_HELPER'\n(.*?)\nIN_HELPER\n", code, re.S).group(1))
+        env = {'SV_ROOT': str(self.root), 'FROM': source, 'TO': 'd37_atvloadly', 'APPLY': 'true',
+               'ACTION': 'migrate', 'STAMP': stamp, 'PATH': os.environ.get('PATH', '')}
+        proc = subprocess.Popen([sys.executable, '-I', str(helper)], env=env, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        lines = []
+        for line in proc.stdout:
+            lines.append(line)
+            if line.strip() == 'READY-TO-SWAP':
+                return proc
+        proc.wait()
+        self.fail('the helper ended without asking READY-TO-SWAP:\n' + ''.join(lines))
 
     def snapshot(self, path):
         return {str(p.relative_to(path)): (p.read_bytes() if p.is_file() and not p.is_symlink() else None)
@@ -701,27 +717,87 @@ class TestMigration(unittest.TestCase):
         self.assertIn('copy check failed for settings.json', str(cm.exception))
         self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'stale target wal')
 
-    def test_apply_copies_first_and_swaps_separately(self):
-        # The script checks again that both apps are stopped between the two.
-        env = {'SV_ROOT': str(self.root), 'FROM': 'local_atvloadly', 'TO': 'd37_atvloadly',
-               'APPLY': 'true', 'ACTION': 'migrate', 'STAMP': self.STAMP}
-        with redirect_stdout(io.StringIO()):
-            self.assertEqual(migrate.main(env), 0)
-        self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'stale target wal')
-        staging = self.base / f'd37_atvloadly.migrating-{self.STAMP}'
-        self.assertEqual((staging / 'app.db-wal').read_bytes(), b'source wal')
-        self.assertFalse((staging / 'options.json').exists())
-        with redirect_stdout(io.StringIO()):
-            self.assertEqual(migrate.main({**env, 'ACTION': 'swap'}), 0)
+    def test_apply_asks_before_the_swap(self):
+        # At READY-TO-SWAP the copy is checked and the target still untouched.
+        seen = {}
+
+        def answer():
+            staging = self.base / f'd37_atvloadly.migrating-{self.STAMP}'
+            seen['target'] = (self.dst / 'app.db-wal').read_bytes()
+            seen['staged'] = (staging / 'app.db-wal').read_bytes()
+            seen['options staged'] = (staging / 'options.json').exists()
+            return 'SWAP'
+
+        self.assertEqual(self.run_helper(answer=answer), 0)
+        self.assertEqual(seen, {'target': b'stale target wal', 'staged': b'source wal', 'options staged': False})
+        self.assertIn('READY-TO-SWAP', self.output)
         self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'source wal')
         self.assertEqual((self.dst / 'options.json').read_text(), '{"from": "target"}')
-        with self.assertRaises(migrate.Refused):
-            migrate.main({**env, 'ACTION': 'swap'})
 
-    def test_script_rechecks_the_apps_before_the_swap(self):
+    def test_no_swap_without_a_yes(self):
+        # ABORT, or end of input because the script stopped: nothing changes
+        # in the target, and the copy is removed.
+        for answer in ('ABORT', '', 'swap please'):
+            stamp = '20261217-1015%02d' % len(answer)
+            self.assertEqual(self.run_helper(answer=answer, stamp=stamp), 1, answer)
+            self.assertIn('nothing in the target was changed', self.output)
+            self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'stale target wal')
+            self.assertEqual([p.name for p in self.base.iterdir() if '.migrating-' in p.name or
+                              '.pre-migration-' in p.name], [], answer)
+
+    def test_script_rechecks_the_apps_before_answering(self):
         text = (ROOT / 'scripts' / 'migrate-local-to-repo.sh').read_text()
-        tail = text[text.index('\nIN_HELPER\n}\n'):]
-        self.assertRegex(tail, r'helper migrate\n(.*\n)*.*if ! apps_stopped; then\n(.*\n)*.*helper swap\n')
+        tail = text[text.index('\nIN_HELPER\n)"\n'):]
+        self.assertRegex(tail, r'READY-TO-SWAP(.*\n)*.*if apps_stopped; then\n.*SWAP.*\n.*else\n.*ABORT')
+
+    def test_lock_spans_copy_and_swap(self):
+        # R-01: a second run between the copy and the swap used to delete the
+        # first run's copy and stage its own, so the first run swapped in the
+        # wrong source. Now every other run is refused until the first ends.
+        other = self.base / 'other_atvloadly'
+        other.mkdir()
+        (other / 'settings.json').write_text('{"source": "other"}')
+        first = self.start_helper()
+        staging = self.base / f'd37_atvloadly.migrating-{self.STAMP}'
+        for kwargs in ({'source': 'other_atvloadly'}, {'source': 'other_atvloadly', 'stamp': '20261217-101501'},
+                       {}, {'action': 'rollback'}, {'action': 'remove-old'}, {'apply': False}):
+            with self.assertRaises(migrate.Refused, msg=kwargs) as cm:
+                self.run_helper(**kwargs)
+            self.assertIn('another run', str(cm.exception))
+            self.assertTrue(staging.is_dir(), kwargs)
+        out, _ = first.communicate('SWAP\n', timeout=30)
+        self.assertEqual(first.returncode, 0, out)
+        self.assertEqual((self.dst / 'settings.json').read_text(), '{"source": true}')
+
+    def test_end_of_input_aborts_a_separate_helper(self):
+        first = self.start_helper()
+        out, _ = first.communicate('', timeout=30)
+        self.assertEqual(first.returncode, 1, out)
+        self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'stale target wal')
+        self.assertFalse((self.base / f'd37_atvloadly.migrating-{self.STAMP}').exists())
+
+    def test_a_killed_helper_frees_the_lock(self):
+        # Killed while waiting: the kernel drops the lock, the next run treats
+        # the staging folder as left over and removes it, and the target was
+        # never touched.
+        first = self.start_helper()
+        first.kill()
+        first.wait()
+        self.assertTrue((self.base / f'd37_atvloadly.migrating-{self.STAMP}').is_dir())
+        self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'stale target wal')
+        self.assertEqual(self.run_helper(stamp='20261217-101600'), 0)
+        self.assertIn('Removing the staging folder of an interrupted run', self.output)
+        self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'source wal')
+
+    def test_same_time_twice_is_refused_cleanly(self):
+        # Two runs in the same second: a clear refusal before anything is
+        # copied, not a traceback halfway through.
+        self.assertEqual(self.run_helper(), 0)
+        before = self.snapshot(self.base)
+        with self.assertRaises(migrate.Refused) as cm:
+            self.run_helper()
+        self.assertIn('already exist', str(cm.exception))
+        self.assertEqual(self.snapshot(self.base), before)
 
     def interrupted_swap(self):
         """The state a kill between the two renames of the swap leaves: the
