@@ -25,7 +25,7 @@ LOG="$OUT/scan.log"
 problem() { printf '%s\n' "$*" >> "$ERRORS"; }
 last_lines() { tail -n 3 "$LOG" 2>/dev/null | tr '\n' ' '; }
 
-read -r TAG _ < <(python3 -I "$ROOT/scripts/repo_tool.py" current-upstream) \
+read -r TAG DIGEST < <(python3 -I "$ROOT/scripts/repo_tool.py" current-upstream) \
   || { echo "cannot read the pinned upstream image" >&2; exit 2; }
 # Upstream's source is data here: nothing from it is run. npm audit only
 # reads the lockfile; govulncheck loads the Go packages without building
@@ -56,12 +56,30 @@ else
   problem "could not fetch upstream atvloadly $TAG: $(last_lines)"
 fi
 
-python3 -I "$ROOT/scripts/upstream_source.py" summary --tag "$TAG" --commit "$COMMIT" \
+# Whether the pinned image says which commit it was built from. Upstream
+# images may carry no such label; that is reported, not taken as a match.
+REVISION=''
+if config="$(docker buildx imagetools inspect "ghcr.io/bitxeno/atvloadly@$DIGEST" --format '{{json .Image}}' 2> "$OUT/inspect.err")"; then
+  REVISION="$(python3 -I -c '
+import json, sys
+doc = json.loads(sys.argv[1])
+images = [doc] if "config" in doc else list(doc.values())
+labels = {}
+for image in images:
+    labels.update((image.get("config") or {}).get("Labels") or {})
+print(labels.get("org.opencontainers.image.revision", ""))' "$config" 2>> "$LOG")" \
+    || problem "could not read the pinned image's labels"
+else
+  problem "could not read the pinned image's labels: $(tail -n 2 "$OUT/inspect.err" | tr '\n' ' ')"
+  REVISION='?'
+fi
+
+python3 -I "$ROOT/scripts/upstream_source.py" summary --tag "$TAG" --commit "$COMMIT" --image-revision "$REVISION" \
   --npm "$OUT/npm-audit.json" --npm-prod "$OUT/npm-audit-prod.json" --govulncheck "$OUT/govulncheck.json" \
   --errors "$ERRORS" --markdown "$OUT/upstream-source.md" --counts "$OUT/upstream-source.json" \
   || echo "::error title=Upstream source scan::could not write the summary"
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" && -f "$OUT/upstream-source.md" ]]; then
   cat "$OUT/upstream-source.md" >> "$GITHUB_STEP_SUMMARY"
 fi
-rm -rf "${SRC:?}" "${OUT:?}/bin"
+rm -rf "${SRC:?}" "${OUT:?}/bin" "$OUT/inspect.err"
 exit 0

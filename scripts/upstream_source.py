@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Summarise the dependency scans of the pinned upstream atvloadly source.
 
-  upstream_source.py summary --tag vX.Y.Z [--commit SHA]
+  upstream_source.py summary --tag vX.Y.Z [--commit SHA] [--image-revision SHA]
                              [--npm npm-audit.json] [--npm-prod npm-audit-prod.json]
                              [--govulncheck govulncheck.json] [--errors FILE]
                              --markdown OUT.md --counts OUT.json
@@ -23,8 +23,10 @@ This covers that, from upstream's own source at the pinned tag:
   Standard library advisories are left out: they depend on the Go toolchain
   upstream builds with, and the image scan covers the binary that ships.
 
-The tag is upstream's source; the image is pinned by digest separately, and
-nothing here proves the image was built from exactly this source.
+The tag is upstream's source; the image is pinned by digest separately. If
+the pinned image has an org.opencontainers.image.revision label, it is
+compared with the tag's commit (--image-revision); without one, nothing here
+shows the image was built from exactly this source, and the report says so.
 
 Findings here are upstream's: they are reported, never a reason to fail.
 Problems running a scan (passed in --errors, or unreadable output) are
@@ -95,13 +97,29 @@ def govulncheck_summary(path):
     return sorted(found.values(), key=lambda e: (LEVELS.index(e['level']), e['id']))
 
 
+def provenance(commit, revision):
+    """One line on whether the pinned image was built from the scanned commit."""
+    if not commit:
+        return 'Source commit unknown (the source could not be fetched).'
+    if revision == '?':
+        return f"Scanned source: {commit[:12]}. The pinned image's labels could not be read."
+    if not revision:
+        return (f'Scanned source: {commit[:12]}. The pinned image has no revision label, so it cannot be '
+                'confirmed that the image was built from this commit.')
+    if revision.startswith(commit) or commit.startswith(revision):
+        return f'Scanned source: {commit[:12]}, the commit the pinned image says it was built from.'
+    return (f'Scanned source: {commit[:12]}, but the pinned image says it was built from {revision[:12]}: '
+            'these results may not describe the image.')
+
+
 def summary(args):
     errors = []
     if args.errors and os.path.exists(args.errors):
         with open(args.errors, encoding='utf-8') as f:
             errors = [line.strip() for line in f if line.strip()]
-    out = {'tag': args.tag, 'commit': args.commit or '', 'errors': errors}
-    md = [f'### Upstream source dependencies: atvloadly {args.tag}', '']
+    out = {'tag': args.tag, 'commit': args.commit or '', 'errors': errors,
+           'provenance': provenance(args.commit, args.image_revision)}
+    md = [f'### Upstream source dependencies: atvloadly {args.tag}', '', out['provenance'], '']
     for key, path in (('npm', args.npm), ('npm_prod', args.npm_prod)):
         if not path or not os.path.exists(path):
             continue
@@ -163,6 +181,8 @@ def release_notes(path):
         print(f'### Upstream source dependencies\n\nNot scanned: {err}')
         return 0
     lines = [f"### Upstream source dependencies (atvloadly {data.get('tag', '?')})", '']
+    if data.get('provenance'):
+        lines.append(f"- {data['provenance']}")
     for e in data.get('errors') or []:
         lines.append(f'- Scan problem: {e}')
     if 'npm' in data:
@@ -188,6 +208,7 @@ def main(argv=None):
     s = sub.add_parser('summary')
     s.add_argument('--tag', required=True)
     s.add_argument('--commit')
+    s.add_argument('--image-revision')
     s.add_argument('--npm')
     s.add_argument('--npm-prod')
     s.add_argument('--govulncheck')

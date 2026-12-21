@@ -1279,11 +1279,19 @@ class TestUpstreamSource(unittest.TestCase):
             upstream_source.main(['release-notes', str(self.tmp / 'out.json')])
         self.assertIn('Scan problem: npm audit output unusable', out.getvalue())
 
+    def test_provenance(self):
+        self.assertIn('no revision label', upstream_source.provenance('cc587db0123', ''))
+        self.assertIn('the commit the pinned image says', upstream_source.provenance('cc587db0123', 'cc587db0123'))
+        self.assertIn('may not describe the image', upstream_source.provenance('cc587db0123', 'abcdef01234'))
+        self.assertIn('could not be fetched', upstream_source.provenance('', 'abc'))
+        self.assertIn('labels could not be read', upstream_source.provenance('cc587db0123', '?'))
+
     def test_release_notes(self):
         self.summarise()
         with redirect_stdout(io.StringIO()) as out:
             upstream_source.main(['release-notes', str(self.tmp / 'out.json')])
         notes = out.getvalue()
+        self.assertIn('no revision label', notes)
         self.assertIn('2 high, 1 moderate entries', notes)
         self.assertIn('1 called (GO-2026-0001), 1 imported but not called, 1 required only', notes)
         with redirect_stdout(io.StringIO()) as out:
