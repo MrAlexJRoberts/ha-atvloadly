@@ -33,6 +33,13 @@ ROOT_ABSOLUTE = re.compile(r'(["\'`(])(/' + APP_DIRS + r'/[^"\'`)\s]{0,80})')
 LOCATION_HOST = re.compile(r'location\.host')
 PRELOAD_BASE = re.compile(r'[A-Za-z_$][\w$]*="/",[A-Za-z_$][\w$]*=function')
 ROOT_LINK = re.compile(r'href(?::|=)"/"')
+# atvloadly v0.9.3+ (bitxeno/atvloadly#336) keeps "/api/..." in its axios calls,
+# e.g. l({url:"/api/version"}), and creates the client with baseURL "./", so
+# axios requests "./api/version", relative to the page. Like upstream's own
+# relative-URL test, accept exactly that: an /api/ URL given as an axios url:
+# in a file that also sets the relative base.
+RELATIVE_API_BASE = re.compile(r'baseURL:\s*["\']\./["\']')
+AXIOS_URL_KEY = re.compile(r'\burl:\s*$')
 ASSET_REF = re.compile(r'(?:^|[^\w/.-])((?:\./|/)?(?:[\w.-]+/)*assets/[\w.-]+\.(?:js|css))')
 # The upstream build has well under 100 assets. Reaching this limit fails the
 # check rather than passing with assets left unchecked.
@@ -60,9 +67,19 @@ def find_problems(text, ingress_path, name):
     def context(pos):
         return text[max(0, pos - 40):pos + 60].replace('\n', ' ')
 
+    relative_api = RELATIVE_API_BASE.search(text) is not None
     for m in ROOT_ABSOLUTE.finditer(text):
-        if not m.group(2).startswith(prefix):
-            problems.append(f'{name}: root-absolute URL {m.group(2)!r}: …{context(m.start())}…')
+        axios_url = relative_api and AXIOS_URL_KEY.search(text, max(0, m.start() - 16), m.start())
+        if m.group(2).startswith(prefix):
+            # A proxy rewrite added the Ingress path, but the client still
+            # resolves the URL against "./", so the path would appear twice.
+            if axios_url:
+                problems.append(f'{name}: axios URL {m.group(2)!r} already carries the Ingress path; '
+                                f'with baseURL "./" it is requested with the path doubled: …{context(m.start())}…')
+            continue
+        if axios_url and m.group(2).startswith('/api/'):
+            continue
+        problems.append(f'{name}: root-absolute URL {m.group(2)!r}: …{context(m.start())}…')
     for m in LOCATION_HOST.finditer(text):
         window = text[m.end():m.end() + 80]
         if '/ws/' in window and ingress_path not in window:

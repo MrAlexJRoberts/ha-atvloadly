@@ -295,9 +295,10 @@ if port_in_use 127.0.0.1 "$PORT"; then
 fi
 log "Starting upstream atvloadly on LOOPBACK ONLY 127.0.0.1:$PORT"
 export SERVICE_PORT="$PORT"
-# atvloadly lets MCP_ENABLED/MCP_TOKEN override its config; the runtime config
-# rendered above is the only source of the MCP settings.
-unset MCP_ENABLED MCP_TOKEN
+# atvloadly lets MCP_ENABLED/MCP_TOKEN and LISTEN_ADDR override its config;
+# the runtime config rendered above is the only source of the MCP settings and
+# the (loopback) listen address.
+unset MCP_ENABLED MCP_TOKEN LISTEN_ADDR
 ulimit -c 0
 /entrypoint-haos-secure.sh &
 UPSTREAM_PID=$!
@@ -324,7 +325,8 @@ log 'READY: upstream API, protected proxy and discovery sockets healthy'
 
 # HTTP check of atvloadly itself, which the socket checks cannot see hang:
 # GET /healthcheck every HTTP_INTERVAL seconds, and every HTTP_RETRY seconds
-# while it is failing (atvloadly logs each request). Expired app signatures
+# while it is failing (atvloadly v0.9.3+ leaves these requests out of its
+# access log). Expired app signatures
 # are reported once, never treated as a failure. The result goes to a state
 # file that the Docker health check reads without making a request itself.
 HTTP_INTERVAL=300

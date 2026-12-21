@@ -70,25 +70,11 @@ Apps signed with a [free Apple Account](https://developer.apple.com/help/account
 ## Troubleshooting
 
 <details>
-<summary><strong>Apple ID login fails with <code>Authentication SRP error 503</code></strong></summary>
-
-This is a known problem with the default anisette server, not your account or this app. The server changed the Mac identity it sends, and Apple now refuses logins that use it ([bitxeno/atvloadly#340](https://github.com/bitxeno/atvloadly/issues/340)). A fix is waiting for review upstream in [bitxeno/PlumeImpactor#7](https://github.com/bitxeno/PlumeImpactor/pull/7). This app will be updated once it's released.
-
-</details>
-
-<details>
 <summary><strong>My Apple TV doesn't appear in the device list</strong></summary>
 
 Keep the pairing screen open and check that Home Assistant and the Apple TV are on the same local network. Refresh the list.
 
 If your host has multiple network interfaces, look for `network_interface auto` in the app log. Discovery follows the IPv4 default route. If that picks the wrong network, set [`network_interface`](atvloadly/DOCS.md#options) to the interface on the Apple TV's network.
-
-</details>
-
-<details>
-<summary><strong>The log shows <code>ResolveHostName() failed: Timeout reached</code></strong></summary>
-
-If the next message says `Avahi discovery started`, you can ignore the timeout. It refers to the host's own `.local` name. See [startup log messages](atvloadly/DOCS.md#log-messages-worth-knowing).
 
 </details>
 
@@ -124,7 +110,7 @@ Read the [maintenance guide](MAINTAINING.md) for local test commands and the rel
 | Directory | What's inside |
 | --- | --- |
 | [`atvloadly/`](atvloadly/) | Home Assistant configuration, Nginx Ingress gateway, private Avahi discovery and watchdog |
-| [`tests/unit/`](tests/unit/) | Offline tests for configuration, startup scripts and URL rewrites |
+| [`tests/unit/`](tests/unit/) | Offline tests for configuration, startup scripts and the Ingress proxy |
 | [`tests/integration/`](tests/integration/) | Tests that load the web UI through Ingress with a simulated Supervisor |
 | [`scripts/`](scripts/) | Versioning, upstream image pinning, packaging and data migration |
 | [`.github/workflows/`](.github/workflows/) | CI, vulnerability scans, image publishing and daily upstream update checks |

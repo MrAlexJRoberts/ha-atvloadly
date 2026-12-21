@@ -80,8 +80,8 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # The Dockerfile's signature check fails the build if the pinned upstream
-      # frontend no longer matches the Ingress rewrites.
+      # The Dockerfile's entrypoint check fails the build if the pinned upstream
+      # image no longer runs the server from the loopback runtime config.
       - name: Build
         if: ${{ !inputs.publish }}
         uses: docker/build-push-action@v7
