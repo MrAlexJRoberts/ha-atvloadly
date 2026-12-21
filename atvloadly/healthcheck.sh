@@ -39,30 +39,36 @@ fi
 python3 -I - "$BACKEND_SOCKET" "$INGRESS_HOST" "$MCP_PORT" <<'PY_SOCKETS'
 import socket
 import sys
+import time
 
 backend_socket, ingress_host, mcp_port = sys.argv[1], sys.argv[2], sys.argv[3]
+# One deadline for all of them, inside Docker's 8 s health check timeout
+# (Dockerfile HEALTHCHECK --timeout=8s), leaving time for Python to start.
+DEADLINE = time.monotonic() + 6.0
 failed = []
+
+
+def probe(name, family, address, shown):
+    left = DEADLINE - time.monotonic()
+    if left <= 0.05:
+        failed.append(f'{name} {shown}: not checked, the 6 s limit was used up by the checks before it')
+        return
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as conn:
+            conn.settimeout(min(2.0, left))
+            conn.connect(address)
+    except OSError as err:
+        failed.append(f'{name} {shown}: {err.strerror or err or "timed out"}')
+
 
 # Unix sockets need a working listener, not just a directory entry. Connect
 # without sending anything: routine probes must not pollute logs.
 for name, path in (('D-Bus', '/run/dbus/system_bus_socket'), ('Avahi', '/run/avahi-daemon/socket'),
                    ('atvloadly backend', backend_socket)):
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-            conn.settimeout(2)
-            conn.connect(path)
-    except OSError as err:
-        failed.append(f'{name} socket {path}: {err.strerror or err}')
-
-listeners = [('Ingress proxy', ingress_host, 18099)]
+    probe(f'{name} socket', socket.AF_UNIX, path, path)
+probe('Ingress proxy', socket.AF_INET, (ingress_host, 18099), f'{ingress_host}:18099')
 if mcp_port:
-    listeners.append(('MCP listener', '127.0.0.1', int(mcp_port)))
-for name, host, port in listeners:
-    try:
-        with socket.create_connection((host, port), timeout=2):
-            pass
-    except OSError as err:
-        failed.append(f'{name} {host}:{port}: {err.strerror or err}')
+    probe('MCP listener', socket.AF_INET, ('127.0.0.1', int(mcp_port)), f'127.0.0.1:{mcp_port}')
 
 if failed:
     print('; '.join(failed), file=sys.stderr)

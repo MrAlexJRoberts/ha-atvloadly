@@ -85,13 +85,15 @@ USE_IPV6="$(get_bool avahi_ipv6 true)"
 # The interface carrying the default route of one address family, from the
 # host network namespace's routing table, or nothing. 4 reads /proc/net/route,
 # 6 reads /proc/net/ipv6_route (::/0, skipping lo, which carries the kernel's
-# unreachable default).
+# unreachable default). A missing table (IPv6 disabled, say) is no route, not
+# a failure: under set -e that would stop the script before it tried the
+# other family or said what to do.
 default_route_iface() {  # default_route_iface 4|6 [routing table file]
   if [[ "$1" == 4 ]]; then
-    awk 'NR > 1 && $2 == "00000000" && $8 == "00000000" { print $1; exit }' "${2:-/proc/net/route}" 2>/dev/null
+    awk 'NR > 1 && $2 == "00000000" && $8 == "00000000" { print $1; exit }' "${2:-/proc/net/route}" 2>/dev/null || true
   else
     awk '$1 == "00000000000000000000000000000000" && $2 == "00" && $10 != "lo" { print $10; exit }' \
-      "${2:-/proc/net/ipv6_route}" 2>/dev/null
+      "${2:-/proc/net/ipv6_route}" 2>/dev/null || true
   fi
 }
 IFACE="$(get_str network_interface auto)" || fail 'Invalid interface option'

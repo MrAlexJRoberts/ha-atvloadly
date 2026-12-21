@@ -255,6 +255,15 @@ check "default route: IPv6 ::/0 found, the kernel's lo entry skipped" \
   bash -c "source '$WORK/route.sh'; [[ \"\$(default_route_iface 6 '$WORK/ipv6-route')\" == end0 ]]"
 check "default route: nothing when neither family has one" \
   bash -c "source '$WORK/route.sh'; [[ -z \"\$(default_route_iface 6 '$WORK/ipv6-route-none')\" && -z \"\$(default_route_iface 4 /nonexistent)\" ]]"
+route_under_errexit() {  # the start script's loop, under set -e, with missing tables
+  bash -c "set -Eeuo pipefail; source '$WORK/route.sh'
+    for family in 4 6; do IFACE=\"\$(default_route_iface \$family /nonexistent/\$family)\"; [[ -z \"\$IFACE\" ]] || break; done
+    [[ -z \"\$IFACE\" ]] && echo reached-the-error-message"
+}
+check "default route: a missing table is no route, even under set -e" \
+  bash -c "$(declare -f route_under_errexit); WORK='$WORK' route_under_errexit | grep -qx reached-the-error-message"
+check "default route: IPv6 found when the IPv4 table is missing, under set -e" \
+  bash -c "set -e; source '$WORK/route.sh'; [[ -z \"\$(default_route_iface 4 /nonexistent)\" ]]; [[ \"\$(default_route_iface 6 '$WORK/ipv6-route')\" == end0 ]]"
 check "machine ID is written through mktemp, not a fixed path" \
   bash -c "grep -q 'mktemp /data/.machine-id.XXXXXX' '$ADDON/run-haos.sh' && ! grep -q '> /data/machine-id.new' '$ADDON/run-haos.sh'"
 awk '/^detect_ingress_host\(\) \{/{f=1} f{print} f && /^\}/{exit}' "$ADDON/run-haos.sh" > "$WORK/detect.sh"
@@ -392,6 +401,7 @@ for path in ('/run/avahi-daemon/socket', '/run/dbus/system_bus_socket', '/run/at
 s = socket.socket(); s.bind(('127.0.0.1', 18099)); s.listen(8); socks.append(s)
 time.sleep(30)
 PY
+  LISTENERS=$!
   sleep 0.5
   touch /run/atvloadly-secure-config.yaml
   printf '127.0.0.1\n' > /run/atvloadly-ingress-host
@@ -429,6 +439,56 @@ PY
   record 0 60 'healthy: healthy'
   rm -f /run/atvloadly-ingress-host
   check "healthcheck fails without runtime state" bash -c "! bash '$ADDON/healthcheck.sh'"
+  printf '127.0.0.1\n' > /run/atvloadly-ingress-host
+  # Every listener hangs (backlog full): the check must still end inside
+  # Docker's 8 s timeout, and say which components it could not reach.
+  kill "$LISTENERS" 2>/dev/null; wait "$LISTENERS" 2>/dev/null
+  rm -f /run/avahi-daemon/socket /run/dbus/system_bus_socket /run/atvloadly-backend/atvloadly.sock
+  printf '18793\n' > /run/atvloadly-mcp-port
+  python3 -I - <<'PY' & PIDS+=($!)
+import socket, time
+keep = []
+for family, address in ((socket.AF_UNIX, '/run/avahi-daemon/socket'), (socket.AF_UNIX, '/run/dbus/system_bus_socket'),
+                        (socket.AF_UNIX, '/run/atvloadly-backend/atvloadly.sock'), (socket.AF_INET, ('127.0.0.1', 18099)),
+                        (socket.AF_INET, ('127.0.0.1', 18793))):
+    server = socket.socket(family, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(address); server.listen(0)
+    filler = socket.socket(family, socket.SOCK_STREAM); filler.setblocking(False)
+    try:
+        filler.connect(address)
+    except BlockingIOError:
+        pass
+    keep += [server, filler]
+time.sleep(30)
+PY
+  sleep 0.5
+  hang_check() {
+    local start end out
+    start=$(date +%s%N)
+    out="$(bash "$ADDON/healthcheck.sh" --sockets-only 2>&1)" && return 1
+    end=$(date +%s%N)
+    echo "$out"
+    (( (end - start) / 1000000 < 7000 )) || return 1
+    local name
+    for name in 'D-Bus socket' 'Avahi socket' 'atvloadly backend socket' 'Ingress proxy 127.0.0.1:18099' 'MCP listener 127.0.0.1:18793'; do
+      grep -q "$name" <<<"$out" || { echo "not named: $name"; return 1; }
+    done
+  }
+  check "healthcheck ends within Docker's 8 s timeout when every socket hangs, naming each" hang_check
+  # The same probes with a 1 s budget: the TCP probe that hangs uses it up,
+  # and the one after it is reported as not checked rather than run late.
+  awk "/<<'PY_SOCKETS'/{f=1; next} /^PY_SOCKETS\$/{f=0} f" "$ADDON/healthcheck.sh" | sed 's/time.monotonic() + 6.0/time.monotonic() + 1.0/' > "$WORK/probe.py"
+  deadline_check() {
+    local out start end
+    grep -q 'time.monotonic() + 1.0' "$WORK/probe.py" || return 1
+    start=$(date +%s%N)
+    out="$(python3 -I "$WORK/probe.py" /run/atvloadly-backend/atvloadly.sock 127.0.0.1 18793 2>&1)" && return 1
+    end=$(date +%s%N)
+    (( (end - start) / 1000000 < 2000 )) && grep -q 'MCP listener 127.0.0.1:18793: not checked' <<<"$out"
+  }
+  check "healthcheck: a probe past the shared deadline is reported, not run late" deadline_check
+  rm -f /run/atvloadly-mcp-port
 fi
 
 echo
