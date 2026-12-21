@@ -158,11 +158,33 @@ jobs:
             echo "ref=atv-ci:$ARCH" >> "$GITHUB_OUTPUT"
           fi
 
+      # Headless Chromium for the integration test's browser check, which
+      # loads the web UI through a stand-in for the Supervisor's Ingress proxy.
+      - name: Browser for the integration test
+        if: env.NATIVE == 'true'
+        env:
+          PLAYWRIGHT_VERSION: 1.63.0
+        run: |
+          python3 -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/pip" install --quiet "playwright==$PLAYWRIGHT_VERSION"
+          "$RUNNER_TEMP/browser/bin/python" -m playwright install --with-deps chromium
+
       - name: Integration test
         if: env.NATIVE == 'true'
         env:
           REF: ${{ steps.ref.outputs.ref }}
+          BROWSER_PYTHON: ${{ runner.temp }}/browser/bin/python
+          BROWSER_SCREENSHOTS: ${{ runner.temp }}/browser-screenshots
         run: bash tests/integration/run-integration.sh "$REF"
+
+      - name: Keep the browser screenshots
+        if: always() && env.NATIVE == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-${{ inputs.arch }}
+          path: ${{ runner.temp }}/browser-screenshots/
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: Integration test (not run under QEMU)
         if: env.NATIVE != 'true'

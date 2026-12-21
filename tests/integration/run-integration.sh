@@ -22,6 +22,11 @@
 # same data turns MCP on with a token and checks that only /mcp is reachable,
 # on 127.0.0.1:5533, that it needs the token, and that it stays off the
 # Ingress path.
+#
+# With BROWSER_PYTHON set to a Python that has Playwright (and optionally
+# BROWSER_EXECUTABLE to a Chromium binary, BROWSER_SCREENSHOTS to a folder),
+# it also loads the web UI in headless Chromium through a stand-in for the
+# Supervisor's Ingress proxy (browser_check.py). Without it, that is skipped.
 set -euo pipefail
 
 IMAGE="${1:?usage: run-integration.sh <image>}"
@@ -33,6 +38,7 @@ INGRESS_PATH=/api/hassio_ingress/CItoken
 MCP_TOKEN=ci-token-0123456789abcdef
 SOCK=/run/atvloadly-backend/atvloadly.sock
 DATA="$(mktemp -d)"
+SV_CONF="$(mktemp)"
 FAILED=0
 
 log() { printf '\n== %s\n' "$*"; }
@@ -47,7 +53,8 @@ cleanup() {
     log "App log (last 200 lines)"
     docker logs --tail 200 "$APP" 2>&1 || true
   fi
-  docker rm -f "$APP" "$APP-nobridge" "$APP-neighbour" >/dev/null 2>&1 || true
+  docker rm -f "$APP" "$APP-nobridge" "$APP-neighbour" "$APP-supervisor" >/dev/null 2>&1 || true
+  rm -f "$SV_CONF"
   docker network rm "$NET" >/dev/null 2>&1 || true
   # The app runs as root and locks down /data, so hand it back before removing.
   docker run --rm -v "$DATA:/data" --entrypoint chown "$IMAGE" -R "$(id -u):$(id -g)" /data >/dev/null 2>&1 || true
@@ -262,6 +269,57 @@ sys.exit(1)
   pass "backend port 5533 is not reachable from the network"
 else
   fail "backend port 5533 is reachable from the network"
+fi
+
+log "Web UI in a browser, at an Ingress path"
+if [[ -n "${BROWSER_PYTHON:-}" ]]; then
+  # The Supervisor serves an app's Ingress at /api/hassio_ingress/<token>/,
+  # strips that path, adds X-Ingress-Path and connects from 172.30.32.2. This
+  # stand-in, Nginx from the app image itself, does the same for that one path
+  # and answers 404 for anything else.
+  cat > "$SV_CONF" <<NGINX
+user www-data;
+worker_processes 1;
+pid /tmp/sv.pid;
+error_log /dev/stderr warn;
+events { worker_connections 256; }
+http {
+    access_log off;
+    client_body_temp_path /tmp/sv-body;
+    proxy_temp_path /tmp/sv-proxy;
+    map \$http_upgrade \$sv_connection { default upgrade; '' close; }
+    server {
+        listen 8099;
+        client_max_body_size 64m;
+        location $INGRESS_PATH/ {
+            proxy_pass http://$APP_IP:18099/;
+            proxy_http_version 1.1;
+            proxy_set_header X-Ingress-Path $INGRESS_PATH;
+            proxy_set_header Upgrade \$http_upgrade;
+            proxy_set_header Connection \$sv_connection;
+            proxy_request_buffering off;
+            proxy_buffering off;
+        }
+        location / { return 404; }
+    }
+}
+NGINX
+  chmod 0644 "$SV_CONF"
+  docker run -d --name "$APP-supervisor" --network "$NET" --ip 172.30.32.2 -v "$SV_CONF:/etc/sv.conf:ro" \
+    --entrypoint nginx "$IMAGE" -c /etc/sv.conf -g 'daemon off;' >/dev/null
+  for _ in $(seq 1 50); do (exec 3<>/dev/tcp/172.30.32.2/8099) 2>/dev/null && break; sleep 0.2; done
+  browser_args=(--url "http://172.30.32.2:8099$INGRESS_PATH/")
+  [[ -z "${BROWSER_EXECUTABLE:-}" ]] || browser_args+=(--executable "$BROWSER_EXECUTABLE")
+  [[ -z "${BROWSER_SCREENSHOTS:-}" ]] || browser_args+=(--screenshots "$BROWSER_SCREENSHOTS")
+  if "$BROWSER_PYTHON" -I "$HERE/browser_check.py" "${browser_args[@]}"; then
+    pass "web UI in a browser at the Ingress path"
+  else
+    fail "web UI in a browser at the Ingress path"
+    docker logs --tail 20 "$APP-supervisor" 2>&1 || true
+  fi
+  docker rm -f "$APP-supervisor" >/dev/null
+else
+  echo "SKIP  browser check (set BROWSER_PYTHON to a Python with Playwright)"
 fi
 
 log "Health"
