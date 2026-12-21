@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.6 — 2026-12-21
+
+- Upstream atvloadly v0.9.3 ([release notes](https://github.com/bitxeno/atvloadly/releases/tag/v0.9.3)), pinned by digest `sha256:a701e91b9b36…`. Previously v0.9.2.
+- Proposed automatically by the upstream workflow. Before publishing, CI builds both architectures, checks the Ingress rewrite signatures against the new binary and loads the web UI through the proxy. Check Apple TV pairing and an install after updating.
+
 ## 0.6.5 — 2026-12-19
 
 - Upstream atvloadly v0.9.2 ([release notes](https://github.com/bitxeno/atvloadly/releases/tag/v0.9.2)), pinned by digest `sha256:086e395a79c4…`. Previously v0.9.1.
