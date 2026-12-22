@@ -153,6 +153,43 @@
     },
     {
       "ids": [
+        "GHSA-rwwr-mcmf-whxp"
+      ],
+      "package": "plist",
+      "source": "npm-prod",
+      "severity": "high",
+      "versions": [
+        "5.0.0"
+      ],
+      "upstream": "v0.9.3",
+      "upstream_digest": "sha256:a701e91b9b36f9d66ed5af1a35c944f7e3640b751a49e91a213113788ae6314e",
+      "release": "0.7.1",
+      "wrapper_controls": [],
+      "present": "yes",
+      "present_evidence": "atvloadly v0.9.3's lockfile pins plist 5.0.0 as a direct production dependency, and the web UI built from that lockfile has its binary parser in assets/utils.*.js (its error messages, such as \"Invalid binary plist: bad magic\").",
+      "reachable": "yes",
+      "reachable_evidence": "When someone picks an IPA on the install page, onFileChange in src/page/install/index.vue unzips it in the browser and passes each Payload/*.app/Info.plist to parseBundleIdFromPlist in src/utils/utils.js, which calls plist's parse. An Info.plist starting with bplist goes to parseBinary, and in 5.0.0 that resolves every reference again each time it is met, with no limit.",
+      "attacker_access": "They have to get the person using the web UI to pick an IPA they made. Picking it is enough; it doesn't have to be installed. Nothing on the network reaches this parser.",
+      "impact": "The browser tab of the person who picked the file hangs or runs out of memory, and closing it ends that. The advisory lists only an effect on availability. The parser doesn't run on the server: atvloadly is Go and reads property lists with a different library, howett.net/plist, which this advisory isn't about.",
+      "compensating_controls": [],
+      "upstream_fix": "plist 5.0.1 or later. atvloadly's package.json allows ^5.0.0, so a lockfile update is enough.",
+      "upstream_refs": [],
+      "uncertainty": "Read from the 5.0.0 source and a build of v0.9.3's frontend from its own lockfile; not tried with a crafted file in a browser. The check that the parser is in the shipped binary runs in CI and the daily scan, not here.",
+      "status": "affected",
+      "evidence": [
+        "npm audit of v0.9.3's lockfile on 2026-12-22: plist below 5.0.1, high",
+        "node_modules/plist/dist/parse-binary.js at 5.0.0: parseObject calls itself for every array and dictionary reference and keeps no results"
+      ],
+      "bundle_check": {
+        "present": [
+          "Invalid binary plist: bad magic"
+        ]
+      },
+      "reviewed": "2026-12-22",
+      "review_by": "2027-03-22"
+    },
+    {
+      "ids": [
         "GHSA-6mj3-qw4j-hgrw",
         "GHSA-g53g-w8rj-fmg7",
         "GHSA-w2rr-34g9-rvrj",
@@ -176,7 +213,7 @@
       "release": "0.7.0",
       "wrapper_controls": [],
       "present": "no",
-      "present_evidence": "In the lockfile as a dependency of the plist package (0.9.10), but not in the built web UI: atvloadly's own utils.*.js parses property lists with the browser's built-in DOMParser (new DOMParser().parseFromString(..., \"text/xml\")), and the bundle has none of xmldom's code (no ParseError, InvalidCharacterError or MIME_TYPE).",
+      "present_evidence": "In the lockfile as a dependency of the plist package (0.9.10), but not in the built web UI: utils.*.js has plist's browser build, which parses XML property lists with the browser's built-in DOMParser (new DOMParser().parseFromString(..., \"text/xml\")), and the bundle has none of xmldom's code (no ParseError, InvalidCharacterError or MIME_TYPE).",
       "reachable": "no",
       "reachable_evidence": "Not in the bundle, so nothing can call it.",
       "attacker_access": "Not applicable while it isn't shipped.",
@@ -184,7 +221,7 @@
       "compensating_controls": [],
       "upstream_fix": "@xmldom/xmldom 0.9.12 or later; a lockfile update in atvloadly would clear the report.",
       "upstream_refs": [],
-      "uncertainty": "Checked against a build of v0.9.3's frontend from its own lockfile, not against the copy embedded in the shipped binary. A future upstream change that imports plist's parser in the browser would ship it. The bundle strings were chosen from the package at this version and checked absent from a local build of the v0.9.3 frontend; the check of the shipped binary runs in CI and the daily scan, not here.",
+      "uncertainty": "Checked against a build of v0.9.3's frontend from its own lockfile, not against the copy embedded in the shipped binary. plist's Node.js build does use xmldom, so a plist release whose browser build did too would ship it. The bundle strings were chosen from the package at this version and checked absent from a local build of the v0.9.3 frontend; the check of the shipped binary runs in CI and the daily scan, not here.",
       "status": "not-affected",
       "evidence": [
         "grep of the web UI built from v0.9.3's lockfile: no xmldom code, and plists parsed with the browser's DOMParser in utils.*.js",
