@@ -2579,6 +2579,22 @@ class TestWorkflowSecurity(unittest.TestCase):
                      '--source-ref refs/heads/main', '--source-digest "$GITHUB_SHA"', '--deny-self-hosted-runners'):
             self.assertIn(flag, script)
         self.assertLess(script.index('gh attestation verify'), script.index('imagetools create'))
+        # An image an earlier run already tagged is verified too, against the
+        # commit in its own revision label, from 0.7.1 on.
+        existing = script[script.index('if [[ "$current" != missing ]]'):script.index('built="BUILT_')]
+        self.assertIn('--source-digest "$rev"', existing)
+        self.assertIn('if [[ "$attested" == yes ]]', existing)
+        self.assertIn('expects-attestation "$VERSION"', script)
+        release = '\n'.join(st.get('run', '') for st in w['jobs']['release']['steps'])
+        self.assertIn('not creating the release', release)
+
+    def test_which_versions_must_be_attested(self):
+        self.assertFalse(repo_tool.expects_attestation('0.7.0'))
+        self.assertFalse(repo_tool.expects_attestation('0.6.9'))
+        self.assertTrue(repo_tool.expects_attestation('0.7.1'))
+        self.assertTrue(repo_tool.expects_attestation('1.0.0'))
+        with self.assertRaises(repo_tool.ToolError):
+            repo_tool.expects_attestation('v0.7.1')
 
     def ci_checks(self):
         """The check names CI reports, as a required status check names them."""

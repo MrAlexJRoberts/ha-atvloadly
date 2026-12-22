@@ -135,6 +135,19 @@ def current_upstream(root=ROOT, ref=None):
     return matches[0]
 
 
+# The first version whose images were built by build.yml and attested. Every
+# image of this version or later must have a build provenance attestation that
+# verifies; earlier ones were built before attestations existed and have none.
+FIRST_ATTESTED = (0, 7, 1)
+
+
+def expects_attestation(version):
+    m = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)', version)
+    if not m:
+        raise ToolError(f'not a version: {version!r}')
+    return tuple(int(x) for x in m.groups()) >= FIRST_ATTESTED
+
+
 def app_version(root=ROOT):
     matches = VERSION_LINE_RE.findall(read(root / 'atvloadly' / 'config.yaml'))
     if len(matches) != 1:
@@ -575,6 +588,8 @@ def main(argv=None):
     d.add_argument('--check', action='store_true')
     k = sub.add_parser('package-local')
     k.add_argument('out_dir', nargs='?', default=str(ROOT / 'dist'))
+    ea = sub.add_parser('expects-attestation', help='print yes if images of VERSION must be attested, no if not')
+    ea.add_argument('version')
     i = sub.add_parser('image-state')
     i.add_argument('ref')
     ri = sub.add_parser('release-images')
@@ -598,6 +613,8 @@ def main(argv=None):
     try:
         if args.cmd == 'current-upstream':
             print(*current_upstream(ref=args.ref))
+        elif args.cmd == 'expects-attestation':
+            print('yes' if expects_attestation(args.version) else 'no')
         elif args.cmd == 'version':
             print('%d.%d.%d' % app_version())
         elif args.cmd == 'bump-upstream':

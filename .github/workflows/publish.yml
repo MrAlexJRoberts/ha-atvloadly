@@ -252,6 +252,11 @@ jobs:
           set -euo pipefail
           field() { awk -v k="$1:" '$1 == k { print $2; exit }'; }
           declare -A target
+          # From 0.7.1 every image must have provenance that verifies, the
+          # ones an earlier run already tagged included. Earlier versions were
+          # built before attestations and have none: said, not checked.
+          attested="$(python3 -I scripts/repo_tool.py expects-attestation "$VERSION")"
+          [[ "$attested" == yes || "$attested" == no ]] || { echo "::error::cannot tell whether $VERSION is attested"; exit 1; }
           # Check both candidates before tagging either, so a problem with one
           # architecture cannot leave the other published on its own.
           for arch in amd64 aarch64; do
@@ -273,7 +278,23 @@ jobs:
             current="$(python3 -I scripts/repo_tool.py image-state "$image:$VERSION")"
             if [[ "$current" != missing ]]; then
               [[ "$current" == "$digest" ]] || { echo "::error::$image:$VERSION is $current, but this run tested $digest"; exit 1; }
-              echo "::notice::$image:$VERSION already exists and is the image this run tested ($current)."
+              if [[ "$attested" == yes ]]; then
+                # Built by an earlier run, maybe from an earlier commit of this
+                # version: its own revision label says which, and the
+                # attestation must say the same. It is never attested again.
+                rev="$(docker buildx imagetools inspect "$image@$digest" --format '{{json .Image}}' \
+                  | jq -r '.config.Labels["org.opencontainers.image.revision"] // ""')"
+                [[ "$rev" =~ ^[0-9a-f]{40}$ ]] \
+                  || { echo "::error::$image:$VERSION names no full commit in its revision label, so its provenance can't be checked"; exit 1; }
+                gh attestation verify "oci://$image@$digest" --repo "$GITHUB_REPOSITORY" \
+                  --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build.yml" \
+                  --source-ref refs/heads/main --source-digest "$rev" \
+                  --deny-self-hosted-runners > /dev/null \
+                  || { echo "::error::$image:$VERSION already exists, but its build provenance does not verify for $rev; not releasing it"; exit 1; }
+                echo "Already published, provenance verified: \`$image@$digest\` (build.yml, $rev)" >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo "::notice::$image:$VERSION already exists; $VERSION was built before images were attested, so there is no provenance to verify."
+              fi
               continue
             fi
             # A candidate built by this run must carry the provenance this
@@ -359,13 +380,19 @@ jobs:
           # repository's build.yml. An image built before attestations were
           # added (0.7.0 and earlier) has none, and the notes say so.
           provenance=('### Build provenance' '')
+          attested="$(python3 -I scripts/repo_tool.py expects-attestation "$VERSION")"
           for arch in amd64 aarch64; do
             image="${IMAGE_TEMPLATE//\{arch\}/$arch}"
             if gh attestation verify "oci://$image:$VERSION" --repo "$GITHUB_REPOSITORY" \
-                 --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build.yml" > /dev/null 2>&1; then
+                 --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build.yml" \
+                 --source-ref refs/heads/main --deny-self-hosted-runners > /dev/null 2>&1; then
               provenance+=("- $arch: attested by \`build.yml\` in this repository.")
+            elif [[ "$attested" == yes ]]; then
+              # Promote verified it moments ago; failing now means something changed.
+              echo "::error::the build provenance of $image:$VERSION does not verify; not creating the release"
+              exit 1
             else
-              provenance+=("- $arch: no build provenance attestation that verifies.")
+              provenance+=("- $arch: built before images were attested, so there is no attestation.")
             fi
           done
           provenance+=('' 'To check an image yourself, with the GitHub CLI:' '' '```' \
