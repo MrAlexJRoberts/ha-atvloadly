@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.1 — 2026-12-22
+
+Security hardening. Nothing to change in your configuration; pairing records, Apple account sessions and signing identities carry over.
+
+- The image now installs Ubuntu's latest security updates for every OS package when it's built, including those inherited from upstream's image, so a fix Ubuntu has released no longer waits for upstream to rebuild. Upstream's own builds of usbmuxd2 and libimobiledevice are kept exactly as upstream shipped them.
+- The Ingress proxy refuses a request whose path contains an encoded percent sign (`%25`), so a double-encoded path can't reach atvloadly as a different path from the one the proxy checked (GO-2026-4950 in atvloadly's web framework). atvloadly's web UI doesn't send such paths (the only value v0.9.3's frontend encodes into a path is a hex log id), and a `%` in a query string still works.
+- On every start, the Apple account sessions file, the pairing record folders and the files in them are made readable by root only, alongside the signing keys and database the app already restricted. A restore or migration that loosened them is put right.
+- Each image is now built once by a dedicated workflow that signs a build provenance attestation for it, and is only released after that attestation is checked. You can check it yourself: see [Verifying an image](https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/SECURITY.md#verifying-an-image). Home Assistant doesn't check it for you. 0.7.0 and earlier have no attestations.
+- The latest release is rescanned every day for newly published vulnerabilities, and an issue is opened when a rebuild would fix something or a finding needs looking at. The release notes now say which inherited findings Ubuntu has fixed.
+- Check Apple TV pairing, an install and a refresh after updating.
+
 ## 0.7.0 — 2026-12-21
 
 Security and reliability fixes from an independent audit. Your configuration, pairing records, Apple account sessions and signing identities carry over; nothing to change unless you used atvloadly's API directly (see the first point).

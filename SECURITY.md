@@ -27,9 +27,45 @@ Known, documented limits are not vulnerabilities in themselves, though new ways 
 
 ## What each release includes
 
-Each architecture's image is scanned with Trivy before it is released. The release on GitHub carries a CycloneDX SBOM and the full scan report for each architecture, the digest of each image, and a summary of the findings, split into those inherited from the upstream image and those added by this app. A critical or high finding that this app's own layers add, and that has a fix available, blocks the release, and so does a scan that didn't complete or whose report doesn't match the image. Findings inherited from upstream are reported, and passed on to upstream.
+Each architecture's image is built once, by `.github/workflows/build.yml` on `main`, without any build cache. It is the only job that pushes an image (publishing then only adds the version tag to the tested digest), and it signs a build provenance attestation for the exact digest it pushed: which repository, workflow, commit and runner built it. The attestation is a Sigstore bundle signed with a short-lived certificate from GitHub's OIDC identity, recorded in Sigstore's public transparency log, and stored next to the image in GitHub's registry. The image is then tested and scanned by digest, and its version tag is only created after its attestation has been verified against that workflow, `main` and the commit being released. A published version tag is never moved or rebuilt.
+
+Each architecture's image is scanned with Trivy before it is released. The release on GitHub carries a CycloneDX SBOM and the full scan report for each architecture, the digest of each image, whether each image's attestation verifies, and a summary of the findings, split into those inherited from the upstream image and those added by this app. A critical or high finding in a package this app adds, with a fix available, blocks the release, and so does a scan that didn't complete or whose report doesn't match the image. Findings inherited from upstream are reported, and passed on to upstream.
 
 The image scan can't see the web frontend's npm packages, which end up bundled into JavaScript. So each release also reports `npm audit` of upstream's frontend lockfile and `govulncheck` of upstream's Go code, at the pinned tag. Those are upstream's to fix and don't block a release.
+
+## Verifying an image
+
+With the [GitHub CLI](https://cli.github.com/) (these are the options of gh 2.89):
+
+```sh
+gh attestation verify oci://ghcr.io/mralexjroberts/atvloadly-haos-amd64:0.7.1 \
+  --repo MrAlexJRoberts/ha-atvloadly \
+  --signer-workflow MrAlexJRoberts/ha-atvloadly/.github/workflows/build.yml \
+  --source-ref refs/heads/main \
+  --deny-self-hosted-runners
+```
+
+Use `atvloadly-haos-aarch64` for a Raspberry Pi or other 64-bit Arm machine, and the version you have installed. Version tags are never moved, so the tag is the image Home Assistant installed for that version; to check by digest instead, use the one in the release notes, as `oci://ghcr.io/mralexjroberts/atvloadly-haos-amd64@sha256:…`. A pass means that image was built by this repository's build workflow from a commit on `main`, and the output names the commit.
+
+Versions up to and including 0.7.0 were built before attestations were added and have none. They won't get any, because an attestation made now would vouch for a build nobody watched.
+
+Home Assistant doesn't check attestations itself: the Supervisor pulls the version tag without verifying signatures or provenance. Verifying is something you can do, not something that happens when the app installs or updates.
+
+## Daily vulnerability checks
+
+New vulnerabilities are found in packages long after they ship. Every day the `Security scan` workflow scans the images of the latest release again, by the digests that release published, along with upstream's source at that release's pinned version. It compares the results with the reports attached to the release and opens or updates an issue labelled `security-scan` for:
+
+- a critical or high finding in an OS package that now has a fix in Ubuntu's updates. A rebuild picks the fix up, whether the package came from upstream's image or from this app, so this calls for a new app version with no other change;
+- a critical or high finding inherited from upstream, or a high npm or called Go advisory in upstream's code, that has no assessment yet (see below);
+- a scan that failed or didn't complete. A scan that didn't run is never reported as a clean one.
+
+An issue is closed when its condition is gone, and runs don't open duplicates. These issues only cover vulnerabilities that are already public. Report anything else privately, as above.
+
+## Inherited vulnerabilities
+
+Most findings are inherited from upstream's image and code, and are upstream's to fix. They don't block a release, because blocking would only hold back this app's own fixes. Each one that matters gets a written assessment in `.github/inherited-assessments.json`: whether the vulnerable code is in the image or the web bundle, whether it is reachable, what an attacker would need and could do, what limits it here, whether upstream has a fix, and what is still uncertain. A finding is only marked as not affecting this app with evidence that the code isn't there or can't be reached, and only marked as mitigated with the control and the evidence that it works. Anything not yet established stays `unknown`. CI checks that every record follows these rules.
+
+Some of what ships isn't covered by any scan result: `plumesign` (a Rust binary in which Trivy finds no dependency list), the anisette libraries taken from the Apple Music APK and Apple's developer disk images. The usbmuxd2 and libimobiledevice packages are bitxeno's own builds; Ubuntu's advisories are about Ubuntu's builds, so a finding or the lack of one says little about these.
 
 ## Supported versions
 

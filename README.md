@@ -143,8 +143,8 @@ Read the [maintenance guide](MAINTAINING.md) for local test commands and the rel
 | [`tests/integration/`](tests/integration/) | Tests that load the web UI through Ingress with a simulated Supervisor |
 | [`blueprints/`](blueprints/) | The notifications blueprint for Home Assistant |
 | [`tests/blueprint/`](tests/blueprint/) | Tests of the blueprint in a real Home Assistant, and of the setup guide's notification tools |
-| [`scripts/`](scripts/) | Versioning, upstream image pinning, packaging and data migration |
-| [`.github/workflows/`](.github/workflows/) | CI, vulnerability scans, image publishing and daily upstream update checks |
+| [`scripts/`](scripts/) | Versioning, upstream image pinning, packaging, data migration, scan reports and the daily security check |
+| [`.github/workflows/`](.github/workflows/) | CI, security lint, vulnerability scans, attested image publishing, and daily upstream and security checks |
 
 </details>
 
