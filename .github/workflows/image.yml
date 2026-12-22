@@ -1,17 +1,18 @@
 name: Image
 
-# Builds the app image for one architecture, runs the integration test on it,
-# scans it with Trivy and applies the release gate. Called by CI and by
-# Publish.
+# Runs the integration test on one architecture's image, scans it with Trivy
+# and applies the release gate. Called by CI and by Publish.
 #
-# With publish: false (CI) the image stays on the runner. With publish: true
-# (Publish) it is built once and pushed as a candidate, <image>:sha-<commit>,
-# a tag Home Assistant never offers; the integration test and the scan then
-# run on that exact digest, which Publish promotes to the version tag only
-# after both architectures pass. With published set to a digest (Publish,
-# when this architecture's version tag already exists) nothing is built: the
-# test and the scan run on that published digest, so a re-run's release
-# assets describe exactly the image Home Assistant installs.
+# With publish: false (CI) the image is built here and stays on the runner.
+# With publish: true (Publish) nothing is built here: the test and the scan run
+# on the digest given, pulled from the registry. That's the candidate
+# build.yml pushed and attested, which Publish promotes to the version tag
+# only after both architectures pass, or, when this architecture's version
+# tag already exists, the published digest, so a re-run's release assets
+# describe exactly the image Home Assistant installs.
+#
+# This job only reads: it installs test tools and runs the image, so it gets
+# no token that can write packages or sign.
 
 on:
   workflow_call:
@@ -32,8 +33,8 @@ on:
         description: Image name with {arch}, from config.yaml (publish only)
         type: string
         default: ''
-      published:
-        description: Digest the version tag already points at; test and scan it instead of building (publish only)
+      digest:
+        description: The image to test and scan (publish only)
         type: string
         default: ''
     outputs:
@@ -49,16 +50,21 @@ jobs:
     # ubuntu-24.04-arm, free for public repositories). The integration test
     # runs wherever the image is native; publishing requires it.
     runs-on: ${{ inputs.arch == 'aarch64' && vars.ARM64_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+      packages: read
     outputs:
       digest: ${{ steps.ref.outputs.digest }}
     env:
       ARCH: ${{ inputs.arch }}
       PLATFORM: ${{ inputs.platform }}
       PUBLISH: ${{ inputs.publish }}
-      PUBLISHED: ${{ inputs.published }}
+      DIGEST: ${{ inputs.digest }}
       NATIVE: ${{ inputs.arch == 'amd64' || vars.ARM64_RUNNER != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Version and image name
         id: meta
@@ -78,7 +84,7 @@ jobs:
           exit 1
 
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        if: env.NATIVE != 'true'
+        if: env.NATIVE != 'true' && !inputs.publish
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -91,7 +97,8 @@ jobs:
 
       # The Dockerfile's entrypoint check fails the build if the pinned upstream
       # image no longer takes its config from CONFIG_FILE, or sets anything
-      # that could override the private socket.
+      # that could override the private socket. No layer cache, as in
+      # build.yml, so CI tests the packages a release would get.
       - name: Build
         if: ${{ !inputs.publish }}
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -102,6 +109,7 @@ jobs:
           load: true
           provenance: false
           sbom: false
+          no-cache: true
           tags: atv-ci:${{ inputs.arch }}
           build-args: |
             BUILD_VERSION=${{ steps.meta.outputs.version }}
@@ -109,43 +117,13 @@ jobs:
             SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
             BUILD_REVISION=${{ github.sha }}
             BUILD_DATE=${{ steps.meta.outputs.created }}
-          cache-from: type=gha,scope=${{ inputs.arch }}
-          cache-to: type=gha,mode=max,scope=${{ inputs.arch }}
-
-      - name: Build and push the candidate
-        id: push
-        if: inputs.publish && inputs.published == ''
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: atvloadly
-          platforms: ${{ inputs.platform }}
-          push: true
-          # Plain single-platform manifests: what the Supervisor pulls. The
-          # SBOM is published with the release instead (see the scan below).
-          provenance: false
-          sbom: false
-          tags: ${{ steps.meta.outputs.image }}:sha-${{ github.sha }}
-          build-args: |
-            BUILD_VERSION=${{ steps.meta.outputs.version }}
-            BUILD_ARCH=${{ inputs.arch }}
-            SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
-            BUILD_REVISION=${{ github.sha }}
-            BUILD_DATE=${{ steps.meta.outputs.created }}
-          cache-from: type=gha,scope=${{ inputs.arch }}
-          cache-to: type=gha,mode=max,scope=${{ inputs.arch }}
 
       - name: Image under test
         id: ref
         env:
           IMAGE: ${{ steps.meta.outputs.image }}
-          DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           if [[ "$PUBLISH" == true ]]; then
-            what=Candidate
-            if [[ -n "$PUBLISHED" ]]; then
-              DIGEST="$PUBLISHED"
-              what='Already published'
-            fi
             [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for the image to test"; exit 1; }
             # Test what the registry holds, by digest, not the builder's copy.
             docker pull "$IMAGE@$DIGEST"
@@ -153,7 +131,7 @@ jobs:
               echo "ref=$IMAGE@$DIGEST"
               echo "digest=$DIGEST"
             } >> "$GITHUB_OUTPUT"
-            echo "$what for $ARCH: \`$IMAGE@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "Testing $ARCH: \`$IMAGE@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "ref=atv-ci:$ARCH" >> "$GITHUB_OUTPUT"
           fi
@@ -169,10 +147,27 @@ jobs:
           "$RUNNER_TEMP/browser/bin/pip" install --quiet "playwright==$PLAYWRIGHT_VERSION"
           "$RUNNER_TEMP/browser/bin/python" -m playwright install --with-deps chromium
 
+      # The update test starts the latest release first, on data of its own,
+      # then this image on that data.
+      - name: The previous release, for the update test
+        id: previous
+        if: env.NATIVE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$(gh release view --json tagName --jq .tagName 2>/dev/null || true)"
+          [[ -n "$tag" ]] || { echo "::notice::No release yet, so no update test."; exit 0; }
+          template="$(python3 -I -c 'import yaml; print(yaml.safe_load(open("atvloadly/config.yaml"))["image"])')"
+          ref="${template//\{arch\}/$ARCH}:${tag#v}"
+          state="$(python3 -I scripts/repo_tool.py image-state "$ref")" || { echo "::warning::Could not look up $ref, so no update test."; exit 0; }
+          [[ "$state" != missing ]] || { echo "::notice::$ref is not published, so no update test."; exit 0; }
+          echo "image=${ref%:*}@$state" >> "$GITHUB_OUTPUT"
+
       - name: Integration test
         if: env.NATIVE == 'true'
         env:
           REF: ${{ steps.ref.outputs.ref }}
+          PREVIOUS_IMAGE: ${{ steps.previous.outputs.image }}
           BROWSER_PYTHON: ${{ runner.temp }}/browser/bin/python
           BROWSER_SCREENSHOTS: ${{ runner.temp }}/browser-screenshots
         run: bash tests/integration/run-integration.sh "$REF"

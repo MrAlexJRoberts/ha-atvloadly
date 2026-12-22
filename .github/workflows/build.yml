@@ -1,0 +1,120 @@
+name: Build
+
+# Builds and pushes one architecture's candidate image, <image>:sha-<commit>,
+# a tag Home Assistant never offers, and attests its build provenance. Called
+# by Publish only.
+#
+# This is the only job that can write packages or get an OIDC token for
+# signing, so it runs nothing but the build and the attestation. The tests and
+# the scan, which install tools and run the image, happen afterwards in
+# image.yml, with read-only rights.
+#
+# The build doesn't use a layer cache: the Dockerfile installs Ubuntu's
+# current security updates, and a cached layer would keep old packages.
+
+on:
+  workflow_call:
+    inputs:
+      arch:
+        description: amd64 or aarch64
+        type: string
+        required: true
+      platform:
+        description: linux/amd64 or linux/arm64
+        type: string
+        required: true
+      image:
+        description: Image name with {arch}, from config.yaml
+        type: string
+        required: true
+    outputs:
+      digest:
+        description: The digest pushed and attested
+        value: ${{ jobs.build.outputs.digest }}
+
+jobs:
+  build:
+    name: Build, push and attest
+    # A native arm64 runner (ARM64_RUNNER) builds aarch64 faster; otherwise
+    # it builds under QEMU. Either way the image is tested afterwards on a
+    # native runner, which Publish requires.
+    runs-on: ${{ inputs.arch == 'aarch64' && vars.ARM64_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    env:
+      ARCH: ${{ inputs.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Version and image name
+        id: meta
+        env:
+          IMAGE_TEMPLATE: ${{ inputs.image }}
+        run: |
+          {
+            echo "version=$(python3 -I scripts/repo_tool.py version)"
+            echo "created=$(git log -1 --format=%cI)"
+            echo "image=${IMAGE_TEMPLATE//\{arch\}/$ARCH}"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        if: inputs.arch == 'aarch64' && vars.ARM64_RUNNER == ''
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The Dockerfile's entrypoint check fails the build if the pinned upstream
+      # image no longer takes its config from CONFIG_FILE, or sets anything
+      # that could override the private socket.
+      - name: Build and push the candidate
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: atvloadly
+          platforms: ${{ inputs.platform }}
+          push: true
+          no-cache: true
+          # Plain single-platform manifests: what the Supervisor pulls. The
+          # provenance is attested below, outside the image's manifest, and
+          # the SBOM is published with the release.
+          provenance: false
+          sbom: false
+          tags: ${{ steps.meta.outputs.image }}:sha-${{ github.sha }}
+          build-args: |
+            BUILD_VERSION=${{ steps.meta.outputs.version }}
+            BUILD_ARCH=${{ inputs.arch }}
+            SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
+            BUILD_REVISION=${{ github.sha }}
+            BUILD_DATE=${{ steps.meta.outputs.created }}
+
+      # SLSA build provenance for exactly the digest just pushed, signed with a
+      # short-lived Sigstore certificate for this workflow. It's stored with
+      # GitHub's attestations and next to the image in GHCR, as a separate
+      # artifact: the image manifest itself doesn't change. Storage records
+      # need an organisation-owned repository, so they're off.
+      - name: Attest the build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Summary
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          echo "Candidate for $ARCH, built and attested: \`$IMAGE@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"

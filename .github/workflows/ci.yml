@@ -34,6 +34,9 @@ jobs:
   amd64:
     name: Image (amd64)
     needs: unit
+    permissions:
+      contents: read
+      packages: read
     uses: ./.github/workflows/image.yml
     with:
       arch: amd64
@@ -42,6 +45,9 @@ jobs:
   aarch64:
     name: Image (aarch64)
     needs: unit
+    permissions:
+      contents: read
+      packages: read
     uses: ./.github/workflows/image.yml
     with:
       arch: aarch64
