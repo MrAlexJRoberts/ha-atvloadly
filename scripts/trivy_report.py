@@ -358,9 +358,11 @@ def summary(args):
         out['findings'] = found
         out['upgraded_packages'] = upgraded_count(args.sbom, upstream_packages)
         # What the release gate looks at: fixable critical/high findings that
-        # this app's layers add (or whose origin is unknown).
+        # this app's layers add (or whose origin is unknown). A fix that's
+        # only in Ubuntu Pro isn't one this build can install, so it doesn't
+        # count; the daily scan tracks the finding like any other unfixed one.
         out['gated'] = [f for f in found if f['origin'] in GATED_ORIGINS
-                        and f['severity'] in GATED_SEVERITIES and f['fixed']]
+                        and f['severity'] in GATED_SEVERITIES and f['fixed'] and f['fix_source'] != 'esm']
         version = (report.get('Trivy') or {}).get('Version', 'unknown')
         md += [f"Trivy {version}, scanned {report.get('CreatedAt', '')[:19].replace('T', ' ')} UTC. "
                "A fixable critical or high finding that this app adds, or brings in by updating an upstream "

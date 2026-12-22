@@ -1415,6 +1415,24 @@ class TestTrivyReport(unittest.TestCase):
         self.assertTrue(ssl and all(f['origin'] == 'upstream' and f['upgraded'] for f in ssl), ssl)
         self.assertNotIn('libssl3', [g['pkg'] for g in data['gated']])
 
+    def test_only_our_findings_with_a_fix_the_build_can_install_block(self):
+        cases = {  # (layer, fixed version) -> blocks
+            ('sha256:app1', '1.2-0ubuntu1'): 1,
+            ('sha256:app1', ''): 0,                          # no fix yet
+            ('sha256:app1', '1.2-0ubuntu1+esm1'): 0,         # only in Ubuntu Pro
+            ('sha256:app1', '1.2-0ubuntu1+esm1, 1.2-0ubuntu2'): 1,
+            ('sha256:base1', '1.2-0ubuntu1'): 0,             # inherited
+            ('sha256:base1', ''): 0,
+        }
+        for (layer, fixed), blocks in cases.items():
+            report = json.loads(json.dumps(TRIVY_REPORT))
+            report['Results'][0]['Vulnerabilities'] = [trivy_vuln('CVE-2026-0030', 'jq', '1.1', 'CRITICAL', layer, fixed)]
+            (self.tmp / 'one.json').write_text(json.dumps(report))
+            data, _ = self.summarise(report='one.json')
+            self.assertTrue(data['complete'], data['errors'])
+            with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                self.assertEqual(trivy_report.main(['gate', str(self.tmp / 'scan.json')]), blocks, (layer, fixed))
+
     def test_release_notes_keep_upgrade_findings_apart_from_inherited_ones(self):
         report = self.upgraded()
         others = [v for v in report['Results'][0]['Vulnerabilities'] if v['PkgName'] != 'libssl3']
