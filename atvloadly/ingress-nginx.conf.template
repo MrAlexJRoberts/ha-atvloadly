@@ -31,11 +31,13 @@ http {
         allow 172.30.32.2;
         deny all;
         # Nginx decodes the path once to match locations, but passes the
-        # original on, so a double-encoded path ("%256d" is "%6d", which is
-        # "m") would be matched as one route here and decoded again by
-        # atvloadly into another (fasthttp GO-2026-4950 is such a case). No
-        # route of atvloadly's needs an encoded percent sign in its path, so
-        # refuse them all.
+        # original on, so if anything behind it decoded a path a second time,
+        # a double-encoded path ("%256d" is "%6d", which is "m") would be
+        # matched as one route here and read as another there. No route of
+        # atvloadly's needs an encoded percent sign in its path, so refuse
+        # them all. This is general hardening: it isn't a fix for fasthttp's
+        # GO-2026-4950, which is about file paths atvloadly chooses itself
+        # (see .github/inherited-assessments.json).
         if ($request_uri ~ "^[^?]*%25") { return 400; }
         # Upstream always serves MCP on /mcp and /mcp/* (Fiber routing is
         # case-insensitive). Deny it even for authenticated Ingress sessions.
