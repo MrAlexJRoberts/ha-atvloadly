@@ -84,6 +84,77 @@ PY_OPTS
 echo "== Python unit tests"
 check "repo_tool, render-runtime-config and checkers (unittest)" python3 -I "$HERE/test_python.py"
 
+echo "== OS package upgrade at build time (stub apt and dpkg)"
+check "shellcheck upgrade-os-packages.sh" shellcheck -s sh "$ADDON/upgrade-os-packages.sh"
+# Stand-ins for dpkg-query, apt-get, apt-cache and apt-mark over a few files:
+#   installed  status<TAB>name<TAB>version, what dpkg knows
+#   archive    name<TAB>version, what the apt sources offer
+#   held       names apt-mark has held
+# apt-get upgrade moves each installed package that isn't held to the
+# archive's last version for it; IGNORE_HOLDS=1 makes it ignore holds, the
+# way a broken hold would.
+mkdir -p "$WORK/upg/bin" "$WORK/upg/lists"
+cat > "$WORK/upg/bin/dpkg-query" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$3" == *Status-Abbrev* ]]; then
+  awk -F '\t' '{ printf "%s \t%s\t%s\n", $1, $2, $3 }' "$UPG/installed"
+else
+  awk -F '\t' -v p="$4" '$2 == p && $1 == "ii" { printf "%s", $3; found = 1 } END { exit !found }' "$UPG/installed"
+fi
+STUB
+cat > "$WORK/upg/bin/apt-cache" <<'STUB'
+#!/usr/bin/env bash
+awk -F '\t' -v p="$2" '$1 == p { printf " %s | %s | http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\n", $1, $2 }' "$UPG/archive"
+STUB
+cat > "$WORK/upg/bin/apt-mark" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+  hold) shift; printf '%s\n' "$@" >> "$UPG/held" ;;
+  unhold) shift; : > "$UPG/held" ;;
+esac
+STUB
+cat > "$WORK/upg/bin/apt-get" <<'STUB'
+#!/usr/bin/env bash
+args=" $* "
+if [[ "$args" == *" upgrade "* ]]; then
+  while IFS=$'\t' read -r st name ver; do
+    newest="$(awk -F '\t' -v p="$name" '$1 == p { v = $2 } END { print v }' "$UPG/archive")"
+    held=false
+    grep -qxF "$name" "$UPG/held" && [[ "${IGNORE_HOLDS:-}" != 1 ]] && held=true
+    if [[ "$st" == ii && -n "$newest" && "$held" == false ]]; then
+      ver="$newest"
+    fi
+    printf '%s\t%s\t%s\n' "$st" "$name" "$ver"
+  done < "$UPG/installed" > "$UPG/installed.new"
+  mv "$UPG/installed.new" "$UPG/installed"
+fi
+exit 0
+STUB
+chmod +x "$WORK/upg/bin/"*
+upg_setup() {
+  rm -rf "$WORK/upg/state" "$WORK/upg/held"; : > "$WORK/upg/held"
+  printf 'ii\tlibc6\t2.35-0ubuntu3.8\nii\tdpkg\t1.21.1ubuntu2.6\nii\tlibusb\t1.0.26-1\nii\tusbmuxd2\t1.0.0-1\nrc\told-pkg\t1.0\n' > "$WORK/upg/installed"
+  # libusb is upstream's own build; the archive offering a newer libusb must not replace it.
+  printf 'libc6\t2.35-0ubuntu3.8\nlibc6\t2.35-0ubuntu3.9\ndpkg\t1.21.1ubuntu2.6\ndpkg\t1.21.1ubuntu2.7\nlibusb\t1.0.27-1\n' > "$WORK/upg/archive"
+  touch "$WORK/upg/lists/partial"
+}
+upg() { PATH="$WORK/upg/bin:$PATH" UPG="$WORK/upg" APT_LISTS="$WORK/upg/lists" sh "$ADDON/upgrade-os-packages.sh" "$WORK/upg/state" nginx jq; }
+upg_ok() {
+  upg_setup
+  upg > "$WORK/upg/out" 2>&1 || return 1
+  # The list is of the packages before the upgrade, installed ones only.
+  [[ "$(cat "$WORK/upg/state/upstream-packages.tsv")" == $'dpkg\t1.21.1ubuntu2.6\nlibc6\t2.35-0ubuntu3.8\nlibusb\t1.0.26-1\nusbmuxd2\t1.0.0-1' ]] || return 1
+  [[ "$(cat "$WORK/upg/state/held-packages.txt")" == $'libusb\nusbmuxd2' ]] || return 1
+  grep -q $'libc6\t2.35-0ubuntu3.9' "$WORK/upg/installed" && grep -q $'dpkg\t1.21.1ubuntu2.7' "$WORK/upg/installed" \
+    && grep -q $'libusb\t1.0.26-1' "$WORK/upg/installed" && [[ ! -e "$WORK/upg/lists/partial" ]] && [[ ! -s "$WORK/upg/held" ]]
+}
+upg_hold_broken() {
+  upg_setup
+  ! IGNORE_HOLDS=1 upg > "$WORK/upg/out" 2>&1 && grep -q "upstream's own build of libusb changed from 1.0.26-1 to 1.0.27-1" "$WORK/upg/out"
+}
+check "upgrade: Ubuntu packages are updated, upstream's own builds are held and the old list is kept" upg_ok
+check "upgrade: the build fails if one of upstream's own builds changes anyway" upg_hold_broken
+
 echo "== Migration script (stub docker)"
 # The wrapper's own checks, and the hand-off to the helper, with a stand-in for
 # docker that runs the helper locally against a throwaway Supervisor folder.

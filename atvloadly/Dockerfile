@@ -14,9 +14,13 @@ ARG BUILD_REVISION=""
 ARG BUILD_DATE=""
 
 ENV DEBIAN_FRONTEND=noninteractive SERVICE_PORT=5533 ATV_HAOS_VERSION=${BUILD_VERSION}
-RUN apt-get update \
- && apt-get install -y --no-install-recommends avahi-daemon dbus jq tini mawk nginx python3-yaml curl avahi-utils \
- && rm -rf /var/lib/apt/lists/*
+# Ubuntu's current updates for upstream's packages (its own builds of the
+# device libraries are kept as they are), then this app's packages. The list
+# of upstream's packages from before the upgrade stays in the image for the
+# vulnerability scan.
+COPY upgrade-os-packages.sh /usr/local/share/atvloadly/upgrade-os-packages.sh
+RUN sh /usr/local/share/atvloadly/upgrade-os-packages.sh /usr/local/share/atvloadly \
+      avahi-daemon dbus jq tini mawk nginx python3-yaml curl avahi-utils
 
 COPY run-haos.sh /run-haos.sh
 COPY healthcheck.sh /usr/local/bin/atv-healthcheck

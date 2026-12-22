@@ -7,6 +7,9 @@
 #
 # Usage: scripts/scan-upstream-source.sh <out-dir>
 #
+# Scans the upstream tag pinned in atvloadly/Dockerfile or, with UPSTREAM_REF
+# set to a git ref (a release tag), the one pinned there.
+#
 # Needs git, npm, Go (at least the version in upstream's go.mod) and python3;
 # installs govulncheck into <out-dir>/bin. Writes to <out-dir>:
 #   npm-audit.json, npm-audit-prod.json   npm's reports (all; without dev)
@@ -29,7 +32,9 @@ LOG="$OUT/scan.log"
 problem() { printf '%s\n' "$*" >> "$ERRORS"; }
 last_lines() { tail -n 3 "$LOG" 2>/dev/null | tr '\n' ' '; }
 
-read -r TAG DIGEST < <(python3 -I "$ROOT/scripts/repo_tool.py" current-upstream) \
+pin_args=()
+[[ -z "${UPSTREAM_REF:-}" ]] || pin_args=(--ref "$UPSTREAM_REF")
+read -r TAG DIGEST < <(python3 -I "$ROOT/scripts/repo_tool.py" current-upstream "${pin_args[@]}") \
   || { echo "cannot read the pinned upstream image" >&2; exit 2; }
 # Upstream's source is data here: nothing from it is run. npm audit only
 # reads the lockfile; govulncheck loads the Go packages without building

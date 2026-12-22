@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Maintenance tool for this Home Assistant app repository.
 
-  repo_tool.py current-upstream
+  repo_tool.py current-upstream [--ref GIT_REF]
       Print the pinned upstream image as "<tag> <digest>".
   repo_tool.py bump-upstream --tag vX.Y.Z --digest sha256:<64 hex> [--date YYYY-MM-DD] [--notes-url URL]
       Pin a new upstream release: update the Dockerfile FROM line, bump the
@@ -122,8 +122,14 @@ def write(path, text):
         raise
 
 
-def current_upstream(root=ROOT):
-    matches = FROM_RE.findall(read(root / 'atvloadly' / 'Dockerfile'))
+def current_upstream(root=ROOT, ref=None):
+    """The pinned upstream (tag, digest), from the Dockerfile in the working
+    tree or, given a git ref, as of that ref."""
+    if ref:
+        text = git(root, 'show', f'{ref}:atvloadly/Dockerfile')
+    else:
+        text = read(root / 'atvloadly' / 'Dockerfile')
+    matches = FROM_RE.findall(text)
     if len(matches) != 1:
         raise ToolError(f'expected one pinned "FROM {UPSTREAM_IMAGE}:<tag>@<digest>" line, found {len(matches)}')
     return matches[0]
@@ -549,7 +555,8 @@ def plan_ci(head, runs):
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Maintain the app repository.')
     sub = parser.add_subparsers(dest='cmd', required=True)
-    sub.add_parser('current-upstream')
+    cu = sub.add_parser('current-upstream')
+    cu.add_argument('--ref', help='a git ref (for example a release tag) to read the pin from')
     sub.add_parser('version')
     b = sub.add_parser('bump-upstream')
     b.add_argument('--tag', required=True)
@@ -590,7 +597,7 @@ def main(argv=None):
 
     try:
         if args.cmd == 'current-upstream':
-            print(*current_upstream())
+            print(*current_upstream(ref=args.ref))
         elif args.cmd == 'version':
             print('%d.%d.%d' % app_version())
         elif args.cmd == 'bump-upstream':

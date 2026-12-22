@@ -3,6 +3,7 @@
 
   trivy_report.py summary --report vulnerabilities.json --sbom sbom.cdx.json
                           --upstream-config upstream-image.json
+                          [--upstream-packages upstream-packages.tsv]
                           --platform linux/amd64 --arch amd64 --image REF --upstream-tag vX.Y.Z
                           [--errors FILE] --markdown OUT.md --counts OUT.json
   trivy_report.py release-notes COUNTS.json [COUNTS.json ...]
@@ -12,11 +13,25 @@ summary splits the findings by where the vulnerable package came from. Trivy
 records the image layer it found each package in; a layer that belongs to the
 pinned upstream image (its config, as printed by `docker buildx imagetools
 inspect <image> --format '{{json .Image}}'`) means the finding is inherited
-from upstream, and any other layer was added by this app's Dockerfile. It
-writes a Markdown summary for the CI run and a counts file for the release
-notes, and prints GitHub Actions annotations. summary itself never fails on
-findings. Scanner errors (passed in --errors, one per line) are reported as
-errors.
+from upstream, and any other layer was added by this app's Dockerfile.
+
+The app's build also installs Ubuntu's updates for upstream's own packages,
+and Trivy puts an updated package in the layer that updated it. So when the
+image lists upstream's packages from before the update
+(--upstream-packages, name<TAB>version per line, written by
+upgrade-os-packages.sh), an OS package is inherited if upstream had it, under
+any version, and added by this app otherwise. Language packages (for example
+the Go modules in upstream's binary) are still placed by layer. Without the
+list (images from before this change), OS packages are placed by layer too.
+
+Each finding also says whether a fix for an OS package comes from Ubuntu's
+ordinary updates, which this app's next build picks up, or only from Ubuntu
+Pro (ESM), which it can't install.
+
+It writes a Markdown summary for the CI run and a counts file for the release
+notes and the daily scan (counts, the gated findings and every finding), and
+prints GitHub Actions annotations. summary itself never fails on findings.
+Scanner errors (passed in --errors, one per line) are reported as errors.
 
 A report only counts as a scan if it is complete: Trivy's schema version 2
 for a container image, of exactly the image given (--image) and its
@@ -43,12 +58,15 @@ import argparse
 import datetime
 import json
 import os
+import re
 import sys
 
 SEVERITIES = ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'UNKNOWN')
 GATED_SEVERITIES = ('CRITICAL', 'HIGH')
 GATED_ORIGINS = ('app', 'unknown')
 SCHEMA = 1
+PACKAGE_NAME = re.compile(r'[a-z0-9][a-z0-9+.-]*')
+ESM_VERSION = re.compile(r'[+~]esm\d')
 TRIVY_ARCH = {'amd64': 'amd64', 'aarch64': 'arm64'}
 EXCEPTION_KEYS = {'id', 'package', 'expires', 'reason', 'target', 'arch'}
 ORIGINS = {
@@ -129,33 +147,90 @@ def sbom_problems(path, image):
     return []
 
 
-def findings(report, layers):
+def load_upstream_packages(path):
+    """upstream-packages.tsv as {name: version}, None if there's no such file,
+    or raise ValueError if it isn't a package list."""
+    if not path or not os.path.exists(path):
+        return None
+    packages = {}
+    with open(path, encoding='utf-8') as f:
+        for n, line in enumerate(f, 1):
+            parts = line.rstrip('\n').split('\t')
+            if len(parts) != 2 or not PACKAGE_NAME.fullmatch(parts[0]) or not parts[1]:
+                raise ValueError(f'{path} line {n} is not "name<TAB>version": {line[:80]!r}')
+            packages[parts[0]] = parts[1]
+    if not packages:
+        raise ValueError(f'{path} lists no packages')
+    return packages
+
+
+def fix_source(fixed):
+    """Where an OS package's fix comes from: '' (none), 'esm' (Ubuntu Pro only)
+    or 'ubuntu'. Trivy lists the fixed versions of each advisory, comma
+    separated; any one that isn't an ESM build will do."""
+    versions = [v.strip() for v in fixed.split(',') if v.strip()]
+    if not versions:
+        return ''
+    return 'ubuntu' if any(not ESM_VERSION.search(v) for v in versions) else 'esm'
+
+
+def findings(report, layers, upstream_packages=None):
     """One entry per vulnerability, package and version, with its origin."""
     found = {}
     for result in report.get('Results') or []:
+        os_pkgs = result.get('Class') == 'os-pkgs'
         # OS package targets name the image; language targets are file paths.
-        target = '' if result.get('Class') == 'os-pkgs' else result.get('Target', '')
+        target = '' if os_pkgs else result.get('Target', '')
         for vuln in result.get('Vulnerabilities') or []:
             key = (vuln.get('VulnerabilityID'), vuln.get('PkgName'), vuln.get('InstalledVersion'), target)
             if key in found:
                 continue
+            pkg = vuln.get('PkgName', '?')
+            installed = vuln.get('InstalledVersion', '')
             diff_id = (vuln.get('Layer') or {}).get('DiffID')
-            if not layers or not diff_id:
+            upgraded = False
+            if os_pkgs and upstream_packages is not None:
+                origin = 'upstream' if pkg in upstream_packages else 'app'
+                upgraded = pkg in upstream_packages and installed != upstream_packages[pkg]
+            elif not layers or not diff_id:
                 origin = 'unknown'
             else:
                 origin = 'upstream' if diff_id in layers else 'app'
             severity = (vuln.get('Severity') or 'UNKNOWN').upper()
+            fixed = vuln.get('FixedVersion') or ''
             found[key] = {
                 'id': vuln.get('VulnerabilityID', '?'),
-                'pkg': vuln.get('PkgName', '?'),
+                'pkg': pkg,
                 'target': target,
-                'package': vuln.get('PkgName', '?') + (f' ({target})' if target else ''),
-                'installed': vuln.get('InstalledVersion', ''),
-                'fixed': vuln.get('FixedVersion') or '',
+                'package': pkg + (f' ({target})' if target else ''),
+                'installed': installed,
+                'fixed': fixed,
                 'severity': severity if severity in SEVERITIES else 'UNKNOWN',
                 'origin': origin,
+                'class': 'os' if os_pkgs else 'lang',
+                'upgraded': upgraded,
+                'fix_source': fix_source(fixed) if os_pkgs else ('upstream' if fixed else ''),
             }
     return sorted(found.values(), key=lambda f: (SEVERITIES.index(f['severity']), f['id'], f['package']))
+
+
+def upgraded_count(sbom_path, upstream_packages):
+    """How many of upstream's Ubuntu packages this build changed, from the
+    SBOM's deb components, or None if that can't be told."""
+    if upstream_packages is None:
+        return None
+    try:
+        with open(sbom_path, encoding='utf-8') as f:
+            bom = json.load(f)
+    except (OSError, ValueError):
+        return None
+    changed = set()
+    for c in bom.get('components') or [] if isinstance(bom, dict) else []:
+        if isinstance(c, dict) and str(c.get('purl', '')).startswith('pkg:deb/'):
+            name, version = c.get('name'), c.get('version')
+            if name in upstream_packages and version and version != upstream_packages[name]:
+                changed.add(name)
+    return len(changed)
 
 
 def count(found):
@@ -184,6 +259,12 @@ def summary(args):
         with open(args.errors, encoding='utf-8') as f:
             errors = [line.strip() for line in f if line.strip()]
     out = {'schema': SCHEMA, 'arch': args.arch, 'image': args.image, 'errors': errors, 'complete': False}
+    try:
+        upstream_packages = load_upstream_packages(args.upstream_packages)
+    except (OSError, ValueError) as err:
+        upstream_packages = None
+        errors.append(f"upstream's package list is unusable: {err}")
+    out['classification'] = 'packages' if upstream_packages is not None else 'layers'
     md = [f'### Vulnerability scan: {args.arch}', '', f'`{args.image}`', '']
     try:
         with open(args.report, encoding='utf-8') as f:
@@ -217,8 +298,10 @@ def summary(args):
     if errors:
         md.append('')
     if report is not None:
-        found = findings(report, set(layers))
+        found = findings(report, set(layers), upstream_packages)
         counts = out['counts'] = count(found)
+        out['findings'] = found
+        out['upgraded_packages'] = upgraded_count(args.sbom, upstream_packages)
         # What the release gate looks at: fixable critical/high findings that
         # this app's layers add (or whose origin is unknown).
         out['gated'] = [f for f in found if f['origin'] in GATED_ORIGINS
@@ -226,7 +309,13 @@ def summary(args):
         version = (report.get('Trivy') or {}).get('Version', 'unknown')
         md += [f"Trivy {version}, scanned {report.get('CreatedAt', '')[:19].replace('T', ' ')} UTC. "
                "A fixable critical or high finding added by this app's layers blocks the release; "
-               'inherited findings are reported only.', '',
+               'inherited findings are reported only.', '']
+        if upstream_packages is not None:
+            n = out['upgraded_packages']
+            md += [("OS packages are sorted by upstream's package list: one upstream had is inherited, even when "
+                    "this app's build updated it" + (f' (this build updated {n} of them)' if n is not None else '')
+                    + '.'), '']
+        md += [
                '| Where the package comes from | Critical | High | Medium | Low | Unknown | Fix available |',
                '|---|---:|---:|---:|---:|---:|---:|']
         for origin, c in counts.items():
@@ -236,10 +325,14 @@ def summary(args):
         if app:
             md += ['', f"<details><summary>Added by this app's layers ({len(app)})</summary>", '', table(app), '',
                    '</details>']
-        inherited_fixable = [f for f in found if f['origin'] != 'app' and f['fixed']]
-        if inherited_fixable:
-            md += ['', f'<details><summary>Inherited, with a fix available upstream ({len(inherited_fixable)})'
-                   '</summary>', '', table(inherited_fixable), '', '</details>']
+        rebuild = [f for f in found if f['origin'] != 'app' and f['fix_source'] == 'ubuntu']
+        if rebuild:
+            md += ['', f"<details><summary>Inherited, fixed in Ubuntu's updates: this app's next build picks the fix "
+                   f'up ({len(rebuild)})</summary>', '', table(rebuild), '', '</details>']
+        elsewhere = [f for f in found if f['origin'] != 'app' and f['fixed'] and f['fix_source'] != 'ubuntu']
+        if elsewhere:
+            md += ['', f'<details><summary>Inherited, fixed upstream or only in Ubuntu Pro ({len(elsewhere)})'
+                   '</summary>', '', table(elsewhere), '', '</details>']
         if not found:
             md += ['', 'No known vulnerabilities.' if not errors else
                    'The report lists no vulnerabilities, but the scan is incomplete (see above), so this is not '
@@ -374,6 +467,7 @@ def main(argv=None):
     s.add_argument('--report', required=True)
     s.add_argument('--sbom', required=True)
     s.add_argument('--upstream-config', required=True)
+    s.add_argument('--upstream-packages')
     s.add_argument('--platform', required=True)
     s.add_argument('--arch', required=True)
     s.add_argument('--image', required=True)

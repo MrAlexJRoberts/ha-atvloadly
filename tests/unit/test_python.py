@@ -193,6 +193,16 @@ class TestCheckRelease(RepoCopy):
     def test_unchanged_release_passes(self):
         self.assertIn('already released', repo_tool.check_release(self.tmp))
 
+    def test_current_upstream_as_of_a_release_tag(self):
+        released = repo_tool.current_upstream(self.tmp)
+        new_digest = 'sha256:' + 'f' * 64
+        repo_tool.bump_upstream('v9.9.9', new_digest, root=self.tmp)
+        self.assertEqual(repo_tool.current_upstream(self.tmp), ('v9.9.9', new_digest))
+        # The daily scan of a release reads that release's pin, not the working tree's.
+        self.assertEqual(repo_tool.current_upstream(self.tmp, ref=f'v{self.version}'), released)
+        with self.assertRaises(repo_tool.ToolError):
+            repo_tool.current_upstream(self.tmp, ref='v0.0.0-missing')
+
     def test_documentation_change_needs_no_bump(self):
         self.edit('atvloadly/DOCS.md', '\nMore docs.\n')
         self.assertIn('only documentation changed', repo_tool.check_release(self.tmp))
@@ -1261,12 +1271,15 @@ class TestTrivyReport(unittest.TestCase):
         (self.tmp / 'sbom.json').write_text(json.dumps(
             {'bomFormat': 'CycloneDX', 'metadata': {'component': {'type': 'container', 'name': 'atv-ci:amd64'}}}))
 
-    def summarise(self, report='report.json', upstream='upstream.json', errors=None, sbom='sbom.json'):
+    def summarise(self, report='report.json', upstream='upstream.json', errors=None, sbom='sbom.json', packages=None):
         args = ['summary', '--report', str(self.tmp / report), '--sbom', str(self.tmp / sbom),
                 '--upstream-config', str(self.tmp / upstream),
                 '--platform', 'linux/amd64', '--arch', 'amd64', '--image', 'atv-ci:amd64',
                 '--upstream-tag', 'v0.9.1', '--markdown', str(self.tmp / 'scan.md'),
                 '--counts', str(self.tmp / 'scan.json')]
+        if packages is not None:
+            (self.tmp / 'packages.tsv').write_text(packages)
+            args += ['--upstream-packages', str(self.tmp / 'packages.tsv')]
         if errors is not None:
             (self.tmp / 'errors.txt').write_text(errors)
             args += ['--errors', str(self.tmp / 'errors.txt')]
@@ -1299,6 +1312,61 @@ class TestTrivyReport(unittest.TestCase):
         # at the inherited high libssl3 one.
         self.assertEqual([(g['id'], g['package']) for g in data['gated']], [('CVE-0000-0003', 'curl')])
         self.assertIn('::warning title=Vulnerability scan (amd64)::', self.annotations)
+
+    def test_findings_are_listed_with_where_their_fix_comes_from(self):
+        data, _ = self.summarise()
+        self.assertEqual(data['classification'], 'layers')
+        by_id = {(f['id'], f['pkg']): f for f in data['findings']}
+        self.assertEqual(len(data['findings']), 5)
+        self.assertEqual(by_id[('CVE-0000-0001', 'libssl3')]['fix_source'], 'ubuntu')
+        self.assertEqual(by_id[('CVE-0000-0004', 'zlib1g')]['fix_source'], '')
+        self.assertEqual(by_id[('GHSA-test-test-test', 'golang.org/x/net')]['fix_source'], 'upstream')
+        self.assertEqual({f['class'] for f in data['findings']}, {'os', 'lang'})
+
+    def test_fix_source(self):
+        self.assertEqual(trivy_report.fix_source(''), '')
+        self.assertEqual(trivy_report.fix_source('2.9.12+dfsg-5ubuntu4.15+esm1'), 'esm')
+        self.assertEqual(trivy_report.fix_source('1.0~esm2'), 'esm')
+        self.assertEqual(trivy_report.fix_source('1.0-1ubuntu0.2, 1.0-1ubuntu0.2+esm1'), 'ubuntu')
+        self.assertEqual(trivy_report.fix_source('1.21.1ubuntu2.7'), 'ubuntu')
+        # "esm" elsewhere in a version isn't an ESM build.
+        self.assertEqual(trivy_report.fix_source('1.0-resmooth1'), 'ubuntu')
+
+    def test_upgraded_upstream_packages_stay_inherited(self):
+        # After the build upgrades libssl3, Trivy places it in the app's layer.
+        report = json.loads(json.dumps(TRIVY_REPORT))
+        for v in report['Results'][0]['Vulnerabilities']:
+            if v['PkgName'] == 'libssl3':
+                v['Layer'] = {'DiffID': 'sha256:app1'}
+        (self.tmp / 'upgraded.json').write_text(json.dumps(report))
+        (self.tmp / 'sbom-full.json').write_text(json.dumps({
+            'bomFormat': 'CycloneDX', 'metadata': {'component': {'type': 'container', 'name': 'atv-ci:amd64'}},
+            'components': [
+                {'name': 'libssl3', 'version': '3.0.15-1', 'purl': 'pkg:deb/debian/libssl3@3.0.15-1'},
+                {'name': 'zlib1g', 'version': '1:1.2.13', 'purl': 'pkg:deb/debian/zlib1g@1:1.2.13'},
+                {'name': 'nginx', 'version': '1.22.1-9', 'purl': 'pkg:deb/debian/nginx@1.22.1-9'},
+                {'name': 'golang.org/x/net', 'version': 'v0.30.0', 'purl': 'pkg:golang/golang.org/x/net@v0.30.0'}]}))
+        data, md = self.summarise(report='upgraded.json', sbom='sbom-full.json',
+                                  packages='libssl3\t3.0.14-1\nzlib1g\t1:1.2.13\n')
+        self.assertEqual(data['classification'], 'packages')
+        self.assertTrue(data['complete'], data['errors'])
+        by_pkg = {f['pkg']: f for f in data['findings']}
+        self.assertEqual((by_pkg['libssl3']['origin'], by_pkg['libssl3']['upgraded']), ('upstream', True))
+        self.assertEqual((by_pkg['zlib1g']['origin'], by_pkg['zlib1g']['upgraded']), ('upstream', False))
+        self.assertEqual(by_pkg['nginx']['origin'], 'app')
+        self.assertEqual(by_pkg['curl']['origin'], 'app')
+        # Language packages are still placed by layer.
+        self.assertEqual(by_pkg['golang.org/x/net']['origin'], 'upstream')
+        self.assertEqual([(g['id'], g['package']) for g in data['gated']], [('CVE-0000-0003', 'curl')])
+        self.assertEqual(data['upgraded_packages'], 1)
+        self.assertIn('this build updated 1 of them', md)
+        self.assertIn("fixed in Ubuntu's updates: this app's next build picks the fix up (1)", md)
+
+    def test_unusable_package_list_is_a_scan_problem(self):
+        data, md = self.summarise(packages='not a package list\n')
+        self.assertFalse(data['complete'])
+        self.assertTrue(any("upstream's package list is unusable" in e for e in data['errors']), data['errors'])
+        self.assertEqual(self.run_gate(), 1)
 
     def test_without_upstream_layers_origins_are_unknown(self):
         data, md = self.summarise(upstream='missing.json')
