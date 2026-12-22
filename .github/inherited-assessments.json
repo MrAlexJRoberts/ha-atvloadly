@@ -11,7 +11,26 @@
         "v1.55.0"
       ],
       "upstream": "v0.9.3",
+      "upstream_digest": "sha256:a701e91b9b36f9d66ed5af1a35c944f7e3640b751a49e91a213113788ae6314e",
       "release": "0.7.0",
+      "wrapper_controls": [
+        {
+          "path": "atvloadly/ingress-nginx.conf.template",
+          "sha256": "11d4dc246c4d8bf44ad5d98f65a91bdb0adfa735bad8ecde6100336058b93b1e"
+        },
+        {
+          "path": "atvloadly/mcp-nginx.conf.template",
+          "sha256": "00b61ddfc247f1e87c95d88e91c17d3c909cad0c73fd48c60b4c3adc15e8320a"
+        },
+        {
+          "path": "atvloadly/render-runtime-config.py",
+          "sha256": "673bb996381d7056511a69f2b65f2b9f83bf23f1ca069a790bd0c0b3bc7cba8e"
+        },
+        {
+          "path": "atvloadly/check-backend.py",
+          "sha256": "3fe33382e28fc42a136cf9d801039b1cfea767e5001bff7b29e51bb4828a4c1e"
+        }
+      ],
       "present": "yes",
       "present_evidence": "govulncheck v1.11.0 of atvloadly v0.9.3 (release v0.7.0, upstream-source-govulncheck.json) lists fasthttp v1.55.0 in the build list; Fiber v2, atvloadly's HTTP framework, is built on it.",
       "reachable": "yes",
@@ -61,7 +80,14 @@
         "1.6.0"
       ],
       "upstream": "v0.9.3",
+      "upstream_digest": "sha256:a701e91b9b36f9d66ed5af1a35c944f7e3640b751a49e91a213113788ae6314e",
       "release": "0.7.0",
+      "wrapper_controls": [
+        {
+          "path": "atvloadly/ingress-nginx.conf.template",
+          "sha256": "11d4dc246c4d8bf44ad5d98f65a91bdb0adfa735bad8ecde6100336058b93b1e"
+        }
+      ],
       "present": "yes",
       "present_evidence": "atvloadly v0.9.3's lockfile pins axios 1.6.0 as a direct production dependency, and the web UI built from that lockfile has axios in assets/api.*.js (its version string \"1.6.0\", AxiosError, its XMLHttpRequest adapter).",
       "reachable": "unknown",
@@ -101,7 +127,9 @@
         "0.9.10"
       ],
       "upstream": "v0.9.3",
+      "upstream_digest": "sha256:a701e91b9b36f9d66ed5af1a35c944f7e3640b751a49e91a213113788ae6314e",
       "release": "0.7.0",
+      "wrapper_controls": [],
       "present": "no",
       "present_evidence": "In the lockfile as a dependency of the plist package (0.9.10), but not in the built web UI: atvloadly's own utils.*.js parses property lists with the browser's built-in DOMParser (new DOMParser().parseFromString(..., \"text/xml\")), and the bundle has none of xmldom's code (no ParseError, InvalidCharacterError or MIME_TYPE).",
       "reachable": "no",
@@ -137,7 +165,9 @@
         "3.3.4"
       ],
       "upstream": "v0.9.3",
+      "upstream_digest": "sha256:a701e91b9b36f9d66ed5af1a35c944f7e3640b751a49e91a213113788ae6314e",
       "release": "0.7.0",
+      "wrapper_controls": [],
       "present": "no",
       "present_evidence": "In the lockfile because vue 3.3.4 depends on it for server-side rendering, which atvloadly doesn't use: the built web UI has no server renderer (no renderToString or ssrContext); its only ssrRender reference is Vue's runtime checking a component flag.",
       "reachable": "no",
@@ -174,7 +204,9 @@
         "3.3.17"
       ],
       "upstream": "v0.9.3",
+      "upstream_digest": "sha256:a701e91b9b36f9d66ed5af1a35c944f7e3640b751a49e91a213113788ae6314e",
       "release": "0.7.0",
+      "wrapper_controls": [],
       "present": "no",
       "present_evidence": "nanoid 3.3.17 is in the lockfile (used by the CSS build tooling) but not in the built web UI: none of its code (its URL alphabet, customAlphabet) is in the bundle.",
       "reachable": "no",
@@ -209,7 +241,9 @@
         "1.2.1"
       ],
       "upstream": "v0.9.3",
+      "upstream_digest": "sha256:a701e91b9b36f9d66ed5af1a35c944f7e3640b751a49e91a213113788ae6314e",
       "release": "0.7.0",
+      "wrapper_controls": [],
       "present": "no",
       "present_evidence": "source-map-js 1.2.1 is in the lockfile for the Vue and CSS build tooling, not in the built web UI: no source map code (SourceMapConsumer) and no sourceMappingURL in the bundle.",
       "reachable": "no",

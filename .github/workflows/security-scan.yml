@@ -153,13 +153,19 @@ jobs:
           TAG: ${{ steps.release.outputs.tag }}
         run: UPSTREAM_REF="$TAG" bash scripts/scan-upstream-source.sh "$OUT/upstream-source"
 
+      # The assessments come from main; what they're checked against (the
+      # upstream image the release pins, the wrapper files it ships) comes
+      # from the release's own commit.
       - name: Compare with the release
         env:
           TAG: ${{ steps.release.outputs.tag }}
-          UPSTREAM: ${{ steps.release.outputs.upstream }}
         run: |
-          python3 -I scripts/security_monitor.py compare --release "$TAG" --upstream "$UPSTREAM" --scans "$OUT" \
-            --baseline "$RUNNER_TEMP/baseline" --assessments .github/inherited-assessments.json \
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/released"
+          git archive "$TAG" | tar -x -C "$RUNNER_TEMP/released" \
+            || echo "::error::could not read the files of $TAG"
+          python3 -I scripts/security_monitor.py compare --release "$TAG" --released-tree "$RUNNER_TEMP/released" \
+            --scans "$OUT" --baseline "$RUNNER_TEMP/baseline" --assessments .github/inherited-assessments.json \
             --out "$OUT/monitor.json" --markdown "$OUT/monitor.md"
           cat "$OUT/monitor.md" >> "$GITHUB_STEP_SUMMARY"
 
@@ -211,7 +217,7 @@ jobs:
             # didn't complete, and it's reported as one.
             python3 -I -c '
           import json, sys
-          json.dump({"release": sys.argv[1] or "the latest release", "rebuild": [], "assess": [],
+          json.dump({"release": sys.argv[1] or "the latest release", "rebuild": [], "wrapper": [], "assess": [],
                      "errors": [f"the scan job failed before it finished: {sys.argv[2]}"]}, open("monitor/monitor.json", "w"))
           ' "$RELEASE" "$RUN_URL"
           fi
