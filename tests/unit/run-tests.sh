@@ -84,15 +84,69 @@ PY_OPTS
 echo "== Python unit tests"
 check "repo_tool, render-runtime-config and checkers (unittest)" python3 -I "$HERE/test_python.py"
 
+echo "== Sensitive files under /data (harden-data.sh)"
+check "shellcheck harden-data.sh" shellcheck -s bash "$ADDON/harden-data.sh"
+check "run-haos.sh restricts the data folder with harden-data.sh before anything starts" \
+  grep -qx "bash /usr/local/share/atvloadly/harden-data.sh /data || fail 'The data folder could not be locked down (see above)'" "$ADDON/run-haos.sh"
+# A data folder with every kind of secret, loosened; and a folder outside it
+# that a link could point at, whose file must never change.
+hd_setup() {
+  HD="$WORK/hd"; rm -rf "$HD"; mkdir -p "$HD/data/PlumeImpactor/pairing_files" "$HD/data/lockdown" "$HD/data/keys" "$HD/elsewhere/pairing_files"
+  for f in data/config.yaml data/PlumeImpactor/accounts.json data/PlumeImpactor/pairing_files/tv.plist \
+           data/lockdown/tv.plist data/keys/signing-identity.key elsewhere/accounts.json elsewhere/pairing_files/tv.plist; do
+    echo secret > "$HD/$f"; chmod 0644 "$HD/$f"
+  done
+  chmod 0755 "$HD/data" "$HD/data/PlumeImpactor" "$HD/data/PlumeImpactor/pairing_files" "$HD/data/lockdown" "$HD/data/keys"
+}
+hd_untouched() { [[ "$(stat -c %a "$HD/elsewhere/accounts.json") $(stat -c %a "$HD/elsewhere/pairing_files/tv.plist")" == '644 644' ]]; }
+hd_ok() {
+  hd_setup
+  bash "$ADDON/harden-data.sh" "$HD/data" > "$WORK/hd.out" 2>&1 || return 1
+  [[ "$(cd "$HD/data" && stat -c '%a %U %n' . PlumeImpactor PlumeImpactor/accounts.json PlumeImpactor/pairing_files \
+        PlumeImpactor/pairing_files/tv.plist lockdown lockdown/tv.plist keys keys/signing-identity.key config.yaml | tr '\n' ' ')" \
+     == '700 root . 700 root PlumeImpactor 600 root PlumeImpactor/accounts.json 700 root PlumeImpactor/pairing_files 600 root PlumeImpactor/pairing_files/tv.plist 700 root lockdown 600 root lockdown/tv.plist 700 root keys 600 root keys/signing-identity.key 600 root config.yaml ' ]]
+}
+hd_refused() {  # hd_refused <what to replace with a link> <its target> <message>
+  hd_setup
+  rm -rf "${HD:?}/data/$1"; ln -s "$HD/$2" "$HD/data/$1"
+  ! bash "$ADDON/harden-data.sh" "$HD/data" > "$WORK/hd.out" 2>&1 && grep -qF "$3" "$WORK/hd.out" && hd_untouched
+}
+hd_link_inside_records() {
+  hd_setup
+  ln -s "$HD/elsewhere/pairing_files/tv.plist" "$HD/data/PlumeImpactor/pairing_files/other.plist"
+  bash "$ADDON/harden-data.sh" "$HD/data" > "$WORK/hd.out" 2>&1 && grep -q 'Leaving the symlink(s)' "$WORK/hd.out" && hd_untouched
+}
+check "harden-data: everything sensitive ends up root-only" hd_ok
+check "harden-data: a symlinked PlumeImpactor folder stops it before accounts.json is touched" \
+  hd_refused PlumeImpactor elsewhere 'Sensitive directory must not be a symlink'
+check "harden-data: a symlinked pairing_files folder stops it" \
+  hd_refused PlumeImpactor/pairing_files elsewhere/pairing_files 'must not be a symlink'
+check "harden-data: a symlinked accounts.json stops it" \
+  hd_refused PlumeImpactor/accounts.json elsewhere/accounts.json 'Sensitive file must not be a symlink'
+check "harden-data: a symlinked lockdown folder stops it" hd_refused lockdown elsewhere/pairing_files 'must not be a symlink'
+check "harden-data: a link inside a pairing folder is left alone, and so is its target" hd_link_inside_records
+hd_parent_link_only() {
+  # check_parents on its own: a link above a path that is otherwise fine.
+  hd_setup
+  mkdir -p "$HD/elsewhere/deep"; echo secret > "$HD/elsewhere/deep/accounts.json"; chmod 0644 "$HD/elsewhere/deep/accounts.json"
+  rm -rf "${HD:?}/data/PlumeImpactor"; mkdir -p "$HD/data/PlumeImpactor"; ln -s "$HD/elsewhere/deep" "$HD/data/PlumeImpactor/pairing_files"
+  ! bash "$ADDON/harden-data.sh" "$HD/data" > "$WORK/hd.out" 2>&1 && [[ "$(stat -c %a "$HD/elsewhere/deep/accounts.json")" == 644 ]]
+}
+check "harden-data: nothing under a symlinked folder is changed" hd_parent_link_only
+
 echo "== OS package upgrade at build time (stub apt and dpkg)"
 check "shellcheck upgrade-os-packages.sh" shellcheck -s sh "$ADDON/upgrade-os-packages.sh"
 # Stand-ins for dpkg-query, apt-get, apt-cache and apt-mark over a few files:
 #   installed  status<TAB>name<TAB>version, what dpkg knows
-#   archive    name<TAB>version, what the apt sources offer
+#   archive    name<TAB>version, what the apt sources offer (only the
+#              versions still published: a superseded one isn't there)
 #   held       names apt-mark has held
-# apt-get upgrade moves each installed package that isn't held to the
-# archive's last version for it; IGNORE_HOLDS=1 makes it ignore holds, the
-# way a broken hold would.
+#   keepback   names apt-get upgrade leaves alone, as apt does with an update
+#              that needs a new package
+# apt-get upgrade moves each installed package that isn't held or kept back
+# to the archive's last version for it; IGNORE_HOLDS=1 makes it ignore holds,
+# the way a broken hold would. apt-cache policy's candidate is the archive's
+# last version, or the installed one for a package no source offers.
 mkdir -p "$WORK/upg/bin" "$WORK/upg/lists"
 cat > "$WORK/upg/bin/dpkg-query" <<'STUB'
 #!/usr/bin/env bash
@@ -104,7 +158,14 @@ fi
 STUB
 cat > "$WORK/upg/bin/apt-cache" <<'STUB'
 #!/usr/bin/env bash
-awk -F '\t' -v p="$2" '$1 == p { printf " %s | %s | http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\n", $1, $2 }' "$UPG/archive"
+case "$1" in
+  madison)
+    awk -F '\t' -v p="$2" '$1 == p { printf " %s | %s | http://archive.ubuntu.com/ubuntu jammy-updates/main amd64 Packages\n", $1, $2 }' "$UPG/archive" ;;
+  policy)
+    newest="$(awk -F '\t' -v p="$2" '$1 == p { v = $2 } END { print v }' "$UPG/archive")"
+    [[ -n "$newest" ]] || newest="$(awk -F '\t' -v p="$2" '$2 == p { print $3 }' "$UPG/installed")"
+    printf '%s:\n  Installed: x\n  Candidate: %s\n' "$2" "${newest:-(none)}" ;;
+esac
 STUB
 cat > "$WORK/upg/bin/apt-mark" <<'STUB'
 #!/usr/bin/env bash
@@ -121,6 +182,7 @@ if [[ "$args" == *" upgrade "* ]]; then
     newest="$(awk -F '\t' -v p="$name" '$1 == p { v = $2 } END { print v }' "$UPG/archive")"
     held=false
     grep -qxF "$name" "$UPG/held" && [[ "${IGNORE_HOLDS:-}" != 1 ]] && held=true
+    grep -qxF "$name" "$UPG/keepback" && held=true
     if [[ "$st" == ii && -n "$newest" && "$held" == false ]]; then
       ver="$newest"
     fi
@@ -132,28 +194,59 @@ exit 0
 STUB
 chmod +x "$WORK/upg/bin/"*
 upg_setup() {
-  rm -rf "$WORK/upg/state" "$WORK/upg/held"; : > "$WORK/upg/held"
-  printf 'ii\tlibc6\t2.35-0ubuntu3.8\nii\tdpkg\t1.21.1ubuntu2.6\nii\tlibusb\t1.0.26-1\nii\tusbmuxd2\t1.0.0-1\nrc\told-pkg\t1.0\n' > "$WORK/upg/installed"
-  # libusb is upstream's own build; the archive offering a newer libusb must not replace it.
-  printf 'libc6\t2.35-0ubuntu3.8\nlibc6\t2.35-0ubuntu3.9\ndpkg\t1.21.1ubuntu2.6\ndpkg\t1.21.1ubuntu2.7\nlibusb\t1.0.27-1\n' > "$WORK/upg/archive"
+  rm -rf "$WORK/upg/state" "$WORK/upg/held"; : > "$WORK/upg/held"; : > "$WORK/upg/keepback"
+  # libc6 2.35-0ubuntu3.8 has been superseded: the archive has only the
+  # release's version and 3.9 now. libusb is upstream's own build, and the
+  # archive offering a newer libusb (a name clash) must not replace it.
+  # vendor-tool is in no apt source and not on the list: held too.
+  printf 'ii\tlibc6\t2.35-0ubuntu3.8\nii\tdpkg\t1.21.1ubuntu2.6\nii\tlibusb\t1.0.26-1\nii\tusbmuxd2\t1.0.0-1\nii\tvendor-tool\t0.1\nrc\told-pkg\t1.0\n' > "$WORK/upg/installed"
+  printf 'libc6\t2.35-0ubuntu3\nlibc6\t2.35-0ubuntu3.9\ndpkg\t1.21.1ubuntu2.6\ndpkg\t1.21.1ubuntu2.7\nlibusb\t1.0.27-1\n' > "$WORK/upg/archive"
+  printf '# comment\nlibusb\n  usbmuxd2  # trailing comment\nlibplist\n' > "$WORK/upg/own"
   touch "$WORK/upg/lists/partial"
 }
-upg() { PATH="$WORK/upg/bin:$PATH" UPG="$WORK/upg" APT_LISTS="$WORK/upg/lists" sh "$ADDON/upgrade-os-packages.sh" "$WORK/upg/state" nginx jq; }
+upg() { PATH="$WORK/upg/bin:$PATH" UPG="$WORK/upg" APT_LISTS="$WORK/upg/lists" sh "$ADDON/upgrade-os-packages.sh" "$WORK/upg/state" "${UPG_OWN:-$WORK/upg/own}" nginx jq; }
 upg_ok() {
   upg_setup
   upg > "$WORK/upg/out" 2>&1 || return 1
   # The list is of the packages before the upgrade, installed ones only.
-  [[ "$(cat "$WORK/upg/state/upstream-packages.tsv")" == $'dpkg\t1.21.1ubuntu2.6\nlibc6\t2.35-0ubuntu3.8\nlibusb\t1.0.26-1\nusbmuxd2\t1.0.0-1' ]] || return 1
-  [[ "$(cat "$WORK/upg/state/held-packages.txt")" == $'libusb\nusbmuxd2' ]] || return 1
-  grep -q $'libc6\t2.35-0ubuntu3.9' "$WORK/upg/installed" && grep -q $'dpkg\t1.21.1ubuntu2.7' "$WORK/upg/installed" \
-    && grep -q $'libusb\t1.0.26-1' "$WORK/upg/installed" && [[ ! -e "$WORK/upg/lists/partial" ]] && [[ ! -s "$WORK/upg/held" ]]
+  [[ "$(cat "$WORK/upg/state/upstream-packages.tsv")" == $'dpkg\t1.21.1ubuntu2.6\nlibc6\t2.35-0ubuntu3.8\nlibusb\t1.0.26-1\nusbmuxd2\t1.0.0-1\nvendor-tool\t0.1' ]] || return 1
+  [[ "$(cat "$WORK/upg/state/held-packages.tsv")" == $'libusb\t1.0.26-1\tlisted as upstream\'s own build\nusbmuxd2\t1.0.0-1\tlisted as upstream\'s own build\nvendor-tool\t0.1\tno apt source offers a package of this name' ]] || return 1
+  [[ ! -s "$WORK/upg/state/kept-back.tsv" ]] || return 1
+  grep -q $'dpkg\t1.21.1ubuntu2.7' "$WORK/upg/installed" && grep -q $'libusb\t1.0.26-1' "$WORK/upg/installed" \
+    && grep -q "note: libplist is listed as upstream's own build but isn't installed" "$WORK/upg/out" \
+    && grep -q "held vendor-tool 0.1: no apt source offers a package of this name" "$WORK/upg/out" \
+    && [[ ! -e "$WORK/upg/lists/partial" ]] && [[ ! -s "$WORK/upg/held" ]]
+}
+upg_superseded() {
+  # The reviewed bug: a superseded Ubuntu version isn't in the archive, and
+  # must be upgraded, not held as if it were one of upstream's builds.
+  upg_setup
+  upg > "$WORK/upg/out" 2>&1 && grep -q $'libc6\t2.35-0ubuntu3.9' "$WORK/upg/installed" \
+    && ! grep -q '^libc6' "$WORK/upg/state/held-packages.tsv"
+}
+upg_kept_back() {
+  upg_setup
+  echo dpkg > "$WORK/upg/keepback"
+  upg > "$WORK/upg/out" 2>&1 && [[ "$(cat "$WORK/upg/state/kept-back.tsv")" == $'dpkg\t1.21.1ubuntu2.6\t1.21.1ubuntu2.7' ]] \
+    && grep -q 'dpkg 1.21.1ubuntu2.6 (candidate 1.21.1ubuntu2.7)' "$WORK/upg/out"
 }
 upg_hold_broken() {
   upg_setup
   ! IGNORE_HOLDS=1 upg > "$WORK/upg/out" 2>&1 && grep -q "upstream's own build of libusb changed from 1.0.26-1 to 1.0.27-1" "$WORK/upg/out"
 }
-check "upgrade: Ubuntu packages are updated, upstream's own builds are held and the old list is kept" upg_ok
+upg_no_list() {
+  upg_setup
+  ! UPG_OWN="$WORK/upg/missing" upg > "$WORK/upg/out" 2>&1 && grep -q "can't read the list of upstream's own builds" "$WORK/upg/out" || return 1
+  printf '# nothing\n' > "$WORK/upg/empty"
+  ! UPG_OWN="$WORK/upg/empty" upg > "$WORK/upg/out" 2>&1 && grep -q "is empty" "$WORK/upg/out"
+}
+check "upgrade: Ubuntu packages are updated, upstream's own and unoffered builds are held, the old list is kept" upg_ok
+check "upgrade: a superseded Ubuntu version (no longer in the archive) is upgraded, not held" upg_superseded
+check "upgrade: a package apt keeps back is reported with its candidate" upg_kept_back
 check "upgrade: the build fails if one of upstream's own builds changes anyway" upg_hold_broken
+check "upgrade: a missing or empty list of upstream's own builds fails the build" upg_no_list
+check "upgrade: the repo's list names upstream's usbmuxd2 packages" \
+  bash -c "for p in libusb libgeneral libplist libtatsu libimobiledevice-glue libusbmuxd libimobiledevice usbmuxd2; do grep -qx \"\$p\" '$ADDON/upstream-own-builds.txt' || exit 1; done"
 
 echo "== Migration script (stub docker)"
 # The wrapper's own checks, and the hand-off to the helper, with a stand-in for

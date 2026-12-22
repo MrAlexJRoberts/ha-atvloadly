@@ -18,15 +18,16 @@ ENV DEBIAN_FRONTEND=noninteractive SERVICE_PORT=5533 ATV_HAOS_VERSION=${BUILD_VE
 # device libraries are kept as they are), then this app's packages. The list
 # of upstream's packages from before the upgrade stays in the image for the
 # vulnerability scan.
-COPY upgrade-os-packages.sh /usr/local/share/atvloadly/upgrade-os-packages.sh
+COPY upgrade-os-packages.sh upstream-own-builds.txt /usr/local/share/atvloadly/
 RUN sh /usr/local/share/atvloadly/upgrade-os-packages.sh /usr/local/share/atvloadly \
+      /usr/local/share/atvloadly/upstream-own-builds.txt \
       avahi-daemon dbus jq tini mawk nginx python3-yaml curl avahi-utils
 
 COPY run-haos.sh /run-haos.sh
 COPY healthcheck.sh /usr/local/bin/atv-healthcheck
 COPY avahi-log-filter.awk /usr/local/share/atvloadly/avahi-log-filter.awk
 COPY ingress-nginx.conf.template mcp-nginx.conf.template /etc/atvloadly/
-COPY render-runtime-config.py http-health.py check-backend.py check-upstream-entrypoint.sh /usr/local/share/atvloadly/
+COPY render-runtime-config.py http-health.py check-backend.py check-upstream-entrypoint.sh harden-data.sh /usr/local/share/atvloadly/
 
 # run-haos.sh runs upstream's entrypoint unchanged, so upstream's own setup
 # (pairing records, usbmuxd, signing libraries, developer disk images) is
