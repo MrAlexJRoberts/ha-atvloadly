@@ -4,10 +4,11 @@ name: Build
 # a tag Home Assistant never offers, and attests its build provenance. Called
 # by Publish only.
 #
-# This is the only job that can write packages or get an OIDC token for
-# signing, so it runs nothing but the build and the attestation. The tests and
-# the scan, which install tools and run the image, happen afterwards in
-# image.yml, with read-only rights.
+# This is the only job that can get an OIDC token for signing, and the only
+# one that pushes an image (Publish's promote job can write packages too, to
+# add the version tag), so it runs nothing but the build and the attestation.
+# The tests and the scan, which install tools and run the image, happen
+# afterwards in image.yml, with read-only rights.
 #
 # The build doesn't use a layer cache: the Dockerfile installs Ubuntu's
 # current security updates, and a cached layer would keep old packages.
