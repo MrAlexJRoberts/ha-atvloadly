@@ -23,6 +23,18 @@
 # on 127.0.0.1:5533, that it needs the token, and that it stays off the
 # Ingress path.
 #
+# Throughout, only the expected sockets may be open (state_check.py), nothing
+# under /data may be open to anyone but root, and loosened permissions on the
+# signing keys, Apple account sessions and pairing records are closed again at
+# the next start. Malformed, oversized, double-encoded and forged requests are
+# turned away, and the app keeps serving through idle connections and an
+# upload cut off part-way.
+#
+# With PREVIOUS_IMAGE set (CI sets the latest release for this architecture),
+# the previous release runs first, with MCP on, on data of its own; then this
+# image starts on that data with MCP off and must come up with MCP off and the
+# same locked-down state, as after an update in Home Assistant.
+#
 # With BROWSER_PYTHON set to a Python that has Playwright (and optionally
 # BROWSER_EXECUTABLE to a Chromium binary, BROWSER_SCREENSHOTS to a folder),
 # it also loads the web UI in headless Chromium through a stand-in for the
@@ -89,8 +101,8 @@ JSON
 # app's interface is named hassio, as the bridge is on a Home Assistant host.
 # Extra arguments go to docker run.
 start_app() {
-  docker run -d --name "$APP" -v "$DATA:/data" "$@" \
-    --network "name=$NET,ip=$APP_IP,driver-opt=com.docker.network.endpoint.ifname=hassio" "$IMAGE" >/dev/null
+  docker run -d --name "$APP" -v "${START_DATA:-$DATA}:/data" "$@" \
+    --network "name=$NET,ip=$APP_IP,driver-opt=com.docker.network.endpoint.ifname=hassio" "${START_IMAGE:-$IMAGE}" >/dev/null
   local ready=false running
   for _ in $(seq 1 120); do
     running="$(docker ps --format '{{.Names}}')"
@@ -142,6 +154,16 @@ raw_get() {  # raw_get [neighbour] <target> <path>
 # response was not a valid initialize result. See mcp_check.py.
 mcp_probe() {  # mcp_probe [token]
   docker run --rm -i --network "container:$APP" -e TOKEN="${1:-}" --entrypoint python3 "$IMAGE" -I - < "$HERE/mcp_check.py"
+}
+
+# The app's sockets and file permissions, from inside it. See state_check.py.
+state_check() {  # state_check listeners|permissions [args...]
+  docker exec -i "$APP" python3 -I - "$@" < "$HERE/state_check.py"
+}
+expected_listeners() {  # expected_listeners [mcp]
+  local args=(listeners --tcp "$APP_IP:18099:nginx" --udp-user avahi --docker-dns)
+  [[ "${1:-}" != mcp ]] || args+=(--tcp "127.0.0.1:5533:nginx")
+  state_check "${args[@]}"
 }
 
 log "Fail closed without the hassio bridge"
@@ -235,19 +257,12 @@ for target in 127.0.0.1:5533 "$APP_IP:5533" "$SOCK"; do
   [[ "$status" == error:* ]] && pass "host-network neighbour cannot reach the backend at $target ($status)" \
     || fail "host-network neighbour reached $target: $status"
 done
-listeners="$(docker run --rm --network "container:$APP" --entrypoint python3 "$IMAGE" -I -c '
-import socket
-for name in ("tcp", "tcp6"):
-    try:
-        lines = open(f"/proc/net/{name}").read().splitlines()[1:]
-    except FileNotFoundError:
-        continue
-    for line in lines:
-        f = line.split()
-        if f[3] == "0A":
-            print(name, f[1])
-')" || listeners="(could not list: exit $?)"
-printf 'TCP listeners in the app network namespace:\n%s\n' "${listeners:-  (none)}"
+expected_listeners && pass "only the Ingress proxy listens on TCP, only Avahi on UDP, and no abstract Unix sockets" \
+  || fail "unexpected sockets in the app's network namespace (see above)"
+
+log "File permissions"
+state_check permissions && pass "everything under /data is root-only; runtime secrets locked down" \
+  || fail "file permissions (see above)"
 
 log "Ingress proxy, as the Supervisor (172.30.32.2)"
 if client 172.30.32.2 /checks/ingress_check.py --base "http://$APP_IP:18099" --ingress-path "$INGRESS_PATH"; then
@@ -326,6 +341,15 @@ else
   echo "SKIP  browser check (set BROWSER_PYTHON to a Python with Playwright)"
 fi
 
+log "Load and interruptions, as the Supervisor"
+if client 172.30.32.2 /checks/ingress_check.py --base "http://$APP_IP:18099" --ingress-path "$INGRESS_PATH" --stress; then
+  pass "idle connections and a cut-off upload"
+else
+  fail "idle connections and a cut-off upload"
+fi
+[[ "$(docker inspect --format '{{.State.Running}}' "$APP")" == true ]] && pass "the app is still running" \
+  || fail "the app stopped during the load checks"
+
 log "Health"
 health=""
 for _ in $(seq 1 30); do
@@ -340,6 +364,20 @@ stop_app
 
 log "MCP with a token (second start, on the same data)"
 docker rm -f "$APP" >/dev/null
+# Loosen what the start script must close again: the saved config, the signing
+# keys, plumesign's Apple account sessions and the pairing records, as a
+# restored backup or a hand edit might leave them.
+docker run --rm -v "$DATA:/data" --entrypoint sh "$IMAGE" -c '
+set -e
+mkdir -p /data/keys /data/PlumeImpactor/pairing_files /data/lockdown
+echo "{}" > /data/PlumeImpactor/accounts.json
+echo test > /data/keys/signing-identity.key
+echo test > /data/PlumeImpactor/pairing_files/device.plist
+echo test > /data/lockdown/device.plist
+chmod 0644 /data/config.yaml /data/PlumeImpactor/accounts.json /data/keys/signing-identity.key \
+  /data/PlumeImpactor/pairing_files/device.plist /data/lockdown/device.plist
+chmod 0755 /data/keys /data/PlumeImpactor /data/PlumeImpactor/pairing_files /data/lockdown
+'
 docker run --rm -v "$DATA:/data" --entrypoint python3 "$IMAGE" -I -c '
 import json, sys
 path = "/data/options.json"
@@ -359,6 +397,10 @@ assert cfg["mcp"]["enabled"] is True and cfg["mcp"]["token"] == os.environ["TOKE
 app_log_has 'atvloadly isolation verified: Unix socket only' \
   && pass "startup verified the isolation with MCP on" || fail "startup isolation check not logged with MCP on"
 app_log_has 'MCP endpoint enabled' && pass "upstream started the MCP endpoint" || fail "upstream did not start the MCP endpoint"
+expected_listeners mcp && pass "with MCP on, the only new socket is the MCP listener on loopback" \
+  || fail "unexpected sockets with MCP on (see above)"
+state_check permissions && pass "loosened keys, account sessions and pairing records were closed again at start" \
+  || fail "file permissions after a restart (see above)"
 ! app_log_has "$MCP_TOKEN" && pass "token does not appear in the log" || fail "token appears in the log"
 # No process's command line or environment carries the token (this check's own
 # process reads it from stdin and is skipped).
@@ -425,6 +467,49 @@ if [[ "$code" == "false "[1-9]* ]] && app_log_has 'ERROR: Avahi exited unexpecte
   pass "killing Avahi stopped the app within ${elapsed}s and named it (running/exit: $code)"
 else
   fail "after killing Avahi (running/exit: $code, ${elapsed}s)"
+fi
+
+if [[ -n "${PREVIOUS_IMAGE:-}" ]]; then
+  log "Update from the previous release ($PREVIOUS_IMAGE)"
+  docker rm -f "$APP" >/dev/null 2>&1 || true
+  UPGRADE_DATA="$(mktemp -d)"
+  # Read in a container, not from here: the app has closed $DATA to all but
+  # root by now, and CI doesn't run this script as root.
+  docker run --rm -v "$DATA:/from:ro" -v "$UPGRADE_DATA:/data" --entrypoint python3 "$IMAGE" -I -c '
+import json, sys
+with open("/from/options.json") as f:
+    options = json.load(f)
+options.update(mcp_enabled=True, mcp_token=sys.argv[1])
+with open("/data/options.json", "w") as f:
+    json.dump(options, f, indent=2)
+' "$MCP_TOKEN"
+  if docker image inspect "$PREVIOUS_IMAGE" >/dev/null 2>&1 || docker pull -q "$PREVIOUS_IMAGE" >/dev/null; then
+    START_DATA="$UPGRADE_DATA" START_IMAGE="$PREVIOUS_IMAGE" start_app
+    docker stop -t 30 "$APP" >/dev/null && docker rm -f "$APP" >/dev/null
+    docker run --rm -v "$UPGRADE_DATA:/data" --entrypoint python3 "$IMAGE" -I -c '
+import json
+path = "/data/options.json"
+options = json.load(open(path))
+options.update(mcp_enabled=False)
+json.dump(options, open(path, "w"), indent=2)
+'
+    START_DATA="$UPGRADE_DATA" start_app
+    docker exec "$APP" python3 -I -c '
+import yaml
+cfg = yaml.safe_load(open("/run/atvloadly-secure-config.yaml"))
+assert cfg["server"]["listen_addr"] == "unix:/run/atvloadly-backend/atvloadly.sock", cfg["server"]
+assert cfg["mcp"]["enabled"] is False, cfg.get("mcp")
+' && pass "after the update: private socket, and MCP off as the options now say" || fail "runtime config after the update"
+    expected_listeners && pass "after the update: no MCP listener left behind" || fail "sockets after the update (see above)"
+    state_check permissions && pass "after the update: data still root-only" || fail "permissions after the update (see above)"
+  else
+    fail "could not pull $PREVIOUS_IMAGE (and it isn't a local image)"
+  fi
+  docker rm -f "$APP" >/dev/null 2>&1 || true
+  docker run --rm -v "$UPGRADE_DATA:/data" --entrypoint chown "$IMAGE" -R "$(id -u):$(id -g)" /data >/dev/null 2>&1 || true
+  rm -rf "$UPGRADE_DATA" 2>/dev/null || true
+else
+  echo "SKIP  update from the previous release (set PREVIOUS_IMAGE)"
 fi
 
 if [[ "$FAILED" == 0 ]]; then

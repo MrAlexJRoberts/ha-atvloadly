@@ -139,39 +139,10 @@ chmod 0755 /run/avahi-daemon
 chown -R www-data:www-data /run/nginx-atvloadly
 chmod 0700 /run/nginx-atvloadly /run/nginx-atvloadly/proxy_temp /run/nginx-atvloadly/client_temp
 
-# Harden only the known upstream credentials, SQLite files and signing-key store.
-# Do not recurse through IPA/application storage or alter files owned by
-# other service accounts. Reject symlinks on sensitive paths: following one
-# while root would unexpectedly modify another file.
+# Only the known upstream credentials, SQLite files, signing keys, Apple
+# account sessions and pairing records; see harden-data.sh.
 log 'Auditing persistent signing/database file permissions (no contents read)'
-[[ ! -L /data ]] || fail 'Persistent data directory must not be a symlink'
-chown root:root /data
-chmod 0700 /data
-harden_file() {
-  local path="$1"
-  [[ ! -L "$path" ]] || fail "Sensitive file must not be a symlink: $path"
-  [[ ! -e "$path" ]] || { [[ -f "$path" ]] || fail "Sensitive path is not regular: $path"; chown root:root "$path"; chmod 0600 "$path"; }
-}
-harden_dir() {
-  local dir="$1"
-  [[ ! -L "$dir" ]] || fail "Sensitive directory must not be a symlink: $dir"
-  [[ ! -e "$dir" ]] || { [[ -d "$dir" ]] || fail "Sensitive path is not directory: $dir"; chown root:root "$dir"; chmod 0700 "$dir"; }
-}
-for sensitive in /data/app.db /data/app.db-wal /data/app.db-shm /data/settings.json /data/config.yaml /data/machine-id; do
-  harden_file "$sensitive"
-done
-for keydir in /data/keys /data/signing /data/certs /data/certificates; do
-  harden_dir "$keydir"
-  if [[ -d "$keydir" ]]; then
-    # Symlinked key paths are not accepted, including nested entries.
-    if find "$keydir" -mindepth 1 -type l -print -quit | grep -q .; then
-      fail "Symlink present in protected signing directory: $keydir"
-    fi
-    # Deliberately only top-level files; never follow links or change user IPAs.
-    while IFS= read -r -d '' keyfile; do harden_file "$keyfile"; done \
-      < <(find "$keydir" -maxdepth 1 -type f -print0)
-  fi
-done
+bash /usr/local/share/atvloadly/harden-data.sh /data || fail 'The data folder could not be locked down (see above)'
 
 # Persistent D-Bus ID repair retained from tested v0.4.3. The new ID goes to a
 # fresh file that mktemp creates (never an existing path or a link left in

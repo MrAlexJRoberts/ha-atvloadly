@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for the repository's Python tools. Run: python3 -I tests/unit/test_python.py"""
 import base64
+import datetime
 import hashlib
 import html
 import importlib.util
@@ -11,6 +12,7 @@ import pathlib
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -39,6 +41,7 @@ http_health = load('http_health', ROOT / 'atvloadly' / 'http-health.py')
 check_backend = load('check_backend', ROOT / 'atvloadly' / 'check-backend.py')
 trivy_report = load('trivy_report', ROOT / 'scripts' / 'trivy_report.py')
 upstream_source = load('upstream_source', ROOT / 'scripts' / 'upstream_source.py')
+security_monitor = load('security_monitor', ROOT / 'scripts' / 'security_monitor.py')
 
 NEW_DIGEST = 'sha256:' + 'a' * 64
 SOCKET = '/run/atvloadly-backend/atvloadly.sock'
@@ -192,6 +195,16 @@ class TestCheckRelease(RepoCopy):
 
     def test_unchanged_release_passes(self):
         self.assertIn('already released', repo_tool.check_release(self.tmp))
+
+    def test_current_upstream_as_of_a_release_tag(self):
+        released = repo_tool.current_upstream(self.tmp)
+        new_digest = 'sha256:' + 'f' * 64
+        repo_tool.bump_upstream('v9.9.9', new_digest, root=self.tmp)
+        self.assertEqual(repo_tool.current_upstream(self.tmp), ('v9.9.9', new_digest))
+        # The daily scan of a release reads that release's pin, not the working tree's.
+        self.assertEqual(repo_tool.current_upstream(self.tmp, ref=f'v{self.version}'), released)
+        with self.assertRaises(repo_tool.ToolError):
+            repo_tool.current_upstream(self.tmp, ref='v0.0.0-missing')
 
     def test_documentation_change_needs_no_bump(self):
         self.edit('atvloadly/DOCS.md', '\nMore docs.\n')
@@ -1261,12 +1274,33 @@ class TestTrivyReport(unittest.TestCase):
         (self.tmp / 'sbom.json').write_text(json.dumps(
             {'bomFormat': 'CycloneDX', 'metadata': {'component': {'type': 'container', 'name': 'atv-ci:amd64'}}}))
 
-    def summarise(self, report='report.json', upstream='upstream.json', errors=None, sbom='sbom.json'):
+    UPSTREAM_IMAGE = 'ghcr.io/bitxeno/atvloadly@sha256:' + 'a' * 64
+
+    def summarise(self, report='report.json', upstream='upstream.json', errors=None, sbom='sbom.json', packages=None,
+                  upstream_vulns=None, upstream_report=True, kept_back=None, held=None):
         args = ['summary', '--report', str(self.tmp / report), '--sbom', str(self.tmp / sbom),
                 '--upstream-config', str(self.tmp / upstream),
                 '--platform', 'linux/amd64', '--arch', 'amd64', '--image', 'atv-ci:amd64',
                 '--upstream-tag', 'v0.9.1', '--markdown', str(self.tmp / 'scan.md'),
                 '--counts', str(self.tmp / 'scan.json')]
+        if packages is not None:
+            (self.tmp / 'packages.tsv').write_text(packages)
+            args += ['--upstream-packages', str(self.tmp / 'packages.tsv')]
+            if upstream_report:
+                # Upstream's own image: by default it had every finding the fixture has.
+                up = json.loads(json.dumps(TRIVY_REPORT))
+                up['ArtifactName'] = self.UPSTREAM_IMAGE
+                if upstream_vulns is not None:
+                    up['Results'][0]['Vulnerabilities'] = upstream_vulns
+                (self.tmp / 'upstream-report.json').write_text(json.dumps(up))
+                args += ['--upstream-report', str(self.tmp / 'upstream-report.json'),
+                         '--upstream-image', self.UPSTREAM_IMAGE]
+        if kept_back is not None:
+            (self.tmp / 'kept-back.tsv').write_text(kept_back)
+            args += ['--kept-back', str(self.tmp / 'kept-back.tsv')]
+        if held is not None:
+            (self.tmp / 'held-packages.tsv').write_text(held)
+            args += ['--held', str(self.tmp / 'held-packages.tsv')]
         if errors is not None:
             (self.tmp / 'errors.txt').write_text(errors)
             args += ['--errors', str(self.tmp / 'errors.txt')]
@@ -1299,6 +1333,146 @@ class TestTrivyReport(unittest.TestCase):
         # at the inherited high libssl3 one.
         self.assertEqual([(g['id'], g['package']) for g in data['gated']], [('CVE-0000-0003', 'curl')])
         self.assertIn('::warning title=Vulnerability scan (amd64)::', self.annotations)
+
+    def test_findings_are_listed_with_where_their_fix_comes_from(self):
+        data, _ = self.summarise()
+        self.assertEqual(data['classification'], 'layers')
+        by_id = {(f['id'], f['pkg']): f for f in data['findings']}
+        self.assertEqual(len(data['findings']), 5)
+        self.assertEqual(by_id[('CVE-0000-0001', 'libssl3')]['fix_source'], 'ubuntu')
+        self.assertEqual(by_id[('CVE-0000-0004', 'zlib1g')]['fix_source'], '')
+        self.assertEqual(by_id[('GHSA-test-test-test', 'golang.org/x/net')]['fix_source'], 'upstream')
+        self.assertEqual({f['class'] for f in data['findings']}, {'os', 'lang'})
+
+    def test_fix_source(self):
+        self.assertEqual(trivy_report.fix_source(''), '')
+        self.assertEqual(trivy_report.fix_source('2.9.12+dfsg-5ubuntu4.15+esm1'), 'esm')
+        self.assertEqual(trivy_report.fix_source('1.0~esm2'), 'esm')
+        self.assertEqual(trivy_report.fix_source('1.0-1ubuntu0.2, 1.0-1ubuntu0.2+esm1'), 'ubuntu')
+        self.assertEqual(trivy_report.fix_source('1.21.1ubuntu2.7'), 'ubuntu')
+        # "esm" elsewhere in a version isn't an ESM build.
+        self.assertEqual(trivy_report.fix_source('1.0-resmooth1'), 'ubuntu')
+
+    def test_upgraded_upstream_packages_stay_inherited(self):
+        # After the build upgrades libssl3, Trivy places it in the app's layer.
+        report = json.loads(json.dumps(TRIVY_REPORT))
+        for v in report['Results'][0]['Vulnerabilities']:
+            if v['PkgName'] == 'libssl3':
+                v['Layer'] = {'DiffID': 'sha256:app1'}
+        (self.tmp / 'upgraded.json').write_text(json.dumps(report))
+        (self.tmp / 'sbom-full.json').write_text(json.dumps({
+            'bomFormat': 'CycloneDX', 'metadata': {'component': {'type': 'container', 'name': 'atv-ci:amd64'}},
+            'components': [
+                {'name': 'libssl3', 'version': '3.0.15-1', 'purl': 'pkg:deb/debian/libssl3@3.0.15-1'},
+                {'name': 'zlib1g', 'version': '1:1.2.13', 'purl': 'pkg:deb/debian/zlib1g@1:1.2.13'},
+                {'name': 'nginx', 'version': '1.22.1-9', 'purl': 'pkg:deb/debian/nginx@1.22.1-9'},
+                {'name': 'golang.org/x/net', 'version': 'v0.30.0', 'purl': 'pkg:golang/golang.org/x/net@v0.30.0'}]}))
+        data, md = self.summarise(report='upgraded.json', sbom='sbom-full.json',
+                                  packages='libssl3\t3.0.14-1\nzlib1g\t1:1.2.13\n')
+        self.assertEqual(data['classification'], 'packages')
+        self.assertTrue(data['complete'], data['errors'])
+        by_pkg = {f['pkg']: f for f in data['findings']}
+        self.assertEqual((by_pkg['libssl3']['origin'], by_pkg['libssl3']['upgraded']), ('upstream', True))
+        self.assertEqual((by_pkg['zlib1g']['origin'], by_pkg['zlib1g']['upgraded']), ('upstream', False))
+        self.assertEqual(by_pkg['nginx']['origin'], 'app')
+        self.assertEqual(by_pkg['curl']['origin'], 'app')
+        # Language packages are still placed by layer.
+        self.assertEqual(by_pkg['golang.org/x/net']['origin'], 'upstream')
+        self.assertEqual([(g['id'], g['package']) for g in data['gated']], [('CVE-0000-0003', 'curl')])
+        self.assertEqual(data['upgraded_packages'], 1)
+        self.assertIn('this build updated 1 of them', md)
+        self.assertIn("fixed in Ubuntu's updates: this app's next build picks the fix up (1)", md)
+
+    def upgraded(self):
+        report = json.loads(json.dumps(TRIVY_REPORT))
+        for v in report['Results'][0]['Vulnerabilities']:
+            if v['PkgName'] == 'libssl3':
+                v['Layer'] = {'DiffID': 'sha256:app1'}
+        (self.tmp / 'upgraded.json').write_text(json.dumps(report))
+        return report
+
+    def test_a_finding_the_upgrade_brought_in_is_this_apps(self):
+        # Upstream's own libssl3 didn't have the finding: this build's update did.
+        report = self.upgraded()
+        others = [v for v in report['Results'][0]['Vulnerabilities'] if v['PkgName'] != 'libssl3']
+        data, md = self.summarise(report='upgraded.json', packages='libssl3\t3.0.14-1\nzlib1g\t1:1.2.13\n',
+                                  upstream_vulns=others)
+        self.assertTrue(data['complete'], data['errors'])
+        by_pkg = {f['pkg']: f for f in data['findings']}
+        self.assertEqual(by_pkg['libssl3']['origin'], 'upgrade')
+        self.assertEqual(by_pkg['zlib1g']['origin'], 'upstream')
+        self.assertIn("Introduced by this build's update of an upstream package", md)
+        # A fixable high finding the update brought in goes to the release gate.
+        self.assertIn(('CVE-0000-0001', 'libssl3'), [(g['id'], g['pkg']) for g in data['gated']])
+        self.assertEqual(trivy_report.main(['gate', str(self.tmp / 'scan.json')]), 1)
+
+    def test_an_upgraded_package_that_upstream_had_the_finding_in_stays_inherited(self):
+        # Upstream's 3.0.14-1 had CVE-0000-0001 too: updating didn't bring it in,
+        # so it is upstream's and doesn't block a release.
+        self.upgraded()
+        data, _ = self.summarise(report='upgraded.json', packages='libssl3\t3.0.14-1\nzlib1g\t1:1.2.13\n')
+        self.assertTrue(data['complete'], data['errors'])
+        ssl = [f for f in data['findings'] if f['pkg'] == 'libssl3']
+        self.assertTrue(ssl and all(f['origin'] == 'upstream' and f['upgraded'] for f in ssl), ssl)
+        self.assertNotIn('libssl3', [g['pkg'] for g in data['gated']])
+
+    def test_only_our_findings_with_a_fix_the_build_can_install_block(self):
+        cases = {  # (layer, fixed version) -> blocks
+            ('sha256:app1', '1.2-0ubuntu1'): 1,
+            ('sha256:app1', ''): 0,                          # no fix yet
+            ('sha256:app1', '1.2-0ubuntu1+esm1'): 0,         # only in Ubuntu Pro
+            ('sha256:app1', '1.2-0ubuntu1+esm1, 1.2-0ubuntu2'): 1,
+            ('sha256:base1', '1.2-0ubuntu1'): 0,             # inherited
+            ('sha256:base1', ''): 0,
+        }
+        for (layer, fixed), blocks in cases.items():
+            report = json.loads(json.dumps(TRIVY_REPORT))
+            report['Results'][0]['Vulnerabilities'] = [trivy_vuln('CVE-2026-0030', 'jq', '1.1', 'CRITICAL', layer, fixed)]
+            (self.tmp / 'one.json').write_text(json.dumps(report))
+            data, _ = self.summarise(report='one.json')
+            self.assertTrue(data['complete'], data['errors'])
+            with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                self.assertEqual(trivy_report.main(['gate', str(self.tmp / 'scan.json')]), blocks, (layer, fixed))
+
+    def test_release_notes_keep_upgrade_findings_apart_from_inherited_ones(self):
+        report = self.upgraded()
+        others = [v for v in report['Results'][0]['Vulnerabilities'] if v['PkgName'] != 'libssl3']
+        self.summarise(report='upgraded.json', packages='libssl3\t3.0.14-1\nzlib1g\t1:1.2.13\n', upstream_vulns=others)
+        with redirect_stdout(io.StringIO()) as out:
+            trivy_report.main(['release-notes', str(self.tmp / 'scan.json')])
+        notes = out.getvalue()
+        self.assertIn('brought in by updating upstream packages: 0 critical, 1 high, 1 in all', notes)
+        self.assertIn('inherited from upstream: 0 critical, 0 high,', notes)
+
+    def test_upgraded_packages_need_upstreams_own_scan(self):
+        self.upgraded()
+        data, md = self.summarise(report='upgraded.json', packages='libssl3\t3.0.14-1\n', upstream_report=False)
+        self.assertFalse(data['complete'])
+        self.assertTrue(any("no scan of upstream's own image" in e for e in data['errors']), data['errors'])
+
+    def test_kept_back_packages_are_listed(self):
+        data, md = self.summarise(packages='libssl3\t3.0.14-1\n', kept_back='libssl3\t3.0.14-1\t3.0.15-1\n')
+        self.assertEqual(data['kept_back'], [['libssl3', '3.0.14-1', '3.0.15-1']])
+        self.assertIn('Kept back by the build', md)
+        data, _ = self.summarise(packages='libssl3\t3.0.14-1\n', kept_back='libssl3 3.0.14-1\n')
+        self.assertFalse(data['complete'])
+
+    def test_held_packages_are_listed(self):
+        held = "usbmuxd2\t1.0.0-1\tlisted as upstream's own build\n"
+        data, md = self.summarise(packages='usbmuxd2\t1.0.0-1\n', held=held)
+        self.assertEqual(data['held'], [['usbmuxd2', '1.0.0-1', "listed as upstream's own build"]])
+        self.assertIn("Held at upstream's version by the build's upgrade (1): usbmuxd2 1.0.0-1", md)
+        data, _ = self.summarise(packages='usbmuxd2\t1.0.0-1\n', held='usbmuxd2\t1.0.0-1\n')
+        self.assertFalse(data['complete'])
+        # An image built before the list existed simply has none.
+        data, _ = self.summarise(packages='usbmuxd2\t1.0.0-1\n')
+        self.assertIsNone(data['held'])
+
+    def test_unusable_package_list_is_a_scan_problem(self):
+        data, md = self.summarise(packages='not a package list\n')
+        self.assertFalse(data['complete'])
+        self.assertTrue(any("upstream's package list is unusable" in e for e in data['errors']), data['errors'])
+        self.assertEqual(self.run_gate(), 1)
 
     def test_without_upstream_layers_origins_are_unknown(self):
         data, md = self.summarise(upstream='missing.json')
@@ -1619,7 +1793,7 @@ class TestUpstreamSource(unittest.TestCase):
 class FakeApp:
     """A stand-in for the Ingress proxy: an HTML page referencing assets."""
 
-    def __init__(self, assets=3, js_type='application/javascript'):
+    def __init__(self, assets=3, js_type='application/javascript', refuse_double_encoding=True):
         import http.server
         import threading
         app = self
@@ -1635,21 +1809,31 @@ class FakeApp:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def double_encoded(self):
+                # As the Nginx rule: a %25 before any query is refused.
+                if refuse_double_encoding and '%25' in self.path.split('?', 1)[0]:
+                    self.send(400, 'text/plain', b'bad request')
+                    return True
+                return False
+
             def do_GET(self):
-                if self.path == '/':
+                if self.double_encoded():
+                    return
+                if self.path.split('?', 1)[0] == '/':
                     refs = ''.join(f'<script src="/api/hassio_ingress/CItoken/assets/c{i}.js"></script>'
                                    for i in range(assets))
                     self.send(200, 'text/html', ('<html><head><style id="haos-atv-fluid-layout"></style></head>'
                                                  f'<body>{refs}</body></html>').encode())
                 elif self.path.startswith('/assets/'):
                     self.send(200, app.js_type, b'console.log(1)')
-                elif self.path == '/api/version':
+                elif self.path.split('?', 1)[0] == '/api/version':
                     self.send(200, 'application/json', b'{"code":200}')
                 else:
                     self.send(404, 'text/plain', b'not found')
 
             def do_POST(self):
-                self.send(404, 'text/plain', b'not found')
+                if not self.double_encoded():
+                    self.send(404, 'text/plain', b'not found')
 
         self.js_type = js_type
         self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -1657,7 +1841,12 @@ class FakeApp:
         self.client = ingress.Client(f'http://127.0.0.1:{self.server.server_port}', '/api/hassio_ingress/CItoken')
 
     def check(self):
-        return ingress.check_app(self.client, skip_ws=True)
+        # The malformed requests test Nginx's own limits, which this server
+        # doesn't have; TestIngressCheck checks that they are sent.
+        with mock.patch.object(ingress, 'malformed_requests', return_value=[]) as sent:
+            result = ingress.check_app(self.client, skip_ws=True)
+        self.malformed_sent = sent.called
+        return result
 
     def close(self):
         self.server.shutdown()
@@ -1671,13 +1860,105 @@ class TestIngressCheck(unittest.TestCase):
         return app
 
     def test_passes_a_good_app(self):
-        failures, notes = self.app().check()
+        app = self.app()
+        failures, notes = app.check()
         self.assertEqual(failures, [])
         self.assertIn('checked index.html and 3 assets', notes)
+        self.assertTrue(app.malformed_sent)
+
+    def test_double_encoded_paths_passed_on_fail(self):
+        failures, _ = self.app(refuse_double_encoding=False).check()
+        self.assertEqual(len(failures), 5)
+        self.assertTrue(all('want 400 (encoded percent sign)' in f for f in failures), failures)
+
+    def test_malformed_requests_a_proxy_lets_through_fail(self):
+        # A proxy that passes everything on: each case must be reported, and
+        # only the request line that isn't HTTP is answered as Nginx does.
+        def passes_everything(head):
+            if head.startswith(b'NOT A REQUEST'):
+                return b'HTTP/1.1 400 Bad Request\r\n\r\n'
+            return b'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n'
+        failures = ingress.malformed_requests(self.raw_server(passes_everything))
+        self.assertEqual(len(failures), 5, failures)
+        self.assertTrue(any(f.startswith('a 20 kB request line: got 404') for f in failures), failures)
+        self.assertFalse(any('not HTTP' in f for f in failures), failures)
+        self.assertIn('after the malformed requests, GET /api/version returned 404', failures)
+
+    def test_malformed_requests_pass_when_refused_as_nginx_does(self):
+        def like_nginx(head):
+            line = head.split(b'\r\n', 1)[0]
+            if len(line) > 8192:
+                status = b'414 Request-URI Too Large'
+            elif b'X-Big:' in head:
+                status = b'400 Bad Request'
+            elif not line.endswith(b'HTTP/1.1'):
+                status = b'400 Bad Request'
+            elif b'Content-Length: 5368709120' in head:
+                status = b'413 Request Entity Too Large'
+            elif b'Content-Length: -1' in head:
+                status = b'400 Bad Request'
+            else:
+                status = b'200 OK'
+            return b'HTTP/1.1 ' + status + b'\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+        self.assertEqual(ingress.malformed_requests(self.raw_server(like_nginx)), [])
+
+    def test_raw_status(self):
+        replies = {b'GET': b'HTTP/1.1 200 OK\r\n\r\n', b'BAD': b'HTTP/1.1 400 Bad Request\r\n\r\n',
+                   b'NIN': b'<html>no status line</html>', b'CLO': b''}
+        client = self.raw_server(lambda head: replies[head[:3]])
+        self.assertEqual(ingress.raw_status(client, b'GET /api/version HTTP/1.1\r\nHost: x\r\n\r\n'), 200)
+        self.assertEqual(ingress.raw_status(client, b'BAD REQUEST\r\n\r\n'), 400)
+        # No status line, or the connection closed without a reply: 0, never a guess.
+        self.assertEqual(ingress.raw_status(client, b'NINE\r\n\r\n'), 0)
+        self.assertEqual(ingress.raw_status(client, b'CLOSE\r\n\r\n'), 0)
+
+    def raw_server(self, reply):
+        """A socket server that reads one request's head and sends reply(head).
+
+        Python's http.server answers some malformed requests differently from
+        one version to the next (with or without a status line), so the
+        checker's own logic is tested against fixed replies here. The real
+        Nginx limits are checked by the integration test."""
+        import socket
+        import threading
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(('127.0.0.1', 0))
+        srv.listen(16)
+        srv.settimeout(0.2)
+        stop = threading.Event()
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    continue
+                with conn:
+                    conn.settimeout(5)
+                    head = b''
+                    try:
+                        while b'\r\n\r\n' not in head and len(head) < 65536:
+                            chunk = conn.recv(65536)
+                            if not chunk:
+                                break
+                            head += chunk
+                        conn.sendall(reply(head))
+                    except OSError:
+                        pass
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+
+        def close():
+            stop.set()
+            thread.join(2)
+            srv.close()
+        self.addCleanup(close)
+        return ingress.Client(f'http://127.0.0.1:{srv.getsockname()[1]}', '/api/hassio_ingress/CItoken')
 
     def test_html_served_for_javascript_fails(self):
         failures, _ = self.app(js_type='text/html').check()
-        self.assertEqual(len(failures), 3)
+        self.assertEqual(len(failures), 3, failures)
         self.assertIn("served as 'text/html'", failures[0])
 
     def test_charset_parameter_is_accepted(self):
@@ -1687,7 +1968,7 @@ class TestIngressCheck(unittest.TestCase):
     def test_too_many_assets_fails_instead_of_passing(self):
         with mock.patch.object(ingress, 'MAX_ASSETS', 10):
             failures, _ = self.app(assets=15).check()
-        self.assertEqual(len(failures), 1)
+        self.assertEqual(len(failures), 1, failures)
         self.assertIn('stopped after 10 assets with 5 more not checked', failures[0])
 
 
@@ -1804,6 +2085,1042 @@ class TestBlueprint(unittest.TestCase):
         for body in fixture['bodies']:
             decoded = json.loads(base64.b64decode(body['body_base64']))
             self.assertEqual(decoded, {'title': body['title'], 'message': body['message']}, body['name'])
+
+
+def assessment(**overrides):
+    a = {
+        'ids': ['GHSA-aaaa-bbbb-cccc'], 'package': 'left-pad', 'source': 'npm-prod', 'severity': 'high',
+        'present': 'no', 'present_evidence': 'not in the bundle', 'reachable': 'no',
+        'reachable_evidence': 'not in the bundle', 'attacker_access': 'n/a', 'impact': 'none',
+        'compensating_controls': [], 'upstream_fix': 'left-pad 2', 'upstream_refs': [], 'uncertainty': '',
+        'status': 'not-affected', 'evidence': ['grep of the bundle'], 'reviewed': '2026-12-22',
+        'versions': ['1.0.0'], 'upstream': 'v0.9.3', 'upstream_digest': 'sha256:' + 'e' * 64, 'release': '0.7.0',
+        'wrapper_controls': [], 'review_by': '2027-03-22', 'bundle_check': {'absent': ['left-pad-signature']}}
+    a.update(overrides)
+    return a
+
+
+class TestAssessments(unittest.TestCase):
+    def problems(self, *records):
+        return security_monitor.assessment_problems({'assessments': list(records)})
+
+    def test_the_repository_file_is_complete(self):
+        self.assertEqual(security_monitor.check_assessments(str(ROOT / '.github' / 'inherited-assessments.json')), 0)
+
+    def test_a_complete_record_passes(self):
+        self.assertEqual(self.problems(assessment()), [])
+
+    def test_the_wrapper_controls_match_this_checkout(self):
+        # A change to a file an assessment relies on needs the assessment
+        # checked again; a comment-only change doesn't.
+        self.assertEqual(security_monitor.check_assessments(str(ROOT / '.github' / 'inherited-assessments.json'),
+                                                            root=str(ROOT)), 0)
+        self.assertTrue(any(c['path'] == 'atvloadly/ingress-nginx.conf.template'
+                            for a in json.loads((ROOT / '.github' / 'inherited-assessments.json').read_text())['assessments']
+                            for c in a['wrapper_controls']))
+
+    def test_fingerprints_ignore_comments_and_blank_lines(self):
+        def fp(text):
+            return security_monitor.control_fingerprint('atvloadly/run-haos.sh', text)
+        self.assertEqual(fp('a\nb\n'), fp('# note\na  \n\n  # indented\nb\n'))
+        self.assertNotEqual(fp('a\nb\n'), fp('a\nc\n'))
+
+    def test_every_access_control_is_listed_by_a_record_that_uses_one(self):
+        records = json.loads((ROOT / '.github' / 'inherited-assessments.json').read_text())['assessments']
+        using = [a for a in records if a['wrapper_controls']]
+        self.assertTrue(using)
+        for a in using:
+            self.assertLessEqual(set(security_monitor.ACCESS_CONTROLS), {c['path'] for c in a['wrapper_controls']})
+        for path in security_monitor.ACCESS_CONTROLS:
+            self.assertTrue((ROOT / path).is_file(), path)
+        one = {'path': 'atvloadly/ingress-nginx.conf.template', 'sha256': 'a' * 64}
+        problems = self.problems(assessment(wrapper_controls=[one]))
+        self.assertTrue(any('but not atvloadly/config.yaml' in p for p in problems), problems)
+        everything = [{'path': p, 'sha256': 'a' * 64} for p in security_monitor.ACCESS_CONTROLS]
+        self.assertEqual(self.problems(assessment(wrapper_controls=everything)), [])
+
+    def test_scope_fields_are_checked(self):
+        bad = {'upstream_digest': 'sha256:short', 'wrapper_controls': [{'path': '../etc/passwd', 'sha256': 'x'}]}
+        problems = self.problems(assessment(**bad))
+        self.assertTrue(any('upstream_digest must be' in p for p in problems), problems)
+        self.assertTrue(any('wrapper_controls must list' in p for p in problems), problems)
+        self.assertTrue(any('lacks' in p and 'wrapper_controls' in p
+                            for p in self.problems({k: v for k, v in assessment().items() if k != 'wrapper_controls'})))
+
+    def test_not_affected_needs_evidence(self):
+        self.assertTrue(any('not-affected needs evidence' in p for p in self.problems(assessment(evidence=[]))))
+        self.assertTrue(any('needs present or reachable to be "no"' in p
+                            for p in self.problems(assessment(present='yes', reachable='unknown',
+                                                              uncertainty='not traced'))))
+
+    def test_mitigated_needs_controls_and_evidence(self):
+        bad = self.problems(assessment(status='mitigated', present='yes', reachable='yes',
+                                       reachable_evidence='called', evidence=[]))
+        self.assertTrue(any('mitigated needs compensating controls' in p for p in bad))
+        ok = self.problems(assessment(status='mitigated', present='yes', reachable='yes', reachable_evidence='called',
+                                      compensating_controls=['Ingress only'], evidence=['integration test']))
+        self.assertEqual(ok, [])
+
+    def test_yes_or_no_needs_its_evidence_and_unknown_needs_uncertainty(self):
+        self.assertTrue(any('present is "no" without present_evidence' in p
+                            for p in self.problems(assessment(present_evidence=''))))
+        self.assertTrue(any('uncertainty must say what' in p
+                            for p in self.problems(assessment(reachable='unknown', status='affected'))))
+
+    def test_shape_and_duplicates(self):
+        self.assertEqual(security_monitor.assessment_problems([]),
+                         ['the file must be a JSON object with an "assessments" list'])
+        self.assertTrue(any('lacks' in p for p in self.problems({'ids': ['X']})))
+        self.assertTrue(any('unknown field(s) severityy' in p for p in self.problems(assessment(severityy='x'))))
+        self.assertTrue(any('status must be one of' in p for p in self.problems(assessment(status='fine'))))
+        self.assertTrue(any('source must be one of' in p for p in self.problems(assessment(source='pypi'))))
+        self.assertTrue(any('reviewed must be a date' in p for p in self.problems(assessment(reviewed='today'))))
+        self.assertTrue(any('assessed twice' in p for p in self.problems(assessment(), assessment())))
+
+    def test_records_are_scoped(self):
+        self.assertTrue(any('versions must list' in p for p in self.problems(assessment(versions=[]))))
+        self.assertTrue(any('upstream must be the upstream tag' in p for p in self.problems(assessment(upstream='main'))))
+        self.assertTrue(any('release must be the app release' in p for p in self.problems(assessment(release='v0.7'))))
+        self.assertTrue(any('review_by is before reviewed' in p
+                            for p in self.problems(assessment(review_by='2026-01-01'))))
+        self.assertTrue(any('lacks' in p and 'review_by' in p
+                            for p in self.problems({k: v for k, v in assessment().items() if k != 'review_by'})))
+
+    def test_a_frontend_package_said_not_to_ship_needs_a_bundle_check(self):
+        no_check = {k: v for k, v in assessment().items() if k != 'bundle_check'}
+        self.assertTrue(any('needs bundle_check.absent' in p for p in self.problems(no_check)))
+        self.assertTrue(any('bundle_check must have' in p
+                            for p in self.problems(assessment(bundle_check={'absent': ['short']}))))
+        # Go and image records don't need one.
+        self.assertEqual(self.problems({**no_check, 'source': 'go'}), [])
+
+
+class TestControlFingerprints(RepoCopy):
+    """On copies of the real files: what reopens an assessment and what doesn't."""
+
+    def prints(self):
+        return {p: security_monitor.file_fingerprint(self.tmp, p) for p in security_monitor.ACCESS_CONTROLS}
+
+    def changed_by(self, path, old, new):
+        """The controls whose fingerprint changes with one edit to one file."""
+        before = self.prints()
+        target = self.tmp / path
+        text = target.read_text(encoding='utf-8')
+        self.assertEqual(text.count(old), 1, f'{old!r} in {path}')
+        target.write_text(text.replace(old, new), encoding='utf-8')
+        after = self.prints()
+        target.write_text(text, encoding='utf-8')
+        return [p for p in before if before[p] != after[p]]
+
+    def test_a_version_only_release_changes_nothing(self):
+        before = self.prints()
+        self.assertTrue(all(before.values()), before)
+        for part in ('patch', 'minor'):
+            repo_tool.set_version(repo_tool.next_version(repo_tool.app_version(self.tmp), part), root=self.tmp)
+        self.assertEqual(self.prints(), before)
+
+    def test_an_upstream_update_is_left_to_the_digest(self):
+        before = self.prints()
+        repo_tool.bump_upstream('v9.9.9', NEW_DIGEST, date='2027-01-02', root=self.tmp)
+        self.assertEqual(self.prints(), before)
+        self.assertEqual(security_monitor.released_scope(self.tmp)['upstream_digest'], NEW_DIGEST)
+
+    def test_descriptions_and_comments_change_nothing(self):
+        config = 'atvloadly/config.yaml'
+        for old, new in (('panel_title: "Apple TV App Manager"', 'panel_title: "ATV"'), ('mdi:apple', 'mdi:television'),
+                         ('backup: cold\n', '# a note\nbackup: cold\n'),
+                         ('description: "Sideload apps', 'description: "Put apps')):
+            self.assertEqual(self.changed_by(config, old, new), [], old)
+
+    def test_ingress_and_administrator_settings_count(self):
+        config = 'atvloadly/config.yaml'
+        for old, new in (
+                ('panel_admin: true', 'panel_admin: false'), ('panel_admin: true\n', ''),
+                ('ingress: true', 'ingress: false'), ('ingress_port: 18099', 'ingress_port: 0'),
+                ('host_network: true', 'host_network: false'), ('hassio_api: false', 'hassio_api: true'),
+                # Keys that aren't there today, and one hidden after a descriptive key.
+                ('init: false\n', 'init: false\nports:\n  80/tcp: 8080\n'),
+                ('panel_icon: "mdi:apple"\n', 'panel_icon: "mdi:apple"\n"panel_admin": false\n'),
+                ('mcp_enabled: false', 'mcp_enabled: true')):
+            self.assertEqual(self.changed_by(config, old, new), [config], (old, new))
+
+    def test_startup_controls_count(self):
+        for path, old, new in (
+                ('atvloadly/Dockerfile', '"--", "/run-haos.sh"]', '"--", "/entrypoint.sh"]'),
+                ('atvloadly/Dockerfile', ' && sh /usr/local/share/atvloadly/check-upstream-entrypoint.sh /entrypoint.sh \\\n', ''),
+                ('atvloadly/run-haos.sh', 'INGRESS_LISTEN="$INGRESS_HOST:18099"', 'INGRESS_LISTEN="0.0.0.0:18099"'),
+                ('atvloadly/run-haos.sh', 'unset MCP_ENABLED MCP_TOKEN LISTEN_ADDR CONFIG_FILE\n', ''),
+                ('atvloadly/run-haos.sh', 'LISTEN_ADDR="unix:$BACKEND_SOCKET"', 'LISTEN_ADDR="0.0.0.0:80"'),
+                ('atvloadly/ingress-nginx.conf.template', '        deny all;\n', ''),
+                ('atvloadly/mcp-nginx.conf.template', '    location / { return 404; }\n', ''),
+                ('atvloadly/check-upstream-entrypoint.sh', 'fail "the server is not started with exec"', 'true')):
+            self.assertEqual(self.changed_by(path, old, new), [path], (path, old))
+
+
+# The fixture without curl's: nothing critical or high in the app's own packages.
+OTHERS = [v for v in TRIVY_REPORT['Results'][0]['Vulnerabilities'] if v['PkgName'] != 'curl']
+
+
+class TestSecurityMonitor(unittest.TestCase):
+    """compare and issues over a release's report and today's scans."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.scans, self.base = self.tmp / 'scans', self.tmp / 'base'
+        (self.scans / 'upstream-source').mkdir(parents=True)
+        self.base.mkdir()
+        self.audit = {'auditReportVersion': 2, 'vulnerabilities': {
+            'left-pad': {'via': [{'url': 'https://github.com/advisories/GHSA-aaaa-bbbb-cccc', 'severity': 'high',
+                                  'title': 'left-pad pads too much', 'range': '<2'}]}}}
+        self.source = {'complete': True, 'tag': 'v0.9.3', 'commit': 'c' * 40, 'errors': [],
+                       'npm_prod_packages': [{'name': 'left-pad', 'severity': 'high', 'versions': ['1.0.0']}],
+                       'go': [{'id': 'GO-2026-0001', 'module': 'example.com/m', 'version': 'v1', 'fixed': 'v2',
+                               'level': 'imported', 'summary': 'm is broken'}]}
+        self.assessments = {'assessments': [assessment()]}
+        self.release, self.digests = 'v0.7.1', {'amd64': '1' * 64, 'aarch64': '2' * 64}
+        # The release's own files, as security-scan.yml extracts them.
+        self.release_tree = self.tmp / 'released'
+        (self.release_tree / 'atvloadly').mkdir(parents=True)
+        self.release_files()
+
+    def release_files(self, digest='e' * 64, proxy='allow 172.30.32.2;\ndeny all;\n', version='0.7.1'):
+        for path in security_monitor.ACCESS_CONTROLS:
+            (self.release_tree / path).write_text(f'the contents of {path}\n')
+        (self.release_tree / 'atvloadly' / 'config.yaml').write_text(f'version: "{version}"\npanel_admin: true\n')
+        (self.release_tree / 'atvloadly' / 'Dockerfile').write_text(
+            f'ARG X\nFROM ghcr.io/bitxeno/atvloadly:v0.9.3@sha256:{digest}\n')
+        (self.release_tree / 'atvloadly' / 'ingress-nginx.conf.template').write_text(proxy)
+
+    def write(self, path, data):
+        path.write_text(json.dumps(data))
+
+    def scan(self, arch, report, image):
+        """Today's scan files for one architecture, as scan-image.sh leaves them."""
+        platform = dict(security_monitor.ARCHES)[arch]
+        self.write(self.scans / f'vuln-{arch}.json', report)
+        self.write(self.scans / f'upstream-image-{arch}.json',
+                   {platform: {'rootfs': {'diff_ids': ['sha256:base1', 'sha256:base2']}}})
+        self.write(self.scans / f'sbom-{arch}.cdx.json', {'bomFormat': 'CycloneDX', 'metadata': {'component': {'name': image}}})
+        with redirect_stdout(io.StringIO()):
+            trivy_report.main(['summary', '--report', str(self.scans / f'vuln-{arch}.json'),
+                               '--sbom', str(self.scans / f'sbom-{arch}.cdx.json'),
+                               '--upstream-config', str(self.scans / f'upstream-image-{arch}.json'),
+                               '--upstream-packages', str(self.scans / f'upstream-packages-{arch}.tsv'),
+                               '--platform', platform, '--arch', arch, '--image', image, '--upstream-tag', 'v0.9.3',
+                               '--markdown', str(self.scans / f'scan-{arch}.md'),
+                               '--counts', str(self.scans / f'scan-{arch}.json')])
+
+    def report(self, arch, vulns):
+        r = json.loads(json.dumps(TRIVY_REPORT))
+        image = f'ghcr.io/o/atvloadly-haos-{arch}@sha256:{self.digests[arch]}'
+        r['ArtifactName'] = image
+        r['Metadata']['ImageConfig']['architecture'] = trivy_report.TRIVY_ARCH[arch]
+        r['Results'][0]['Vulnerabilities'] = vulns
+        return r, image
+
+    def prepare(self, today_extra=(), release_vulns=None):
+        for arch in ('amd64', 'aarch64'):
+            then = release_vulns if release_vulns is not None else list(TRIVY_REPORT['Results'][0]['Vulnerabilities'])
+            base, image = self.report(arch, then)
+            self.write(self.base / f'vulnerabilities-{arch}.json', base)
+            today, _ = self.report(arch, list(TRIVY_REPORT['Results'][0]['Vulnerabilities']) + list(today_extra))
+            self.scan(arch, today, image)
+        self.write(self.scans / 'upstream-source' / 'upstream-source.json', self.source)
+        self.write(self.scans / 'upstream-source' / 'npm-audit-prod.json', self.audit)
+        self.write(self.base / 'upstream-source-upstream-source.json', self.source)
+        self.write(self.base / 'upstream-source-npm-audit-prod.json', self.audit)
+        self.write(self.tmp / 'assessments.json', self.assessments)
+        self.extras()
+
+    def extras(self, moved=None, bundle_ok=True):
+        """The tag check and the bundle check, as security-scan.yml leaves them."""
+        tags = {}
+        for arch in ('amd64', 'aarch64'):
+            digest = f'sha256:{self.digests[arch]}'
+            tags[arch] = {'tag': f'ghcr.io/o/atvloadly-haos-{arch}:0.7.1', 'digest': moved if moved else digest,
+                          'error': ''}
+            self.write(self.scans / f'bundle-{arch}.json', {'complete': True, 'errors': [], 'results': [
+                {'ids': ['GHSA-aaaa-bbbb-cccc'], 'package': 'left-pad', 'ok': bundle_ok,
+                 'problems': [] if bundle_ok else ["'left-pad-signature' is in the bundle"]}]})
+        self.write(self.scans / 'tags.json', tags)
+
+    def compare(self, today=datetime.date(2026, 12, 23), released=True):
+        return security_monitor.compare(self.release, str(self.scans), str(self.base), str(self.tmp / 'assessments.json'),
+                                        released_tree=str(self.release_tree) if released else None, today=today)
+
+    def test_new_findings_fixes_and_rebuilds(self):
+        # A new high in an OS package, with a fix in Ubuntu's updates; and the
+        # zlib1g low, which had no fix at release and has one now.
+        new = trivy_vuln('CVE-2026-0010', 'libxml2', '2.9.13', 'HIGH', 'sha256:base1', '2.9.13+dfsg-1ubuntu0.5')
+        zlib_then = [v for v in TRIVY_REPORT['Results'][0]['Vulnerabilities'] if v['PkgName'] != 'zlib1g']
+        zlib_then.append(trivy_vuln('CVE-0000-0004', 'zlib1g', '1:1.2.13', 'LOW', 'sha256:base2'))
+        self.prepare(today_extra=[new], release_vulns=zlib_then)
+        m = self.compare()
+        self.assertTrue(m['complete'], m['errors'])
+        self.assertEqual([f['id'] for f in m['images']['amd64']['new']], ['CVE-2026-0010'])
+        # The release's report had no fix for zlib1g either (same fixture); nothing newly fixed.
+        self.assertEqual(m['images']['amd64']['newly_fixed'], [])
+        rebuild = {(f['id'], f['pkg']): f['arches'] for f in m['rebuild']}
+        self.assertEqual(rebuild[('CVE-2026-0010', 'libxml2')], ['amd64', 'aarch64'])
+        # curl, critical and fixable, is the app's own: a rebuild fixes it too.
+        self.assertIn(('CVE-0000-0003', 'curl'), rebuild)
+        self.assertEqual(m['assess'][0]['id'], 'GO-2026-0001')
+
+    def test_a_fix_that_appears_after_the_release(self):
+        old = trivy_vuln('CVE-2026-0011', 'libyaml-0-2', '0.2.2', 'HIGH', 'sha256:base1')
+        now = trivy_vuln('CVE-2026-0011', 'libyaml-0-2', '0.2.2', 'HIGH', 'sha256:base1', '0.2.2-1ubuntu0.1')
+        base = list(TRIVY_REPORT['Results'][0]['Vulnerabilities']) + [old]
+        for arch in ('amd64', 'aarch64'):
+            r, image = self.report(arch, base)
+            self.write(self.base / f'vulnerabilities-{arch}.json', r)
+            r2, _ = self.report(arch, list(TRIVY_REPORT['Results'][0]['Vulnerabilities']) + [now])
+            self.scan(arch, r2, image)
+        self.prepare_source_only()
+        m = self.compare()
+        self.assertEqual([f['id'] for f in m['images']['aarch64']['newly_fixed']], ['CVE-2026-0011'])
+        self.assertIn('CVE-2026-0011', [f['id'] for f in m['rebuild']])
+
+    def prepare_source_only(self):
+        self.write(self.scans / 'upstream-source' / 'upstream-source.json', self.source)
+        self.write(self.scans / 'upstream-source' / 'npm-audit-prod.json', self.audit)
+        self.write(self.base / 'upstream-source-upstream-source.json', self.source)
+        self.write(self.base / 'upstream-source-npm-audit-prod.json', self.audit)
+        self.write(self.tmp / 'assessments.json', self.assessments)
+        self.extras()
+
+    def test_esm_only_fixes_are_for_assessment_not_rebuild(self):
+        esm = trivy_vuln('CVE-2026-0012', 'libtiff5', '4.3.0', 'HIGH', 'sha256:base1', '4.3.0-6ubuntu0.10+esm1')
+        self.prepare(today_extra=[esm])
+        m = self.compare()
+        self.assertNotIn('CVE-2026-0012', [f['id'] for f in m['rebuild']])
+        self.assertIn(('CVE-2026-0012', 'libtiff5'), [(a['id'], a['pkg']) for a in m['assess']])
+
+    def test_assessed_advisories_are_tracked_not_raised(self):
+        self.prepare()
+        m = self.compare()
+        self.assertEqual([(t['id'], t['status']) for t in m['tracked']], [('GHSA-aaaa-bbbb-cccc', 'not-affected')])
+        self.assertNotIn('GHSA-aaaa-bbbb-cccc', [a['id'] for a in m['assess']])
+
+    def test_incomplete_parts_are_reported_not_clean(self):
+        self.prepare()
+        (self.scans / 'scan-aarch64.json').unlink()
+        (self.base / 'upstream-source-npm-audit-prod.json').unlink()
+        m = self.compare()
+        self.assertFalse(m['complete'])
+        self.assertTrue(any('no usable scan summary for aarch64' in e for e in m['errors']), m['errors'])
+        self.assertTrue(any("release's upstream source reports are missing" in e for e in m['errors']))
+        self.assertIn('**Incomplete:**', security_monitor.markdown(m))
+        plan = security_monitor.plan_issues(m, [])
+        self.assertIn('scan', [p['key'] for p in plan if p['op'] == 'create'])
+
+    def test_a_scan_problem_today_is_incomplete(self):
+        self.prepare()
+        data = json.loads((self.scans / 'scan-amd64.json').read_text())
+        data.update(complete=False, errors=['vulnerability scan failed: DB download timed out'])
+        self.write(self.scans / 'scan-amd64.json', data)
+        m = self.compare()
+        self.assertFalse(m['complete'])
+        self.assertEqual(m['images']['amd64']['findings'], [])
+        self.assertTrue(any('DB download timed out' in e for e in m['errors']))
+
+    def test_issues_are_created_updated_and_closed_without_duplicates(self):
+        new = trivy_vuln('CVE-2026-0010', 'libxml2', '2.9.13', 'HIGH', 'sha256:base1', '2.9.13+dfsg-1ubuntu0.5')
+        self.prepare(today_extra=[new])
+        m = self.compare()
+        plan = security_monitor.plan_issues(m, [])
+        self.assertEqual(sorted((p['op'], p['key']) for p in plan),
+                         [('create', 'assess'), ('create', 'rebuild'), ('create', 'wrapper')])
+        rebuild = next(p for p in plan if p['key'] == 'rebuild')
+        self.assertTrue(rebuild['body'].startswith('<!-- security-monitor:rebuild -->'))
+        self.assertIn('bump-version patch', rebuild['body'])
+        # The next day, nothing changed: no operations.
+        existing = [{'number': 10 + n, 'title': p['title'], 'body': p['body']} for n, p in enumerate(plan)]
+        self.assertEqual(security_monitor.plan_issues(m, existing), [])
+        # A changed finding list updates the issue in place.
+        changed = [dict(e) for e in existing]
+        changed[0]['body'] = changed[0]['body'].replace('CVE', 'CVX')
+        ops = security_monitor.plan_issues(m, changed)
+        self.assertEqual([(o['op'], o['number']) for o in ops], [('update', 10)])
+        # A duplicate is closed, and a condition that's gone closes its issue.
+        dup = existing + [{'number': 99, 'title': 'x', 'body': existing[0]['body']}]
+        m['rebuild'] = []
+        ops = security_monitor.plan_issues(m, dup)
+        self.assertIn(('close', 99), [(o['op'], o['number']) for o in ops])
+        self.assertIn(('close', 10), [(o['op'], o['number']) for o in ops])
+
+    def issues_for(self, m, existing=()):
+        plan = security_monitor.plan_issues(m, list(existing))
+        return plan, {p['key']: p for p in plan}
+
+    def as_existing(self, plan):
+        return [{'number': 10 + n, 'title': p['title'], 'body': p['body']} for n, p in enumerate(plan)
+                if p['op'] == 'create']
+
+    def test_an_incomplete_scan_keeps_findings_and_closes_nothing(self):
+        new = trivy_vuln('CVE-2026-0010', 'libxml2', '2.9.13', 'HIGH', 'sha256:base1', '2.9.13+dfsg-1ubuntu0.5')
+        self.prepare(today_extra=[new])
+        existing = self.as_existing(security_monitor.plan_issues(self.compare(), []))
+        self.assertEqual(sorted(e['body'].splitlines()[0] for e in existing),
+                         ['<!-- security-monitor:assess -->', '<!-- security-monitor:rebuild -->',
+                          '<!-- security-monitor:wrapper -->'])
+        # The next day aarch64's scan fails and amd64 no longer shows the
+        # finding: aarch64 can't say it's fixed, so it stays, and nothing closes.
+        self.prepare()
+        data = json.loads((self.scans / 'scan-aarch64.json').read_text())
+        data.update(complete=False, findings=[], errors=['vulnerability scan failed: DB download timed out'])
+        self.write(self.scans / 'scan-aarch64.json', data)
+        m = self.compare()
+        self.assertNotIn('CVE-2026-0010', [f['id'] for f in m['rebuild']])
+        plan, by_key = self.issues_for(m, existing)
+        self.assertFalse([p for p in plan if p['op'] == 'close'], plan)
+        self.assertIn('scan', by_key)
+        rebuild = next(e for e in existing if 'security-monitor:rebuild' in e['body'])
+        body = by_key['rebuild']['body'] if 'rebuild' in by_key else rebuild['body']
+        self.assertIn('CVE-2026-0010', body)
+        self.assertIn('carried over from an earlier scan', by_key.get('rebuild', {}).get('body', 'carried over from an earlier scan'))
+        # Once both scans complete without it, it goes (curl, still fixable, keeps the issue open).
+        self.prepare()
+        plan, by_key = self.issues_for(self.compare(), existing)
+        self.assertEqual(by_key['rebuild']['op'], 'update')
+        self.assertNotIn('CVE-2026-0010', by_key['rebuild']['body'])
+        self.assertNotIn('carried over', by_key['rebuild']['body'])
+
+    def test_a_failed_source_scan_keeps_the_assessment_issue(self):
+        self.prepare()
+        existing = self.as_existing(security_monitor.plan_issues(self.compare(), []))
+        self.assertTrue(any('GO-2026-0001' in e['body'] for e in existing))
+        (self.scans / 'upstream-source' / 'upstream-source.json').write_text(json.dumps({'complete': False,
+                                                                                          'errors': ['npm failed']}))
+        m = self.compare()
+        self.assertEqual(m['assess'], [])
+        plan, by_key = self.issues_for(m, existing)
+        self.assertNotIn('close', [p['op'] for p in plan if p['key'] == 'assess'])
+        self.assertIn('GO-2026-0001', by_key['assess']['body'] if 'assess' in by_key else existing[0]['body'])
+
+    def test_an_unusable_assessments_file_leaves_the_assessment_issue_alone(self):
+        self.prepare()
+        existing = self.as_existing(security_monitor.plan_issues(self.compare(), []))
+        (self.tmp / 'assessments.json').write_text('{"assessments": [{"ids": []}]}')
+        plan, by_key = self.issues_for(self.compare(), existing)
+        self.assertNotIn('assess', by_key)
+        self.assertIn('scan', by_key)
+
+    def test_an_issue_without_recorded_items_is_not_closed_on_an_incomplete_scan(self):
+        self.prepare()
+        (self.scans / 'scan-amd64.json').unlink()
+        old = {'number': 7, 'title': 'old', 'body': '<!-- security-monitor:rebuild -->\nfrom before items were kept'}
+        plan, _ = self.issues_for(self.compare(), [old])
+        self.assertNotIn(7, [p.get('number') for p in plan])
+
+    def test_a_failed_scan_job_closes_nothing(self):
+        # What the issues job writes when the scan job died before comparing:
+        # no record of which parts completed, so nothing may be called fixed.
+        m = {'release': 'v0.7.1', 'rebuild': [], 'assess': [], 'errors': ['the scan job failed before it finished']}
+        items = {
+            'rebuild': {'id': 'CVE-1', 'pkg': 'libc6', 'package': 'libc6', 'severity': 'HIGH', 'installed': '1',
+                        'fixed': '2', 'arches': ['amd64'], 'parts': ['amd64']},
+            'assess': {'id': 'GHSA-1', 'pkg': 'axios', 'source': 'npm-prod', 'severity': 'HIGH', 'detail': 'd',
+                       'reason': 'no assessment', 'parts': ['source']},
+            'tag': {'id': 'x:0.7.1', 'pkg': 'amd64', 'arch': 'amd64', 'tag': 'x:0.7.1', 'now': 'sha256:b',
+                    'released': 'sha256:a', 'parts': ['tags']},
+        }
+        existing = [{'number': n, 'title': k,
+                     'body': f'<!-- security-monitor:{k} -->\nbefore\n{security_monitor.items_comment([items[k]])}'}
+                    for n, k in ((3, 'rebuild'), (4, 'assess'), (5, 'tag'))]
+        plan = security_monitor.plan_issues(m, existing)
+        self.assertFalse([p for p in plan if p['op'] == 'close'], plan)
+        self.assertEqual([p['key'] for p in plan if p['op'] == 'create'], ['scan'])
+
+    def released(self, tag, vulns):
+        """A new release, with images of its own, whose reports and first scans have vulns."""
+        n = int(tag.rsplit('.', 1)[1])
+        self.release, self.digests = tag, {'amd64': f'{n}a' * 32, 'aarch64': f'{n}b' * 32}
+        self.prepare(release_vulns=vulns)
+        for arch in ('amd64', 'aarch64'):
+            self.scan(arch, *self.report(arch, vulns))
+
+    def scan_fails(self, arch):
+        data = json.loads((self.scans / f'scan-{arch}.json').read_text())
+        data.update(complete=False, findings=[], errors=['vulnerability scan failed: DB download timed out'])
+        self.write(self.scans / f'scan-{arch}.json', data)
+
+    def only_on(self, arch, vuln):
+        """Today's scans with vuln found on arch alone."""
+        self.prepare()
+        report, image = self.report(arch, list(TRIVY_REPORT['Results'][0]['Vulnerabilities']) + [vuln])
+        self.scan(arch, report, image)
+
+    def arches_in(self, plan, existing, kind, vid):
+        """The architectures the kind's issue records for vid, after the plan."""
+        body = next((p['body'] for p in plan if p['key'] == kind and p['op'] in ('create', 'update')), None)
+        if body is None:
+            body = next(e['body'] for e in existing if f'security-monitor:{kind}' in e['body'])
+        return sorted(next(i['arches'] for i in security_monitor.issue_items(body) if i['id'] == vid))
+
+    def apply(self, plan, existing):
+        """The open issues after a plan, as the issues job leaves them."""
+        by_number = {e['number']: dict(e) for e in existing}
+        for n, p in enumerate(plan):
+            if p['op'] == 'create':
+                by_number[100 + n] = {'number': 100 + n, 'title': p['title'], 'body': p['body']}
+            elif p['op'] == 'update':
+                by_number[p['number']].update(title=p['title'], body=p['body'])
+            elif p['op'] == 'close':
+                by_number.pop(p['number'], None)
+        return list(by_number.values())
+
+    def test_architectures_survive_consecutive_partial_failures(self):
+        # Day 1: both scans complete and find it, on both architectures.
+        fixable = trivy_vuln('CVE-2026-0010', 'libxml2', '2.9.13', 'HIGH', 'sha256:base1', '2.9.13+dfsg-1ubuntu0.5')
+        self.prepare(today_extra=[fixable])
+        existing = self.apply(security_monitor.plan_issues(self.compare(), []), [])
+        self.assertEqual(self.arches_in([], existing, 'rebuild', 'CVE-2026-0010'), ['aarch64', 'amd64'])
+        # Days 2 and 3: amd64 still finds it, aarch64's scan fails. aarch64
+        # can't have been checked, so it stays on the record both days.
+        for day in (2, 3):
+            self.only_on('amd64', fixable)
+            self.scan_fails('aarch64')
+            plan = security_monitor.plan_issues(self.compare(), existing)
+            self.assertFalse([p for p in plan if p['op'] == 'close' and p['key'] == 'rebuild'], plan)
+            self.assertEqual(self.arches_in(plan, existing, 'rebuild', 'CVE-2026-0010'), ['aarch64', 'amd64'], day)
+            existing = self.apply(plan, existing)
+        # Day 4: aarch64 completes without it, so only amd64 is left.
+        self.only_on('amd64', fixable)
+        plan = security_monitor.plan_issues(self.compare(), existing)
+        self.assertEqual(self.arches_in(plan, existing, 'rebuild', 'CVE-2026-0010'), ['amd64'])
+
+    def test_findings_in_our_packages_get_their_own_issue_with_or_without_a_fix(self):
+        # nginx is the app's own (an app layer); no fix exists yet.
+        unfixed = trivy_vuln('CVE-2026-0020', 'nginx', '1.22.1-9', 'CRITICAL', 'sha256:app1')
+        # An inherited one, new too: for assessment, not this issue.
+        inherited = trivy_vuln('CVE-2026-0021', 'libtiff5', '4.3.0', 'HIGH', 'sha256:base1')
+        self.prepare(today_extra=[unfixed, inherited])
+        m = self.compare()
+        self.assertTrue(m['complete'], m['errors'])
+        ours = {(f['id'], f['pkg']): f for f in m['wrapper']}
+        self.assertIn(('CVE-2026-0020', 'nginx'), ours)
+        self.assertEqual(ours[('CVE-2026-0020', 'nginx')]['arches'], ['amd64', 'aarch64'])
+        self.assertNotIn(('CVE-2026-0021', 'libtiff5'), ours)
+        self.assertIn('CVE-2026-0021', [a['id'] for a in m['assess']])
+        # No fix, so it's not a rebuild. curl's, which the release's own report
+        # already had, is outstanding all the same; having a fix, it's both.
+        self.assertNotIn('CVE-2026-0020', [f['id'] for f in m['rebuild']])
+        self.assertFalse(ours[('CVE-0000-0003', 'curl')]['new'])
+        self.assertTrue(ours[('CVE-2026-0020', 'nginx')]['new'])
+        self.assertIn('CVE-0000-0003', [f['id'] for f in m['rebuild']])
+        plan, by_key = self.issues_for(m)
+        self.assertEqual(by_key['wrapper']['op'], 'create')
+        self.assertIn("this app's own packages", by_key['wrapper']['title'])
+        self.assertIn('| Critical | CVE-2026-0020 | nginx (amd64, aarch64) | 1.22.1-9 | none yet | added by this app | '
+                      'v0.7.1 (2026-12-23) |', by_key['wrapper']['body'])
+        self.assertNotIn('CVE-2026-0020', by_key['rebuild']['body'])
+        # It stays while aarch64's scan fails, and closes once both complete without it.
+        existing = self.apply(plan, [])
+        self.prepare(today_extra=[unfixed])
+        self.scan_fails('aarch64')
+        plan = security_monitor.plan_issues(self.compare(), existing)
+        self.assertFalse([p for p in plan if p['op'] == 'close' and p['key'] == 'wrapper'], plan)
+        existing = self.apply(plan, existing)
+        self.released('v0.7.2', OTHERS)
+        plan, by_key = self.issues_for(self.compare(), existing)
+        self.assertEqual(by_key['wrapper']['op'], 'close')
+
+    def gate(self):
+        """The release gate's exit status for each architecture's scan."""
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            return [trivy_report.main(['gate', str(self.scans / f'scan-{arch}.json')]) for arch in ('amd64', 'aarch64')]
+
+    def wrapper_item(self, issues, vid):
+        issue = next((i for i in issues if 'security-monitor:wrapper' in i['body']), None)
+        self.assertIsNotNone(issue, f'the issue for {vid} was closed')
+        return issue, next((i for i in security_monitor.issue_items(issue['body']) if i['id'] == vid), None)
+
+    def test_an_unfixed_finding_is_tracked_across_releases_until_it_is_gone(self):
+        def nginx(severity='HIGH', installed='1.22.1-9'):
+            return trivy_vuln('CVE-2026-0020', 'nginx', installed, severity, 'sha256:app1')
+
+        # v0.7.1 ships with it: it's in the release's own report, so it was
+        # never "new since the release". No fix, so it doesn't block either.
+        self.released('v0.7.1', OTHERS + [nginx()])
+        m = self.compare(today=datetime.date(2026, 12, 23))
+        self.assertTrue(m['complete'], m['errors'])
+        self.assertEqual(m['images']['amd64']['new'], [])
+        self.assertEqual(self.gate(), [0, 0])
+        issues = self.apply(security_monitor.plan_issues(m, []), [])
+        first, item = self.wrapper_item(issues, 'CVE-2026-0020')
+        self.assertEqual((item['since'], item['since_date'], item['arches']), ('v0.7.1', '2026-12-23', ['amd64', 'aarch64']))
+
+        # v0.7.2 and v0.7.3 still have it, v0.7.3 in a newer nginx: the same
+        # issue, still dated from v0.7.1, with nothing closed or announced.
+        for tag, day, installed in (('v0.7.2', 5, '1.22.1-9'), ('v0.7.3', 9, '1.22.1-9ubuntu1')):
+            self.released(tag, OTHERS + [nginx(installed=installed)])
+            self.assertEqual(self.gate(), [0, 0], tag)
+            plan = security_monitor.plan_issues(self.compare(today=datetime.date(2027, 1, day)), issues)
+            self.assertFalse([p for p in plan if p['key'] == 'wrapper' and (p['op'] != 'update' or p.get('comment'))], plan)
+            issues = self.apply(plan, issues)
+            issue, item = self.wrapper_item(issues, 'CVE-2026-0020')
+            self.assertEqual(issue['number'], first['number'])
+            self.assertEqual((item['since'], item['since_date'], item['installed']), ('v0.7.1', '2026-12-23', installed))
+            self.assertIn(f'latest scan of {tag}', issue['body'])
+
+        # The first scan of v0.7.4 fails on aarch64: nothing is lost with the change of release.
+        self.released('v0.7.4', OTHERS + [nginx()])
+        self.scan_fails('aarch64')
+        issues = self.apply(security_monitor.plan_issues(self.compare(), issues), issues)
+        self.assertEqual(sorted(self.wrapper_item(issues, 'CVE-2026-0020')[1]['arches']), ['aarch64', 'amd64'])
+
+        # In v0.7.5 its severity is lowered. It's still there, so it stays.
+        self.released('v0.7.5', OTHERS + [nginx('MEDIUM')])
+        issues = self.apply(security_monitor.plan_issues(self.compare(), issues), issues)
+        issue, item = self.wrapper_item(issues, 'CVE-2026-0020')
+        self.assertEqual((item['severity'], item['was'], item['since']), ('MEDIUM', 'HIGH', 'v0.7.1'))
+        self.assertIn('| Medium (was High) | CVE-2026-0020 |', issue['body'])
+
+        # v0.7.6 is clean on amd64, but aarch64 couldn't be scanned: not closed yet.
+        self.released('v0.7.6', OTHERS)
+        self.scan_fails('aarch64')
+        issues = self.apply(security_monitor.plan_issues(self.compare(), issues), issues)
+        self.assertEqual(self.wrapper_item(issues, 'CVE-2026-0020')[1]['arches'], ['amd64', 'aarch64'])
+
+        # Both complete without it: only now does it close.
+        self.released('v0.7.6', OTHERS)
+        plan, by_key = self.issues_for(self.compare(), issues)
+        self.assertEqual((by_key['wrapper']['op'], by_key['wrapper']['number']), ('close', first['number']))
+        self.assertIn('Complete scans of both v0.7.6 images', by_key['wrapper']['comment'])
+
+    def test_the_commands_the_workflow_runs(self):
+        # compare and issues as security-scan.yml calls them, files and all,
+        # with a bundle check in the assessments.
+        self.released('v0.7.1', OTHERS + [trivy_vuln('CVE-2026-0020', 'nginx', '1.22.1-9', 'HIGH', 'sha256:app1')])
+        out = {n: str(self.tmp / n) for n in ('monitor.json', 'monitor.md', 'existing.json', 'plan.json')}
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(security_monitor.main([
+                'compare', '--release', self.release, '--released-tree', str(self.release_tree), '--scans', str(self.scans),
+                '--baseline', str(self.base), '--assessments', str(self.tmp / 'assessments.json'),
+                '--out', out['monitor.json'], '--markdown', out['monitor.md']]), 0)
+        m = json.loads(pathlib.Path(out['monitor.json']).read_text())
+        self.assertTrue(m['complete'], m['errors'])
+        self.assertEqual(m['bundle']['results'], [{'ids': ['GHSA-aaaa-bbbb-cccc'], 'package': 'left-pad', 'ok': True,
+                                                   'problems': []}])
+        self.assertIn("Outstanding in this app's own packages (1)", pathlib.Path(out['monitor.md']).read_text())
+        pathlib.Path(out['existing.json']).write_text('[]')
+        self.assertEqual(security_monitor.main(['issues', '--monitor', out['monitor.json'], '--existing', out['existing.json'],
+                                                '--out', out['plan.json']]), 0)
+        plan = json.loads(pathlib.Path(out['plan.json']).read_text())
+        self.assertEqual(sorted((p['op'], p['key']) for p in plan),
+                         [('create', 'assess'), ('create', 'rebuild'), ('create', 'wrapper')])
+
+    def test_a_lower_severity_alone_opens_nothing(self):
+        self.released('v0.7.1', OTHERS + [trivy_vuln('CVE-2026-0020', 'nginx', '1.22.1-9', 'MEDIUM', 'sha256:app1')])
+        m = self.compare()
+        self.assertEqual(m['wrapper'], [])
+        self.assertNotIn('wrapper', [p['key'] for p in security_monitor.plan_issues(m, [])])
+
+    def test_a_finding_upstream_now_has_too_moves_to_the_inherited_ones(self):
+        vuln = trivy_vuln('CVE-2026-0022', 'libc6', '2.35-0ubuntu3.9', 'HIGH', 'sha256:base1')
+        self.released('v0.7.1', OTHERS + [vuln])
+        for arch in ('amd64', 'aarch64'):
+            data = json.loads((self.scans / f'scan-{arch}.json').read_text())
+            next(f for f in data['findings'] if f['id'] == 'CVE-2026-0022')['origin'] = 'upgrade'
+            self.write(self.scans / f'scan-{arch}.json', data)
+        issues = self.apply(security_monitor.plan_issues(self.compare(), []), [])
+        # The next release is built on an upstream image that ships that libc6.
+        self.released('v0.7.2', OTHERS + [vuln])
+        m = self.compare()
+        self.assertIn('CVE-2026-0022', [a['id'] for a in m['assess']])
+        plan, by_key = self.issues_for(m, issues)
+        self.assertEqual(by_key['wrapper']['op'], 'close')
+        self.assertIn("CVE-2026-0022 (libc6) is still in the image, but upstream's own image has it too now",
+                      by_key['wrapper']['comment'])
+
+    def test_a_finding_of_unknown_origin_is_tracked_once_as_ours(self):
+        self.released('v0.7.1', OTHERS + [trivy_vuln('CVE-2026-0023', 'libfoo', '1', 'HIGH', '')])
+        m = self.compare()
+        self.assertIn(('CVE-2026-0023', 'unknown'), [(f['id'], f['origin']) for f in m['wrapper']])
+        self.assertNotIn('CVE-2026-0023', [a['id'] for a in m['assess']])
+
+    def test_new_findings_on_an_open_issue_are_said_in_a_comment(self):
+        one = trivy_vuln('CVE-2026-0020', 'nginx', '1.22.1-9', 'HIGH', 'sha256:app1')
+        two = trivy_vuln('CVE-2026-0024', 'jq', '1.6-2.1', 'CRITICAL', 'sha256:app1')
+        self.released('v0.7.1', OTHERS + [one])
+        issues = self.apply(security_monitor.plan_issues(self.compare(), []), [])
+        self.released('v0.7.1', OTHERS + [one, two])
+        plan, by_key = self.issues_for(self.compare(), issues)
+        self.assertEqual(by_key['wrapper']['op'], 'update')
+        self.assertEqual(by_key['wrapper']['comment'], 'New on this list: CVE-2026-0024 (jq).')
+        # Said once: the next day has nothing to do.
+        self.assertEqual(security_monitor.plan_issues(self.compare(), self.apply(plan, issues)), [])
+
+    def test_an_issue_with_many_findings_fits_in_a_github_issue(self):
+        many = [trivy_vuln(f'CVE-2026-1{n:03}', 'libavahi-common3', '0.8-5ubuntu5.2', 'HIGH', 'sha256:app1', '0.8-5ubuntu5.3')
+                for n in range(150)]
+        self.released('v0.7.1', OTHERS + many)
+        for p in security_monitor.plan_issues(self.compare(), []):
+            self.assertLess(len(p['body']), 65536, p['key'])
+
+    def test_a_finding_an_update_of_upstreams_package_brought_in_is_ours(self):
+        brought = trivy_vuln('CVE-2026-0022', 'libc6', '2.35-0ubuntu3.9', 'HIGH', 'sha256:base1')
+        self.prepare(today_extra=[brought])
+        for arch in ('amd64', 'aarch64'):
+            data = json.loads((self.scans / f'scan-{arch}.json').read_text())
+            for f in data['findings']:
+                if f['id'] == 'CVE-2026-0022':
+                    f['origin'] = 'upgrade'
+            self.write(self.scans / f'scan-{arch}.json', data)
+        m = self.compare()
+        self.assertIn(('CVE-2026-0022', 'upgrade'), [(f['id'], f['origin']) for f in m['wrapper']])
+        self.assertNotIn('CVE-2026-0022', [a['id'] for a in m['assess']])
+        self.assertIn("this app's update of an upstream package", security_monitor.wrapper_rows(m['wrapper']))
+
+    def test_assessments_follow_the_released_upstream_image_and_controls(self):
+        proxy = 'allow 172.30.32.2;\ndeny all;\n'
+        controls = [{'path': p, 'sha256': security_monitor.file_fingerprint(self.release_tree, p)}
+                    for p in security_monitor.ACCESS_CONTROLS]
+        cases = {
+            'digest': ({}, {'digest': 'f' * 64}, 'assessed for upstream image sha256:eeeeeeeeeeee…, the release pins '
+                                                  'sha256:ffffffffffff…'),
+            'control changed': ({'wrapper_controls': controls}, {'proxy': 'allow all;\n'},
+                                'relies on atvloadly/ingress-nginx.conf.template, which in the release differs from the one assessed'),
+            'control gone': ({'wrapper_controls': [{'path': 'atvloadly/gone.conf', 'sha256': 'a' * 64}]}, {},
+                             "relies on atvloadly/gone.conf, which the release doesn't have"),
+        }
+        for name, (record, files, reason) in cases.items():
+            self.assessments = {'assessments': [assessment(**record)]}
+            self.prepare()
+            self.release_files(**files)
+            got = {(a['id'], a['reason']) for a in self.compare()['assess']}
+            self.assertIn(('GHSA-aaaa-bbbb-cccc', reason), got, name)
+        # Not reopened: a comment-only change to a control, or another release
+        # of the app that changes nothing the assessment depends on.
+        for name, record, files in (
+                ('comment', {'wrapper_controls': controls}, {'proxy': '# reworded\n' + proxy + '\n# more\n'}),
+                ('release', {'release': '0.6.0', 'wrapper_controls': controls}, {'version': '0.7.2'})):
+            self.assessments = {'assessments': [assessment(**record)]}
+            self.prepare()
+            self.release_files(**files)
+            m = self.compare()
+            self.assertEqual([t['id'] for t in m['tracked'] if t['source'] == 'npm-prod'], ['GHSA-aaaa-bbbb-cccc'], name)
+
+    def test_without_the_released_files_assessments_are_left_alone(self):
+        self.prepare()
+        existing = self.as_existing(security_monitor.plan_issues(self.compare(), []))
+        m = self.compare(released=False)
+        self.assertFalse(m['parts_complete']['assessments'])
+        self.assertTrue(any("the release's own files can't be read" in e for e in m['errors']), m['errors'])
+        plan, by_key = self.issues_for(m, existing)
+        self.assertNotIn('assess', by_key)
+
+    def reopened(self, **record):
+        self.assessments = {'assessments': [assessment(**record)]}
+        self.prepare()
+        return self.compare()
+
+    def test_assessments_reopen_when_their_scope_changes(self):
+        cases = {
+            'versions': ({'versions': ['0.9.0']}, 'assessed for 0.9.0, now 1.0.0'),
+            'upstream': ({'upstream': 'v0.9.2'}, 'assessed for upstream v0.9.2, the release has v0.9.3'),
+            'review': ({'reviewed': '2026-01-01', 'review_by': '2026-06-01'}, 'review was due by 2026-06-01'),
+            'severity': ({'severity': 'moderate'}, 'now HIGH, assessed as moderate'),
+            'fixed': ({'status': 'fixed', 'present': 'yes', 'present_evidence': 'x', 'reachable': 'unknown',
+                       'uncertainty': 'u', 'bundle_check': {'present': ['left-pad-signature']}},
+                      'marked fixed, but still detected'),
+        }
+        for name, (record, reason) in cases.items():
+            m = self.reopened(**record)
+            got = {(a['id'], a['reason']) for a in m['assess']}
+            self.assertIn(('GHSA-aaaa-bbbb-cccc', reason), got, name)
+            self.assertNotIn('GHSA-aaaa-bbbb-cccc', [t['id'] for t in m['tracked']], name)
+
+    def test_a_failing_bundle_check_reopens_and_a_missing_one_is_incomplete(self):
+        self.prepare()
+        self.extras(bundle_ok=False)
+        m = self.compare()
+        self.assertIn(('GHSA-aaaa-bbbb-cccc', "the shipped bundle no longer matches: amd64: 'left-pad-signature' is "
+                       "in the bundle; aarch64: 'left-pad-signature' is in the bundle"),
+                      {(a['id'], a['reason']) for a in m['assess']})
+        (self.scans / 'bundle-aarch64.json').unlink()
+        m = self.compare()
+        self.assertFalse(m['parts_complete']['bundle'])
+        self.assertTrue(any('aarch64 bundle check did not run' in e for e in m['errors']))
+
+    def test_a_moved_tag_is_reported_and_the_release_digest_is_what_counts(self):
+        self.prepare()
+        self.extras(moved='sha256:' + '9' * 64)
+        m = self.compare()
+        self.assertEqual([t['arch'] for t in m['tag']], ['amd64', 'aarch64'])
+        plan, by_key = self.issues_for(m)
+        self.assertIn('has moved', by_key['tag']['title'])
+        self.assertIn('sha256:' + '9' * 64, by_key['tag']['body'])
+        # An unreadable tag is incomplete: an open tag issue stays open.
+        existing = self.as_existing(plan)
+        self.write(self.scans / 'tags.json', {'amd64': {'tag': 't', 'digest': '', 'error': 'registry error'}})
+        plan, _ = self.issues_for(self.compare(), existing)
+        self.assertNotIn(('close', 'tag'), [(p['op'], p['key']) for p in plan])
+        # Back where it was: closed.
+        self.extras()
+        plan, _ = self.issues_for(self.compare(), existing)
+        self.assertIn(('close', 'tag'), [(p['op'], p['key']) for p in plan])
+
+    def test_a_scan_of_another_digest_is_refused(self):
+        self.prepare()
+        data = json.loads((self.scans / 'scan-amd64.json').read_text())
+        data['image'] = 'ghcr.io/o/atvloadly-haos-amd64@sha256:' + '9' * 64
+        self.write(self.scans / 'scan-amd64.json', data)
+        m = self.compare()
+        self.assertFalse(m['images']['amd64']['complete'])
+        self.assertTrue(any('not sha256:' + '1' * 64 in e for e in m['errors']), m['errors'])
+
+    def test_check_bundle(self):
+        records = self.tmp / 'records.json'
+        self.write(records, {'assessments': [assessment()]})
+        binary = self.tmp / 'atvloadly'
+        binary.write_bytes(b'\0ELF AxiosError baseURL:"./" app code')
+        result = security_monitor.check_bundle(str(records), str(binary))
+        self.assertTrue(result['complete'])
+        self.assertEqual(result['results'][0]['ok'], True)
+        binary.write_bytes(b'AxiosError baseURL:"./" left-pad-signature')
+        self.assertEqual(security_monitor.check_bundle(str(records), str(binary))['results'][0]['problems'],
+                         ["'left-pad-signature' is in the bundle"])
+        # Without the frontend in it, an absence proves nothing.
+        binary.write_bytes(b'a Go binary with no web assets')
+        result = security_monitor.check_bundle(str(records), str(binary))
+        self.assertFalse(result['complete'])
+        self.assertIn("doesn't carry the web frontend", result['errors'][0])
+
+    def test_unmarked_issues_are_left_alone(self):
+        self.prepare()
+        m = self.compare()
+        ops = security_monitor.plan_issues(m, [{'number': 5, 'title': 'Someone else', 'body': 'hi'}])
+        self.assertNotIn(5, [o.get('number') for o in ops])
+
+
+@unittest.skipUnless(shutil.which('jq') and shutil.which('bash'), 'needs jq and bash')
+class TestIssuesJob(unittest.TestCase):
+    """security-scan.yml's "Plan and apply" script, run as it is with a stand-in gh."""
+
+    def setUp(self):
+        import yaml
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        w = yaml.safe_load((ROOT / '.github' / 'workflows' / 'security-scan.yml').read_text(encoding='utf-8'))
+        self.script = next(st['run'] for st in w['jobs']['issues']['steps'] if st.get('name') == 'Plan and apply')
+        (self.tmp / 'scripts').symlink_to(ROOT / 'scripts')
+        (self.tmp / 'bin').mkdir()
+        gh = self.tmp / 'bin' / 'gh'
+        gh.write_text('#!/bin/bash\nif [[ "$1 $2" == "issue list" ]]; then cat "$EXISTING"; exit; fi\n'
+                      'printf "%s\\n" "$(printf "%s|" "$@")" >> "$CALLS"\n'
+                      'if [[ "$*" == *--body-file* ]]; then cat body.md >> "$BODIES"; fi\n')
+        gh.chmod(0o755)
+
+    def run_script(self, existing=()):
+        (self.tmp / 'existing-issues.json').write_text(json.dumps(list(existing)))
+        env = {**os.environ, 'PATH': f"{self.tmp / 'bin'}:{os.environ['PATH']}", 'EXISTING': str(self.tmp / 'existing-issues.json'),
+               'CALLS': str(self.tmp / 'calls'), 'BODIES': str(self.tmp / 'bodies'), 'RELEASE': 'v0.7.1',
+               'RUN_URL': 'https://example.com/run', 'GITHUB_STEP_SUMMARY': str(self.tmp / 'summary')}
+        done = subprocess.run(['bash', '-e', '-c', self.script], cwd=self.tmp, env=env, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        read = {n: (self.tmp / n).read_text() if (self.tmp / n).exists() else '' for n in ('calls', 'bodies')}
+        return [c for c in read['calls'].splitlines() if c.startswith('issue|')], read['bodies']
+
+    def test_a_scan_job_that_left_no_report_is_reported_and_closes_nothing(self):
+        # No artifact at all: actions/download-artifact leaves no folder.
+        item = {'id': 'CVE-1', 'pkg': 'nginx', 'package': 'nginx', 'severity': 'HIGH', 'installed': '1', 'fixed': '',
+                'origin': 'app', 'fix_source': '', 'arches': ['amd64'], 'parts': ['amd64']}
+        body = f'<!-- security-monitor:wrapper -->\n{security_monitor.items_comment([item])}'
+        calls, bodies = self.run_script([{'number': 4, 'title': 't', 'body': body}])
+        self.assertTrue(any(c.startswith('issue|create|') and 'is incomplete' in c for c in calls), calls)
+        self.assertFalse([c for c in calls if c.startswith('issue|close|')], calls)
+        self.assertIn('the scan job failed before it finished', bodies)
+
+    def test_half_a_report_counts_as_a_failed_scan(self):
+        (self.tmp / 'monitor').mkdir()
+        (self.tmp / 'monitor' / 'monitor.json').write_text('{"release": "v0.7.1", "rebuild": [')
+        calls, bodies = self.run_script()
+        self.assertEqual([c.split('|')[1] for c in calls], ['create'], calls)
+        self.assertIn('the scan job failed before it finished', bodies)
+
+    def test_an_update_that_adds_findings_edits_and_comments(self):
+        def item(vid):
+            return {'id': vid, 'pkg': 'nginx', 'package': 'nginx', 'severity': 'HIGH', 'installed': '1', 'fixed': '',
+                    'origin': 'app', 'fix_source': '', 'new': True, 'arches': ['amd64'], 'parts': ['amd64']}
+        m = {'release': 'v0.7.1', 'date': '2026-12-23', 'rebuild': [], 'wrapper': [item('CVE-1'), item('CVE-2')], 'assess': [],
+             'tag': [], 'errors': [], 'images': {}, 'parts_complete': dict.fromkeys(
+                 ('amd64', 'aarch64', 'source', 'assessments', 'bundle', 'tags'), True)}
+        (self.tmp / 'monitor').mkdir()
+        (self.tmp / 'monitor' / 'monitor.json').write_text(json.dumps(m))
+        body = f"<!-- security-monitor:wrapper -->\n{security_monitor.items_comment([item('CVE-1')])}"
+        calls, _ = self.run_script([{'number': 4, 'title': 't', 'body': body}])
+        self.assertEqual([c.split('|')[1:3] for c in calls], [['edit', '4'], ['comment', '4']], calls)
+        self.assertIn('New on this list: CVE-2 (nginx). (https://example.com/run)', calls[1])
+
+
+class TestWorkflowSecurity(unittest.TestCase):
+    """What the workflows may do, so a later edit can't quietly widen it."""
+
+    # Which jobs may hold each write permission, as workflow:job.
+    WRITERS = {
+        'id-token': {'build.yml:build', 'publish.yml:build-amd64', 'publish.yml:build-aarch64'},
+        'attestations': {'build.yml:build', 'publish.yml:build-amd64', 'publish.yml:build-aarch64'},
+        'packages': {'build.yml:build', 'publish.yml:build-amd64', 'publish.yml:build-aarch64', 'publish.yml:promote'},
+        'contents': {'publish.yml:release', 'upstream.yml:propose'},
+        'pull-requests': {'upstream.yml:propose'},
+        'actions': {'upstream.yml:propose'},  # starts CI on the pull request it opens
+        'issues': {'security-scan.yml:issues'},
+        'security-events': {'codeql.yml:analyze'},
+    }
+    # The only checkout allowed to keep its credentials: it pushes a branch.
+    PUSHERS = {'upstream.yml:propose'}
+    BUILD_ACTIONS = {'actions/checkout', 'docker/setup-qemu-action', 'docker/setup-buildx-action',
+                     'docker/login-action', 'docker/build-push-action', 'actions/attest'}
+
+    @classmethod
+    def setUpClass(cls):
+        import yaml
+        cls.workflows = {}
+        for path in sorted((ROOT / '.github' / 'workflows').glob('*.yml')):
+            text = path.read_text(encoding='utf-8')
+            data = yaml.safe_load(text)
+            data['on'] = data.pop(True, data.get('on'))  # PyYAML reads "on" as true
+            cls.workflows[path.name] = (text, data)
+
+    def jobs(self):
+        for name, (_, w) in self.workflows.items():
+            for job_id, job in (w.get('jobs') or {}).items():
+                yield name, job_id, job
+
+    def test_actions_are_pinned_to_commits(self):
+        for name, (text, _) in self.workflows.items():
+            for m in re.finditer(r'^\s*(?:-\s*)?uses:\s*(\S+)(.*)$', text, re.M):
+                ref, rest = m.group(1), m.group(2)
+                if ref.startswith('./'):
+                    continue
+                self.assertRegex(ref, r'^[\w.-]+/[\w./-]+@[0-9a-f]{40}$', f'{name}: {ref} is not pinned to a commit')
+                self.assertRegex(rest, r'#\s*v\d', f'{name}: {ref} has no version comment')
+
+    def test_top_level_permissions_are_read_only(self):
+        for name, (_, w) in self.workflows.items():
+            triggers = w['on'] if isinstance(w['on'], dict) else {w['on']: None}
+            if set(triggers) == {'workflow_call'}:
+                continue  # reusable: the caller's job decides
+            self.assertEqual(w.get('permissions'), {'contents': 'read'}, name)
+            self.assertNotIn('pull_request_target', triggers, name)
+
+    def test_write_permissions_only_where_needed(self):
+        seen = {perm: set() for perm in self.WRITERS}
+        for name, job_id, job in self.jobs():
+            for perm, level in (job.get('permissions') or {}).items():
+                if level == 'write':
+                    self.assertIn(perm, self.WRITERS, f'{name}:{job_id} has {perm}: write')
+                    self.assertIn(f'{name}:{job_id}', self.WRITERS[perm], f'{name}:{job_id} has {perm}: write')
+                    seen[perm].add(f'{name}:{job_id}')
+        self.assertEqual(seen, self.WRITERS)
+
+    def test_checkouts_drop_their_credentials(self):
+        for name, job_id, job in self.jobs():
+            for step in job.get('steps') or []:
+                if str(step.get('uses', '')).startswith('actions/checkout@'):
+                    keep = (step.get('with') or {}).get('persist-credentials', True)
+                    if f'{name}:{job_id}' in self.PUSHERS:
+                        self.assertNotEqual(keep, False, f'{name}:{job_id} needs its credentials to push')
+                    else:
+                        self.assertIs(keep, False, f'{name}:{job_id} keeps its checkout credentials')
+
+    def test_event_data_never_goes_straight_into_a_script(self):
+        for name, job_id, job in self.jobs():
+            for step in job.get('steps') or []:
+                script = step.get('run') or ''
+                for m in re.finditer(r'\$\{\{(.*?)\}\}', script):
+                    self.assertNotRegex(m.group(1), r'github\.(event|head_ref)|inputs\.',
+                                        f'{name}:{job_id} puts {m.group(0)} into a script; pass it in env')
+
+    def test_publish_only_from_main(self):
+        _, w = self.workflows['publish.yml']
+        self.assertEqual(set(w['on']), {'push', 'workflow_dispatch'})
+        self.assertEqual(w['on']['push']['branches'], ['main'])
+        first = w['jobs']['prepare']['steps'][0]
+        self.assertEqual(first['if'], "github.ref != 'refs/heads/main'")
+        self.assertIn('exit 1', first['run'])
+        for job_id, job in w['jobs'].items():
+            if job_id != 'prepare':
+                self.assertIn('prepare', job.get('needs', []), f'{job_id} must wait for the main check')
+        for job_id in ('promote', 'release'):
+            self.assertEqual(w['jobs'][job_id].get('environment'), 'release', job_id)
+
+    def test_promotion_verifies_the_build_provenance(self):
+        _, w = self.workflows['publish.yml']
+        script = '\n'.join(st.get('run', '') for st in w['jobs']['promote']['steps'])
+        self.assertIn('gh attestation verify', script)
+        for flag in ('--signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build.yml"',
+                     '--source-ref refs/heads/main', '--source-digest "$GITHUB_SHA"', '--deny-self-hosted-runners'):
+            self.assertIn(flag, script)
+        self.assertLess(script.index('gh attestation verify'), script.index('imagetools create'))
+        # An image an earlier run already tagged is verified too, against the
+        # commit in its own revision label, from 0.7.1 on.
+        existing = script[script.index('if [[ "$current" != missing ]]'):script.index('built="BUILT_')]
+        self.assertIn('--source-digest "$rev"', existing)
+        self.assertIn('if [[ "$attested" == yes ]]', existing)
+        self.assertIn('expects-attestation "$VERSION"', script)
+        release = '\n'.join(st.get('run', '') for st in w['jobs']['release']['steps'])
+        self.assertIn('not creating the release', release)
+
+    def test_which_versions_must_be_attested(self):
+        self.assertFalse(repo_tool.expects_attestation('0.7.0'))
+        self.assertFalse(repo_tool.expects_attestation('0.6.9'))
+        self.assertTrue(repo_tool.expects_attestation('0.7.1'))
+        self.assertTrue(repo_tool.expects_attestation('1.0.0'))
+        with self.assertRaises(repo_tool.ToolError):
+            repo_tool.expects_attestation('v0.7.1')
+
+    def ci_checks(self):
+        """The check names CI reports, as a required status check names them."""
+        def names(job):
+            name = job.get('name', '')
+            if '${{' not in name:
+                return [name]
+            include = (job.get('strategy') or {}).get('matrix', {}).get('include', [])
+            out = []
+            for entry in include:
+                expanded = re.sub(r'\$\{\{\s*matrix\.(\w+)\s*\}\}', lambda m: str(entry[m.group(1)]), name)
+                out.append(expanded)
+            self.assertTrue(out and all('${{' not in n for n in out), f'cannot expand the check name {name!r}')
+            return out
+        checks = set()
+        for job in self.workflows['ci.yml'][1]['jobs'].values():
+            called = job.get('uses', '')
+            if called.startswith('./.github/workflows/'):
+                inner = self.workflows[called.rsplit('/', 1)[1]][1]['jobs']
+                checks |= {f"{job['name']} / {n}" for j in inner.values() for n in names(j)}
+            else:
+                checks |= set(names(job))
+        return checks
+
+    def test_required_checks_are_reported_by_ci(self):
+        # A required check that no job reports leaves every pull request waiting.
+        ruleset = json.loads((ROOT / '.github' / 'rulesets' / 'main.json').read_text(encoding='utf-8'))
+        required = {c['context'] for r in ruleset['rules'] if r['type'] == 'required_status_checks'
+                    for c in r['parameters']['required_status_checks']}
+        self.assertLessEqual(required, self.ci_checks())
+        for check in ('Blueprint / Home Assistant (recent)', 'Blueprint / Setup guide',
+                      'Security lint / Bandit', 'Security lint / Gitleaks'):
+            self.assertIn(check, required)
+        self.assertFalse(any(r['type'] == 'pull_request' and r['parameters'].get('required_approving_review_count')
+                             for r in ruleset['rules']), 'the ruleset must not require approvals')
+
+    def test_the_build_job_runs_nothing_else(self):
+        _, w = self.workflows['build.yml']
+        steps = w['jobs']['build']['steps']
+        used = {st['uses'].split('@')[0] for st in steps if 'uses' in st}
+        self.assertEqual(used, self.BUILD_ACTIONS)
+        attest = next(st for st in steps if st.get('uses', '').startswith('actions/attest@'))
+        self.assertEqual(attest['with']['subject-digest'], '${{ steps.push.outputs.digest }}')
+        self.assertIs(attest['with']['push-to-registry'], True)
+        push = next(st for st in steps if st.get('id') == 'push')
+        self.assertIs(push['with']['no-cache'], True)
+        self.assertIs(push['with']['provenance'], False)
+        # The tests and scans, which install tools and run the image, only read.
+        _, image = self.workflows['image.yml']
+        self.assertEqual(image['jobs']['image']['permissions'], {'contents': 'read', 'packages': 'read'})
 
 
 if __name__ == '__main__':

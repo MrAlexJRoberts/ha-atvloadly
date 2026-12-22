@@ -1,14 +1,20 @@
 name: Publish
 
 # Releases the version in atvloadly/config.yaml when app files change on main.
+# It only runs from main: started by hand from any other branch, it stops
+# before doing anything.
 #
-# Each architecture's image is built once and pushed as a candidate,
-# <image>:sha-<commit>, a tag Home Assistant never offers. The integration
-# test and the vulnerability scan (report only) run on that exact digest.
-# Only when both architectures have passed is each candidate promoted: the
-# version tag is pointed at the same manifest, without rebuilding, so what
-# Home Assistant installs is exactly what was tested. Then the GitHub release
-# is created, with the SBOMs and scan reports attached.
+# Each architecture's image is built once (build.yml) and pushed as a
+# candidate, <image>:sha-<commit>, a tag Home Assistant never offers, with a
+# signed build provenance attestation for that digest. The integration test
+# and the vulnerability scan (image.yml, read-only) run on that exact digest.
+# Only when both architectures have passed, and each candidate's attestation
+# checks out as made by this repository's build.yml for this commit on main,
+# is it promoted: the version tag is pointed at the same manifest, without
+# rebuilding, so what Home Assistant installs is exactly what was tested.
+# Then the GitHub release is created, with the SBOMs and scan reports
+# attached. Promotion and the release run in the release environment, which
+# can be limited to main in the repository settings (see SETUP.md).
 #
 # Published version tags are never moved or overwritten, and check-release
 # stops a runtime change from reusing a version. Whether a tag exists is read
@@ -18,7 +24,9 @@ name: Publish
 # release that failed part-way: an architecture whose version tag already
 # exists is not rebuilt; its published digest is tested and scanned instead,
 # so the release's reports and SBOMs are of exactly the images Home Assistant
-# installs, which the release job checks before creating the release.
+# installs, which the release job checks before creating the release. An image
+# built by an earlier run is never attested again here: its provenance is
+# whatever that run recorded.
 
 on:
   push:
@@ -47,9 +55,18 @@ jobs:
       published_amd64: ${{ steps.meta.outputs.published_amd64 }}
       published_aarch64: ${{ steps.meta.outputs.published_aarch64 }}
     steps:
+      - name: Publishing runs only from main
+        if: github.ref != 'refs/heads/main'
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          echo "::error::Publish was started on $REF. It only publishes from main."
+          exit 1
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Release version check
         run: python3 -I scripts/repo_tool.py check-release
@@ -124,50 +141,103 @@ jobs:
     if: needs.prepare.outputs.done != 'true'
     uses: ./.github/workflows/upstream-source.yml
 
-  amd64:
-    name: Image (amd64)
+  build-amd64:
+    name: Build (amd64)
     needs: [prepare, unit]
-    if: needs.prepare.outputs.done != 'true'
+    if: needs.prepare.outputs.done != 'true' && needs.prepare.outputs.published_amd64 == ''
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/build.yml
+    with:
+      arch: amd64
+      platform: linux/amd64
+      image: ${{ needs.prepare.outputs.image }}
+
+  build-aarch64:
+    name: Build (aarch64)
+    needs: [prepare, unit]
+    if: needs.prepare.outputs.done != 'true' && needs.prepare.outputs.published_aarch64 == ''
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/build.yml
+    with:
+      arch: aarch64
+      platform: linux/arm64
+      image: ${{ needs.prepare.outputs.image }}
+
+  # Each image job tests and scans the candidate just built, or the published
+  # image when that architecture's version tag already exists (its build is
+  # then skipped).
+  amd64:
+    name: Image (amd64)
+    needs: [prepare, unit, build-amd64]
+    if: >-
+      always() && needs.prepare.result == 'success' && needs.prepare.outputs.done != 'true'
+      && needs.unit.result == 'success'
+      && (needs.build-amd64.result == 'success'
+          || (needs.build-amd64.result == 'skipped' && needs.prepare.outputs.published_amd64 != ''))
+    permissions:
+      contents: read
+      packages: read
     uses: ./.github/workflows/image.yml
     with:
       arch: amd64
       platform: linux/amd64
       publish: true
       image: ${{ needs.prepare.outputs.image }}
-      published: ${{ needs.prepare.outputs.published_amd64 }}
+      digest: ${{ needs.prepare.outputs.published_amd64 || needs.build-amd64.outputs.digest }}
 
   aarch64:
     name: Image (aarch64)
-    needs: [prepare, unit]
-    if: needs.prepare.outputs.done != 'true'
+    needs: [prepare, unit, build-aarch64]
+    if: >-
+      always() && needs.prepare.result == 'success' && needs.prepare.outputs.done != 'true'
+      && needs.unit.result == 'success'
+      && (needs.build-aarch64.result == 'success'
+          || (needs.build-aarch64.result == 'skipped' && needs.prepare.outputs.published_aarch64 != ''))
     permissions:
       contents: read
-      packages: write
+      packages: read
     uses: ./.github/workflows/image.yml
     with:
       arch: aarch64
       platform: linux/arm64
       publish: true
       image: ${{ needs.prepare.outputs.image }}
-      published: ${{ needs.prepare.outputs.published_aarch64 }}
+      digest: ${{ needs.prepare.outputs.published_aarch64 || needs.build-aarch64.outputs.digest }}
 
   promote:
     name: Promote the tested images
     needs: [prepare, amd64, aarch64]
+    # always(), because a skipped build would make the default condition
+    # false; both image jobs must still have passed.
+    if: >-
+      always() && needs.prepare.outputs.done != 'true'
+      && needs.amd64.result == 'success' && needs.aarch64.result == 'success'
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: read
       packages: write
+      attestations: read
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       IMAGE_TEMPLATE: ${{ needs.prepare.outputs.image }}
       DIGEST_AMD64: ${{ needs.amd64.outputs.digest }}
       DIGEST_AARCH64: ${{ needs.aarch64.outputs.digest }}
+      BUILT_AMD64: ${{ needs.prepare.outputs.published_amd64 == '' }}
+      BUILT_AARCH64: ${{ needs.prepare.outputs.published_aarch64 == '' }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -182,6 +252,11 @@ jobs:
           set -euo pipefail
           field() { awk -v k="$1:" '$1 == k { print $2; exit }'; }
           declare -A target
+          # From 0.7.1 every image must have provenance that verifies, the
+          # ones an earlier run already tagged included. Earlier versions were
+          # built before attestations and have none: said, not checked.
+          attested="$(python3 -I scripts/repo_tool.py expects-attestation "$VERSION")"
+          [[ "$attested" == yes || "$attested" == no ]] || { echo "::error::cannot tell whether $VERSION is attested"; exit 1; }
           # Check both candidates before tagging either, so a problem with one
           # architecture cannot leave the other published on its own.
           for arch in amd64 aarch64; do
@@ -203,9 +278,36 @@ jobs:
             current="$(python3 -I scripts/repo_tool.py image-state "$image:$VERSION")"
             if [[ "$current" != missing ]]; then
               [[ "$current" == "$digest" ]] || { echo "::error::$image:$VERSION is $current, but this run tested $digest"; exit 1; }
-              echo "::notice::$image:$VERSION already exists and is the image this run tested ($current)."
+              if [[ "$attested" == yes ]]; then
+                # Built by an earlier run, maybe from an earlier commit of this
+                # version: its own revision label says which, and the
+                # attestation must say the same. It is never attested again.
+                rev="$(docker buildx imagetools inspect "$image@$digest" --format '{{json .Image}}' \
+                  | jq -r '.config.Labels["org.opencontainers.image.revision"] // ""')"
+                [[ "$rev" =~ ^[0-9a-f]{40}$ ]] \
+                  || { echo "::error::$image:$VERSION names no full commit in its revision label, so its provenance can't be checked"; exit 1; }
+                gh attestation verify "oci://$image@$digest" --repo "$GITHUB_REPOSITORY" \
+                  --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build.yml" \
+                  --source-ref refs/heads/main --source-digest "$rev" \
+                  --deny-self-hosted-runners > /dev/null \
+                  || { echo "::error::$image:$VERSION already exists, but its build provenance does not verify for $rev; not releasing it"; exit 1; }
+                echo "Already published, provenance verified: \`$image@$digest\` (build.yml, $rev)" >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo "::notice::$image:$VERSION already exists; $VERSION was built before images were attested, so there is no provenance to verify."
+              fi
               continue
             fi
+            # A candidate built by this run must carry the provenance this
+            # run's build.yml attested: signed for this repository's build.yml,
+            # from this commit on main, on a GitHub-hosted runner.
+            built="BUILT_${arch^^}"
+            [[ "${!built}" == true ]] || { echo "::error::$image:$VERSION is missing but $arch was not built by this run"; exit 1; }
+            gh attestation verify "oci://$image@$digest" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build.yml" \
+              --source-ref refs/heads/main --source-digest "$GITHUB_SHA" \
+              --deny-self-hosted-runners > /dev/null \
+              || { echo "::error::the build provenance of $image@$digest does not verify; not promoting it"; exit 1; }
+            echo "Provenance verified for \`$image@$digest\` (build.yml, $GITHUB_SHA)" >> "$GITHUB_STEP_SUMMARY"
             target[$arch]="$digest"
           done
           for arch in "${!target[@]}"; do
@@ -228,15 +330,19 @@ jobs:
     # hold the release back, and its absence is said in the notes.
     if: always() && needs.promote.result == 'success'
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write
       packages: read
+      attestations: read
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       IMAGE_TEMPLATE: ${{ needs.prepare.outputs.image }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -270,10 +376,34 @@ jobs:
           fi
           # release-images fails unless each architecture's scan is of the
           # digest its version tag points at, and lists those digests.
+          # Whether each published image has build provenance from this
+          # repository's build.yml. An image built before attestations were
+          # added (0.7.0 and earlier) has none, and the notes say so.
+          provenance=('### Build provenance' '')
+          attested="$(python3 -I scripts/repo_tool.py expects-attestation "$VERSION")"
+          for arch in amd64 aarch64; do
+            image="${IMAGE_TEMPLATE//\{arch\}/$arch}"
+            if gh attestation verify "oci://$image:$VERSION" --repo "$GITHUB_REPOSITORY" \
+                 --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build.yml" \
+                 --source-ref refs/heads/main --deny-self-hosted-runners > /dev/null 2>&1; then
+              provenance+=("- $arch: attested by \`build.yml\` in this repository.")
+            elif [[ "$attested" == yes ]]; then
+              # Promote verified it moments ago; failing now means something changed.
+              echo "::error::the build provenance of $image:$VERSION does not verify; not creating the release"
+              exit 1
+            else
+              provenance+=("- $arch: built before images were attested, so there is no attestation.")
+            fi
+          done
+          provenance+=('' 'To check an image yourself, with the GitHub CLI:' '' '```' \
+            "gh attestation verify oci://${IMAGE_TEMPLATE//\{arch\}/amd64}:$VERSION --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/build.yml" \
+            '```')
           {
             python3 -I scripts/repo_tool.py changelog-section "$VERSION"
             echo
             python3 -I scripts/repo_tool.py release-images --image "$IMAGE_TEMPLATE" --version "$VERSION" --scans scan --commit "$GITHUB_SHA"
+            echo
+            printf '%s\n' "${provenance[@]}"
             echo
             python3 -I scripts/trivy_report.py release-notes scan/scan-*.json
             echo

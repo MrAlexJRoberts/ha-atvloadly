@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Maintenance tool for this Home Assistant app repository.
 
-  repo_tool.py current-upstream
+  repo_tool.py current-upstream [--ref GIT_REF]
       Print the pinned upstream image as "<tag> <digest>".
   repo_tool.py bump-upstream --tag vX.Y.Z --digest sha256:<64 hex> [--date YYYY-MM-DD] [--notes-url URL]
       Pin a new upstream release: update the Dockerfile FROM line, bump the
@@ -122,11 +122,30 @@ def write(path, text):
         raise
 
 
-def current_upstream(root=ROOT):
-    matches = FROM_RE.findall(read(root / 'atvloadly' / 'Dockerfile'))
+def current_upstream(root=ROOT, ref=None):
+    """The pinned upstream (tag, digest), from the Dockerfile in the working
+    tree or, given a git ref, as of that ref."""
+    if ref:
+        text = git(root, 'show', f'{ref}:atvloadly/Dockerfile')
+    else:
+        text = read(root / 'atvloadly' / 'Dockerfile')
+    matches = FROM_RE.findall(text)
     if len(matches) != 1:
         raise ToolError(f'expected one pinned "FROM {UPSTREAM_IMAGE}:<tag>@<digest>" line, found {len(matches)}')
     return matches[0]
+
+
+# The first version whose images were built by build.yml and attested. Every
+# image of this version or later must have a build provenance attestation that
+# verifies; earlier ones were built before attestations existed and have none.
+FIRST_ATTESTED = (0, 7, 1)
+
+
+def expects_attestation(version):
+    m = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)', version)
+    if not m:
+        raise ToolError(f'not a version: {version!r}')
+    return tuple(int(x) for x in m.groups()) >= FIRST_ATTESTED
 
 
 def app_version(root=ROOT):
@@ -206,7 +225,7 @@ def bump_upstream(tag, digest, date=None, notes_url=None, root=ROOT):
 
 def repo_slug_hash(url):
     """Home Assistant's repository hash: sha1 of the lowercased URL, 8 hex chars."""
-    return hashlib.sha1(url.lower().encode()).hexdigest()[:8]
+    return hashlib.sha1(url.lower().encode(), usedforsecurity=False).hexdigest()[:8]
 
 
 def blueprint_url(repository_url):
@@ -549,7 +568,8 @@ def plan_ci(head, runs):
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Maintain the app repository.')
     sub = parser.add_subparsers(dest='cmd', required=True)
-    sub.add_parser('current-upstream')
+    cu = sub.add_parser('current-upstream')
+    cu.add_argument('--ref', help='a git ref (for example a release tag) to read the pin from')
     sub.add_parser('version')
     b = sub.add_parser('bump-upstream')
     b.add_argument('--tag', required=True)
@@ -568,6 +588,8 @@ def main(argv=None):
     d.add_argument('--check', action='store_true')
     k = sub.add_parser('package-local')
     k.add_argument('out_dir', nargs='?', default=str(ROOT / 'dist'))
+    ea = sub.add_parser('expects-attestation', help='print yes if images of VERSION must be attested, no if not')
+    ea.add_argument('version')
     i = sub.add_parser('image-state')
     i.add_argument('ref')
     ri = sub.add_parser('release-images')
@@ -590,7 +612,9 @@ def main(argv=None):
 
     try:
         if args.cmd == 'current-upstream':
-            print(*current_upstream())
+            print(*current_upstream(ref=args.ref))
+        elif args.cmd == 'expects-attestation':
+            print('yes' if expects_attestation(args.version) else 'no')
         elif args.cmd == 'version':
             print('%d.%d.%d' % app_version())
         elif args.cmd == 'bump-upstream':
