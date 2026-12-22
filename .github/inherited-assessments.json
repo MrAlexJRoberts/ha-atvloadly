@@ -15,6 +15,18 @@
       "release": "0.7.0",
       "wrapper_controls": [
         {
+          "path": "atvloadly/config.yaml",
+          "sha256": "654507bb6335c2005ead2f932dcf528949d832000cdc5300044e65ebd6c9a62d"
+        },
+        {
+          "path": "atvloadly/Dockerfile",
+          "sha256": "32a7a9f247d9110da3bb38357e014d9e9a917cf30887922bb69d1d41116bd6ae"
+        },
+        {
+          "path": "atvloadly/run-haos.sh",
+          "sha256": "72586b9888964f67a51a767600a54d55899377955f20c179c6994cf203ab7238"
+        },
+        {
           "path": "atvloadly/ingress-nginx.conf.template",
           "sha256": "11d4dc246c4d8bf44ad5d98f65a91bdb0adfa735bad8ecde6100336058b93b1e"
         },
@@ -27,6 +39,10 @@
           "sha256": "673bb996381d7056511a69f2b65f2b9f83bf23f1ca069a790bd0c0b3bc7cba8e"
         },
         {
+          "path": "atvloadly/check-upstream-entrypoint.sh",
+          "sha256": "e48333d28925a441b15ae04c17a1fcf423c65d1af217a9c5a58d815052356b0f"
+        },
+        {
           "path": "atvloadly/check-backend.py",
           "sha256": "3fe33382e28fc42a136cf9d801039b1cfea767e5001bff7b29e51bb4828a4c1e"
         }
@@ -35,12 +51,12 @@
       "present_evidence": "govulncheck v1.11.0 of atvloadly v0.9.3 (release v0.7.0, upstream-source-govulncheck.json) lists fasthttp v1.55.0 in the build list; Fiber v2, atvloadly's HTTP framework, is built on it.",
       "reachable": "yes",
       "reachable_evidence": "govulncheck puts it at level 'imported': no call path to the functions the advisory lists (RequestCtx.SendFile, RequestCtx.SendFileBytes, ServeFS, ServeFile, ServeFileBytes, ServeFileBytesUncompressed, ServeFileUncompressed). But atvloadly v0.9.3 calls Fiber's Ctx.SendFile (web/router.go lines 97, 112, 131 and 1056), and Fiber v2.52.14's SendFile does what ServeFile does: it sets the request URI to the file path and runs fasthttp's FS handler (ctx.go, SetRequestURI(file) then sendFileHandler). So the reinterpretation the advisory describes, a file path read as a URI with percent sequences decoded and ? and # taken as delimiters, does run here, through symbols govulncheck doesn't list. What it runs on is the server's own paths: an app icon resolved inside data/ipa, data/log/task_<id>.log, and a backup's stored file name after a base-name check. No request path is passed to it.",
-      "attacker_access": "The advisory's attack, a double-encoded request path getting past a guard that checked the decoded one, needs the request path to reach the file handler, which it doesn't in v0.9.3. What's left needs a stored file path containing %, ? or #, so control over a file name atvloadly saves, and then a request through Ingress (a signed-in Home Assistant administrator) or the MCP listener with its token.",
+      "attacker_access": "The advisory's attack, a double-encoded request path getting past a guard that checked the decoded one, needs the request path to reach the file handler, which it doesn't in v0.9.3. What's left needs a stored file path containing %, ? or #, so control over a file name atvloadly saves, and then a request through Ingress (a signed-in Home Assistant user, who must be an administrator from Supervisor 2026.10.2 on) or the MCP listener with its token.",
       "impact": "A stored path with such characters would be read as a different path, so atvloadly could serve another file than the one meant, or none, within what the process can read. atvloadly has no path-based authorisation of its own for this to bypass; the access checks are in this app's proxy, before atvloadly.",
       "compensating_controls": [
         "Upstream's code, not a control this app adds or tests: every path atvloadly gives SendFile is chosen by the server (traced in v0.9.3's web/router.go), so the request path never reaches the flawed handling.",
         "atvloadly listens only on a private Unix socket; only the Ingress proxy and, with MCP on, the MCP-only listener reach it.",
-        "The Ingress proxy admits only the Supervisor (172.30.32.2), so every request comes from a signed-in Home Assistant administrator.",
+        "The Ingress proxy admits only the Supervisor (172.30.32.2), which serves Ingress only to a signed-in Home Assistant user. config.yaml sets panel_admin, so a Supervisor from 2026.10.2 on also requires that user to be an administrator (home-assistant/supervisor#7308); an older one only hid the panel from other users.",
         "The MCP-only listener passes only a request line of exactly /mcp, and atvloadly checks the MCP token on every request.",
         "General hardening, not a mitigation of this advisory: from 0.7.1 the Ingress proxy refuses any path containing %25. The flaw here is in how atvloadly's own file paths are read, not request paths, so the rule doesn't reach it."
       ],
@@ -84,18 +100,47 @@
       "release": "0.7.0",
       "wrapper_controls": [
         {
+          "path": "atvloadly/config.yaml",
+          "sha256": "654507bb6335c2005ead2f932dcf528949d832000cdc5300044e65ebd6c9a62d"
+        },
+        {
+          "path": "atvloadly/Dockerfile",
+          "sha256": "32a7a9f247d9110da3bb38357e014d9e9a917cf30887922bb69d1d41116bd6ae"
+        },
+        {
+          "path": "atvloadly/run-haos.sh",
+          "sha256": "72586b9888964f67a51a767600a54d55899377955f20c179c6994cf203ab7238"
+        },
+        {
           "path": "atvloadly/ingress-nginx.conf.template",
           "sha256": "11d4dc246c4d8bf44ad5d98f65a91bdb0adfa735bad8ecde6100336058b93b1e"
+        },
+        {
+          "path": "atvloadly/mcp-nginx.conf.template",
+          "sha256": "00b61ddfc247f1e87c95d88e91c17d3c909cad0c73fd48c60b4c3adc15e8320a"
+        },
+        {
+          "path": "atvloadly/render-runtime-config.py",
+          "sha256": "673bb996381d7056511a69f2b65f2b9f83bf23f1ca069a790bd0c0b3bc7cba8e"
+        },
+        {
+          "path": "atvloadly/check-upstream-entrypoint.sh",
+          "sha256": "e48333d28925a441b15ae04c17a1fcf423c65d1af217a9c5a58d815052356b0f"
+        },
+        {
+          "path": "atvloadly/check-backend.py",
+          "sha256": "3fe33382e28fc42a136cf9d801039b1cfea767e5001bff7b29e51bb4828a4c1e"
         }
       ],
       "present": "yes",
       "present_evidence": "atvloadly v0.9.3's lockfile pins axios 1.6.0 as a direct production dependency, and the web UI built from that lockfile has axios in assets/api.*.js (its version string \"1.6.0\", AxiosError, its XMLHttpRequest adapter).",
       "reachable": "unknown",
       "reachable_evidence": "",
-      "attacker_access": "The advisories fall in three groups. Server-side request forgery, proxy credential, redirect and stream size ones are in axios's Node.js HTTP adapter. Prototype pollution gadgets need a separate way to pollute Object.prototype in the page. The denial of service ones need attacker-controlled request data or cookie names in the administrator's own browser.",
-      "impact": "In the browser: at most tampered or failed API calls in the administrator's own session of atvloadly's web UI. No server-side effect: axios runs only in the browser here.",
+      "attacker_access": "The advisories fall in three groups. Server-side request forgery, proxy credential, redirect and stream size ones are in axios's Node.js HTTP adapter. Prototype pollution gadgets need a separate way to pollute Object.prototype in the page. The denial of service ones need attacker-controlled request data or cookie names in the signed-in user's own browser.",
+      "impact": "In the browser: at most tampered or failed API calls in the signed-in user's own session of atvloadly's web UI. No server-side effect: axios runs only in the browser here.",
       "compensating_controls": [
-        "The web UI is served only through Ingress, to signed-in Home Assistant administrators, from the same origin as its API.",
+        "The web UI is served only through Ingress, from the same origin as its API: atvloadly listens only on a private socket, and the MCP listener passes only /mcp.",
+        "The Ingress proxy admits only the Supervisor (172.30.32.2), which serves Ingress only to a signed-in Home Assistant user. config.yaml sets panel_admin, so a Supervisor from 2026.10.2 on also requires that user to be an administrator (home-assistant/supervisor#7308); an older one only hid the panel from other users.",
         "atvloadly's server is Go; axios is used only by the browser bundle."
       ],
       "upstream_fix": "axios 1.20.0 or later fixes all of these. atvloadly's package.json allows ^1.6.0, so a lockfile update is enough.",

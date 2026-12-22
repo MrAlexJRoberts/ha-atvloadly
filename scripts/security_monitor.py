@@ -18,7 +18,10 @@ record may only say not-affected or mitigated with evidence for it, and
 "unknown" anywhere needs the uncertainty spelled out. Each record is scoped:
 the package versions it covers, the upstream tag and image digest, the
 wrapper files whose controls it relies on (wrapper_controls, each with a
-fingerprint that ignores blank and comment lines; fingerprint prints them),
+fingerprint; fingerprint prints them. It ignores blank and comment lines,
+config.yaml's version and descriptive keys and the Dockerfile's upstream
+pin, so a version-only release changes none of them. A record that relies on
+any of ACCESS_CONTROLS lists them all),
 and a date by which it must be reviewed again. Its release field only says
 whose reports it was made from, and isn't compared, so a release that
 changes nothing it depends on doesn't reopen it. A frontend package said not
@@ -45,8 +48,9 @@ It reports:
   rebuild      OS package findings, critical or high, with a fix in Ubuntu's
                  ordinary updates: a release of this app picks it up (its
                  build installs them), whatever the upstream image does
-  wrapper      new critical or high findings in packages this app adds, or
-                 brings in by updating upstream's, with a fix or without
+  wrapper      every outstanding critical or high finding in packages this
+                 app adds, or that its update of one of upstream's brought
+                 in, with a fix or without, new or not
   assess       critical or high inherited findings, production npm
                  advisories of upstream's frontend and govulncheck findings in
                  upstream's Go code, that have no assessment record, or whose
@@ -69,8 +73,12 @@ each with a marker in its body, so a day's run updates the open issue rather
 than adding another. Each issue also records its items and the parts of the
 scan that found them. When a part didn't complete today, the items it found
 before are kept, and so are the architectures and parts an item found today
-had before, so a run of failures loses none of them. An issue is only closed
-when every part it depends on completed and none of its items is left. existing is
+had before, so a run of failures loses none of them. The same record carries
+findings over from one release to the next, with the release each was first
+tracked in, and keeps one whose severity was lowered until it's gone. An
+issue is only closed when every part it depends on completed and none of its
+items is left. An update that adds items also comments, since editing an
+issue notifies nobody. existing is
 `gh issue list --label security-scan --state open --json number,title,body`.
 
 Only the Python standard library is used.
@@ -91,6 +99,7 @@ import trivy_report  # noqa: E402
 SCHEMA = 1
 ARCHES = (('amd64', 'linux/amd64'), ('aarch64', 'linux/arm64'))
 ACTION_SEVERITIES = ('CRITICAL', 'HIGH')
+LOWER_SEVERITIES = tuple(s for s in trivy_report.SEVERITIES if s not in ACTION_SEVERITIES)
 NPM_ACTION_SEVERITIES = ('critical', 'high')
 GO_ACTION_LEVELS = ('called', 'imported')
 MARKER = '<!-- security-monitor:{key} -->'
@@ -107,6 +116,23 @@ DEPENDS = {'rebuild': (), 'wrapper': (), 'assess': ('source', 'assessments', 'bu
 # the release gate's origins.
 OURS = ('app', 'upgrade', 'unknown')
 DIGEST_ONLY_RE = re.compile(r'sha256:[0-9a-f]{64}')
+# What keeps atvloadly reachable only through Ingress, by administrators, and
+# through the token-protected MCP listener. They only hold together, so an
+# assessment that relies on any of them has to list them all.
+ACCESS_CONTROLS = (
+    'atvloadly/config.yaml',                  # ingress, panel_admin, host_network, no ports
+    'atvloadly/Dockerfile',                   # what starts, and the entrypoint check at build
+    'atvloadly/run-haos.sh',                  # where the proxy listens; the environment atvloadly starts with
+    'atvloadly/ingress-nginx.conf.template',  # admits only the Supervisor
+    'atvloadly/mcp-nginx.conf.template',      # passes only /mcp
+    'atvloadly/render-runtime-config.py',     # private socket; MCP only with a token
+    'atvloadly/check-upstream-entrypoint.sh',  # upstream's entrypoint can't override that
+    'atvloadly/check-backend.py',             # checked again on the running server
+)
+# config.yaml keys that change with every release or only describe the app.
+# Any other key counts, one added later included.
+CONFIG_METADATA = ('version', 'name', 'description', 'url', 'image', 'panel_title', 'panel_icon')
+CONFIG_KEY_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)\s*:')
 HEX64_RE = re.compile(r'[0-9a-f]{64}')
 RANKS = {'critical': 4, 'high': 3, 'medium': 2, 'moderate': 2, 'low': 1,
          'called': 3, 'imported': 2, 'required': 1}
@@ -185,6 +211,12 @@ def assessment_problems(data):
                 and isinstance(c['sha256'], str) and HEX64_RE.fullmatch(c['sha256']) for c in controls):
             problems.append(f'{where}: wrapper_controls must list {{"path", "sha256"}} for each of this app\'s files '
                             'the assessment relies on (an empty list if none); see security_monitor.py fingerprint')
+        else:
+            listed = {c['path'] for c in controls}
+            absent = [c for c in ACCESS_CONTROLS if c not in listed]
+            if listed & set(ACCESS_CONTROLS) and absent:
+                problems.append(f'{where}: wrapper_controls has some of the files that restrict who reaches atvloadly '
+                                f'but not {", ".join(absent)}; they only hold together, so list them all')
         if not isinstance(a['release'], str) or not re.fullmatch(r'\d+\.\d+\.\d+', a['release']):
             problems.append(f"{where}: release must be the app release whose reports were assessed, such as 0.7.0")
         check = a.get('bundle_check')
@@ -257,18 +289,32 @@ def check_assessments(path, root=None):
     return 1 if problems else 0
 
 
-def control_fingerprint(text):
-    """sha256 of a wrapper file without its blank and comment lines, so a
-    comment-only edit doesn't call for a new assessment."""
+def control_fingerprint(path, text):
+    """sha256 of a wrapper file without what can't change a control: blank and
+    comment lines, config.yaml's version and descriptive keys, and the
+    Dockerfile's upstream pin, which upstream_digest covers by itself. So a
+    version-only release leaves every fingerprint as it was."""
     lines = [line.rstrip() for line in text.splitlines()]
     kept = [line for line in lines if line.strip() and not line.strip().startswith('#')]
+    name = os.path.basename(path)
+    if name == 'config.yaml':
+        counted, skipping = [], False
+        for line in kept:
+            if not line[0].isspace() and not line.startswith('-'):  # a top-level key starts
+                key_name = CONFIG_KEY_RE.match(line)
+                skipping = bool(key_name) and key_name.group(1) in CONFIG_METADATA
+            if not skipping:
+                counted.append(line)
+        kept = counted
+    elif name == 'Dockerfile':
+        kept = [line for line in kept if not repo_tool.FROM_RE.fullmatch(line)]
     return hashlib.sha256('\n'.join(kept).encode()).hexdigest()
 
 
 def file_fingerprint(root, path):
     try:
         with open(os.path.join(root, path), encoding='utf-8') as f:
-            return control_fingerprint(f.read())
+            return control_fingerprint(path, f.read())
     except (OSError, UnicodeDecodeError):
         return None
 
@@ -323,7 +369,7 @@ def reopen_reason(a, item, ctx):
         now = file_fingerprint(ctx['tree'], c['path']) if ctx.get('tree') else None
         if now != c['sha256']:
             return (f"relies on {c['path']}, which " + ("the release doesn't have" if now is None else
-                                                        'has changed in the release'))
+                                                        'in the release differs from the one assessed'))
     result = (ctx.get('bundle') or {}).get(tuple(a['ids']) + (a['package'],))
     if a.get('bundle_check') and result is not None and not result['ok']:
         return 'the shipped bundle no longer matches: ' + '; '.join(result['problems'])
@@ -520,8 +566,46 @@ def tags_part(scans, images):
 
 # Comparing ------------------------------------------------------------------
 
+def is_ours(f):
+    """In a package this app adds, or brought in by its update of one of
+    upstream's (or of unknown origin, which the release gate counts as ours)."""
+    return f['origin'] in OURS
+
+
+def is_rebuild(f):
+    """Fixed in Ubuntu's ordinary updates, so the next build picks the fix up."""
+    return f['class'] == 'os' and f['fix_source'] == 'ubuntu'
+
+
+# The issues made from the image scans alone, and which findings each covers.
+# A finding can be in both: ours to track until it's gone, and fixable now.
+IMAGE_KINDS = {'rebuild': is_rebuild, 'wrapper': is_ours}
+
+
+def severity_order(item):
+    return (trivy_report.SEVERITIES.index(item['severity']), item['id'], item['package'])
+
+
+def image_items(images, wanted, severities):
+    """The findings an issue covers, once each, with the architectures that have them."""
+    items = {}
+    for arch, part in images.items():
+        new = {key(f) for f in part['new']}
+        for f in part['findings']:
+            if f['severity'] in severities and wanted(f):
+                item = items.setdefault(key(f), {k: f[k] for k in ('id', 'pkg', 'package', 'severity', 'installed',
+                                                                   'fixed', 'origin', 'fix_source')}
+                                        | {'new': False, 'arches': [], 'parts': []})
+                item['new'] = item['new'] or key(f) in new
+                item['arches'].append(arch)
+                item['parts'].append(arch)
+    return sorted(items.values(), key=severity_order)
+
+
 def compare(release, scans, baseline, assessments_path, released_tree=None, today=None):
-    out = {'schema': SCHEMA, 'release': release, 'errors': [], 'images': {}, 'complete': False}
+    today = today or datetime.date.today()
+    out = {'schema': SCHEMA, 'release': release, 'date': today.isoformat(), 'errors': [], 'images': {},
+           'complete': False}
     try:
         assessed = load_assessments(assessments_path)
         assessments_ok = True
@@ -548,36 +632,23 @@ def compare(release, scans, baseline, assessments_path, released_tree=None, toda
     out['parts_complete'] = {**{arch: p['complete'] for arch, p in out['images'].items()},
                              'source': out['source']['complete'], 'assessments': assessments_ok,
                              'bundle': out['bundle']['complete'], 'tags': out['tags']['complete']}
-    ctx = {**scope, 'today': today or datetime.date.today(), 'bundle': out['bundle']['results']}
+    ctx = {**scope, 'today': today, 'bundle': out['bundle']['results']}
+    # Keyed by advisories and package for the lookup above; a list in the report.
+    out['bundle'] = {**out['bundle'], 'results': [{'ids': list(k[:-1]), 'package': k[-1], **r}
+                                                  for k, r in out['bundle']['results'].items()]}
 
-    rebuild, inherited, ours = {}, {}, {}
-    for arch, part in out['images'].items():
-        # New since the release, in packages this app adds or brings in by
-        # updating upstream's: ours to act on, with a fix or without.
-        for f in part['new']:
-            if f['severity'] in ACTION_SEVERITIES and f['origin'] in OURS:
-                item = ours.setdefault(key(f), {k: f[k] for k in ('id', 'pkg', 'package', 'severity', 'installed',
-                                                                  'fixed', 'origin', 'fix_source')}
-                                       | {'arches': [], 'parts': []})
-                item['arches'].append(arch)
-                item['parts'].append(arch)
+    inherited = {}
     for arch, part in out['images'].items():
         for f in part['findings']:
-            if f['severity'] not in ACTION_SEVERITIES:
+            if f['severity'] not in ACTION_SEVERITIES or is_rebuild(f) or is_ours(f):
                 continue
-            if f['class'] == 'os' and f['fix_source'] == 'ubuntu':
-                item = rebuild.setdefault(key(f), {k: f[k] for k in ('id', 'pkg', 'package', 'severity', 'installed',
-                                                                     'fixed')} | {'arches': [], 'parts': []})
-                item['arches'].append(arch)
-                item['parts'].append(arch)
-            elif f['origin'] not in ('app', 'upgrade'):
-                item = inherited.setdefault((f['id'], f['pkg']), {
-                    'id': f['id'], 'pkg': f['pkg'], 'source': f"image-{f['class']}", 'severity': f['severity'],
-                    'detail': f"{f['installed']} in {arch}" + (f", fixed in {f['fixed']}" if f['fixed'] else ''),
-                    'versions': [], 'parts': []})
-                if f['installed'] not in item['versions']:
-                    item['versions'].append(f['installed'])
-                item['parts'].append(arch)
+            item = inherited.setdefault((f['id'], f['pkg']), {
+                'id': f['id'], 'pkg': f['pkg'], 'source': f"image-{f['class']}", 'severity': f['severity'],
+                'detail': f"{f['installed']} in {arch}" + (f", fixed in {f['fixed']}" if f['fixed'] else ''),
+                'versions': [], 'parts': []})
+            if f['installed'] not in item['versions']:
+                item['versions'].append(f['installed'])
+            item['parts'].append(arch)
     src = out['source']
     for a in src.get('npm', []):
         if a['severity'] in NPM_ACTION_SEVERITIES:
@@ -602,8 +673,12 @@ def compare(release, scans, baseline, assessments_path, released_tree=None, toda
         else:
             tracked.append({**item, 'status': record['status'], 'reviewed': record['reviewed'],
                             'review_by': record['review_by']})
-    out['rebuild'] = sorted(rebuild.values(), key=lambda f: (trivy_report.SEVERITIES.index(f['severity']), f['id']))
-    out['wrapper'] = sorted(ours.values(), key=lambda f: (trivy_report.SEVERITIES.index(f['severity']), f['id']))
+    # Every outstanding one, not only those new since the release. The lower
+    # ones are for findings an issue already tracks: see merged_items.
+    out['lower'] = {}
+    for kind, wanted in IMAGE_KINDS.items():
+        out[kind] = image_items(out['images'], wanted, ACTION_SEVERITIES)
+        out['lower'][kind] = image_items(out['images'], wanted, LOWER_SEVERITIES)
     out['assess'] = sorted(assess, key=lambda a: (a['source'], a['pkg'], a['id']))
     out['tracked'] = tracked
     out['tag'] = out['tags']['moved']
@@ -611,11 +686,15 @@ def compare(release, scans, baseline, assessments_path, released_tree=None, toda
     return out
 
 
+def severity_text(f):
+    return f['severity'].title() + (f" (was {f['was'].title()})" if f.get('was') else '')
+
+
 def finding_rows(rows):
     lines = ['| Severity | Vulnerability | Package | Installed | Fixed in |', '|---|---|---|---|---|']
     for f in rows[:LIST_LIMIT]:
         where = f" ({', '.join(f['arches'])})" if f.get('arches') else ''
-        lines.append(f"| {f['severity'].title()} | {f['id']} | {f['package']}{where} | {f['installed']} | "
+        lines.append(f"| {severity_text(f)} | {f['id']} | {f['package']}{where} | {f['installed']} | "
                      f"{f['fixed'] or '—'} |")
     if len(rows) > LIST_LIMIT:
         lines.append(f'\n…and {len(rows) - LIST_LIMIT} more in the workflow artifact.')
@@ -653,7 +732,7 @@ def markdown(m):
         md += [f"#### Fixed in Ubuntu's updates ({len(m['rebuild'])}): a new release of this app picks them up", '',
                finding_rows(m['rebuild']), '']
     if m.get('wrapper'):
-        md += [f"#### New in this app's own packages ({len(m['wrapper'])}), with or without a fix", '',
+        md += [f"#### Outstanding in this app's own packages ({len(m['wrapper'])}), with or without a fix", '',
                wrapper_rows(m['wrapper']), '']
     if m.get('tag'):
         md += [f"#### Version tags that moved ({len(m['tag'])})", '', tag_rows(m['tag']), '']
@@ -680,13 +759,17 @@ def markdown(m):
 
 def wrapper_rows(rows):
     origin = {'app': 'added by this app', 'upgrade': "this app's update of an upstream package",
-              'unknown': 'unknown, counted as this app\'s'}
-    lines = ['| Severity | Vulnerability | Package | Installed | Fix | Where from |', '|---|---|---|---|---|---|']
+              'unknown': "unknown, counted as this app's"}
+    lines = ['| Severity | Vulnerability | Package | Installed | Fix | Where from | Tracked since |',
+             '|---|---|---|---|---|---|---|']
     for f in rows[:LIST_LIMIT]:
         where = f" ({', '.join(f['arches'])})" if f.get('arches') else ''
-        fix = (f"{f['fixed']} (Ubuntu)" if f.get('fix_source') == 'ubuntu' else f['fixed']) if f.get('fixed') else 'none yet'
-        lines.append(f"| {f['severity'].title()} | {f['id']} | {f['package']}{where} | {f['installed']} | {fix} | "
-                     f"{origin.get(f.get('origin'), f.get('origin', ''))} |")
+        fix = {'ubuntu': f"{f['fixed']} (Ubuntu)", 'esm': f"only in Ubuntu Pro ({f['fixed']})"}.get(
+            f.get('fix_source'), f['fixed'] or 'none yet')
+        since = (f"{f['since']} ({f['since_date']})" if f.get('since') else
+                 'new since the release' if f.get('new') else 'the release or before')
+        lines.append(f"| {severity_text(f)} | {f['id']} | {f['package']}{where} | {f['installed']} | {fix} | "
+                     f"{origin.get(f.get('origin'), f.get('origin', ''))} | {since} |")
     if len(rows) > LIST_LIMIT:
         lines.append(f'\n…and {len(rows) - LIST_LIMIT} more in the workflow artifact.')
     return '\n'.join(lines)
@@ -700,15 +783,16 @@ def tag_rows(rows):
 
 # Issues ---------------------------------------------------------------------
 
-ITEM_FIELDS = {'rebuild': ('id', 'pkg', 'package', 'severity', 'installed', 'fixed', 'arches', 'parts'),
-               'wrapper': ('id', 'pkg', 'package', 'severity', 'installed', 'fixed', 'origin', 'fix_source',
-                           'arches', 'parts'),
+ITEM_FIELDS = {'rebuild': ('id', 'pkg', 'package', 'severity', 'was', 'installed', 'fixed', 'arches', 'parts'),
+               'wrapper': ('id', 'pkg', 'package', 'severity', 'was', 'installed', 'fixed', 'origin', 'fix_source',
+                           'since', 'since_date', 'arches', 'parts'),
                'assess': ('id', 'pkg', 'source', 'severity', 'detail', 'reason', 'parts'),
                'tag': ('id', 'pkg', 'arch', 'tag', 'now', 'released', 'parts')}
 
 
 def item_id(item):
-    return f"{item['id']}|{item['pkg']}"
+    # package names the file too, for a package inside a binary.
+    return f"{item['id']}|{item.get('package') or item['pkg']}"
 
 
 def issue_items(body):
@@ -731,34 +815,43 @@ def items_comment(items):
 
 
 def merged_items(kind, m, issue):
-    """Today's items, plus earlier ones from parts of the scan that didn't
-    complete today, and whether every part this kind depends on completed."""
+    """What a kind's issue should list today: {items, complete, carried, added}.
+
+    items is None when the issue must be left exactly as it is. The issue's
+    own record of its items is what carries a finding from one day, and one
+    release, to the next: an item only leaves when every part of the scan
+    that could show it completed and none of them has it any more."""
     done = m.get('parts_complete') or {}
     depends = [arch for arch, _ in ARCHES] + list(DEPENDS[kind])
     complete = all(done.get(p) for p in depends)
+    out = {'items': None, 'complete': False, 'carried': 0, 'added': []}
     if kind == 'assess' and not done.get('assessments'):
         # Without the records every finding would look unassessed.
-        return None, False, 0
-    today = [{k: i[k] for k in ITEM_FIELDS[kind] if k in i} for i in m.get(kind) or []]
-    if complete or issue is None:
-        return today, complete, 0
-    earlier = issue_items(issue.get('body'))
-    if earlier is None:
+        return out
+    earlier = issue_items(issue.get('body')) if issue else []
+    if earlier is None and not complete:
         # No record of what it held: keep it as it is rather than guess.
-        return None, False, 0
-    seen = {item_id(i) for i in today}
-    # An item from a part that didn't complete today can't be called fixed.
-    unsure = {p for p in depends if not done.get(p)}
-    kept = [i for i in earlier if item_id(i) not in seen
-            and (not i.get('parts') or set(i['parts']) & unsure or (kind == 'assess' and not done.get('bundle')))]
-    # Nor can it be called gone from that part when another part found it
-    # today: keep the earlier architectures and parts that couldn't be checked.
-    before = {item_id(i): i for i in earlier}
-    carried = len(kept)
-    for i in today:
+        return out
+    recorded = earlier is not None and issue is not None
+    before = {item_id(i): i for i in earlier or []}
+    items = [dict(i) for i in m.get(kind) or []]
+    # A finding already tracked stays until it's gone, even if its severity
+    # has since been lowered: closing on that would call it fixed.
+    seen = {item_id(i) for i in items}
+    for i in (m.get('lower') or {}).get(kind) or []:
         old = before.get(item_id(i))
-        if not old:
-            continue
+        if old and item_id(i) not in seen:
+            items.append({**i, 'was': old.get('was') or old['severity']})
+    # An item from a part that didn't complete today can't be called fixed.
+    seen = {item_id(i) for i in items}
+    unsure = {p for p in depends if not done.get(p)}
+    kept = [dict(i) for i in before.values() if unsure and item_id(i) not in seen
+            and (not i.get('parts') or set(i['parts']) & unsure or (kind == 'assess' and not done.get('bundle')))]
+    carried = len(kept)
+    for i in items:
+        old = before.get(item_id(i)) or {}
+        # Nor can it be called gone from that part when another part found it
+        # today: keep the earlier architectures that couldn't be checked.
         extra = False
         for field in ('parts', 'arches'):
             add = [p for p in old.get(field) or [] if p in unsure and p not in (i.get(field) or [])]
@@ -766,7 +859,15 @@ def merged_items(kind, m, issue):
                 i[field] = list(i.get(field) or []) + add
                 extra = True
         carried += extra
-    return today + kept, False, carried
+        # When it was first tracked, whatever has been released since.
+        i['since'], i['since_date'] = old.get('since') or m['release'], old.get('since_date') or m.get('date', '')
+    items += kept
+    if kind in IMAGE_KINDS:
+        items.sort(key=severity_order)
+    out.update(complete=complete, carried=carried,
+               items=[{k: i[k] for k in ITEM_FIELDS[kind] if k in i} for i in items],
+               added=[i for i in items if item_id(i) not in before] if recorded else [])
+    return out
 
 
 def issue_text(kind, release, items, kept):
@@ -781,15 +882,17 @@ def issue_text(kind, release, items, kept):
             'Then add a changelog entry, open a pull request and merge it once CI passes. Publish builds, tests '
             'and scans the new images before releasing them.']))
     if kind == 'wrapper':
-        return (f'New critical or high vulnerabilities in this app\'s own packages ({release})', '\n'.join([
-            f'Since {release} was released, these critical or high vulnerabilities have been published for '
-            "packages this app adds to upstream's image, or brought in by its update of one of upstream's "
-            "packages. They're this app's to deal with, whether or not a fix exists yet:", '',
+        # No release in the title: this issue outlives releases.
+        return ("Critical or high vulnerabilities in this app's own packages", '\n'.join([
+            "Outstanding in packages this app adds to upstream's image, or that its update of one of upstream's "
+            f"packages brought in, as of the latest scan of {release}. They're this app's to deal with, whether or "
+            'not a fix exists yet:', '',
             *note, wrapper_rows(items), '',
             "Where Ubuntu has a fix, the rebuild issue covers releasing it. Where there's none yet, work out "
             'whether the vulnerable code is reachable in this app and what would limit it, and whether the '
-            'package can be dropped or replaced. This closes once the scans no longer find them, or with the '
-            'next release, which is compared afresh.']))
+            "package can be dropped or replaced. One without a fix doesn't block a release.", '',
+            'This issue stays open across releases, and a finding stays on it until complete scans of the images '
+            "no longer have it. It closes by itself when the list is empty; closed by hand, it's opened again."]))
     if kind == 'assess':
         return (f'Inherited vulnerabilities to assess ({release})', '\n'.join([
             f'These critical or high findings in {release}, or in the upstream source it was built from, have no '
@@ -804,6 +907,26 @@ def issue_text(kind, release, items, kept):
         'anything. The daily scan keeps scanning the published digest.', '', *note, tag_rows(items)]))
 
 
+def closing_comment(kind, m, issue):
+    release = m['release']
+    if kind == 'wrapper':
+        text = f"Complete scans of both {release} images no longer find any of these in this app's own packages."
+        found = {(f['id'], f['package']) for part in (m.get('images') or {}).values() for f in part['findings']
+                 if not is_ours(f)}
+        moved = [i for i in issue_items(issue.get('body')) or [] if (i['id'], i.get('package')) in found]
+        if moved:
+            text += (' ' + ', '.join(f"{i['id']} ({i['package']})" for i in moved[:10]) + " is still in the image, "
+                     "but upstream's own image has it too now, so it's tracked as inherited.")
+        return text
+    return {
+        'rebuild': f"Complete scans of both {release} images no longer find anything here that Ubuntu's updates fix.",
+        'assess': f'The daily security scan of {release} completed, and every inherited critical or high finding is '
+                  'covered by an assessment or gone.',
+        'tag': f'Both version tags of {release} point at the digests the release published.',
+        'scan': f'The daily security scan of {release} completed.',
+    }.get(kind, f'The daily security scan of {release} completed and no longer finds this.')
+
+
 def plan_issues(m, existing):
     """The issue operations for today, as a list of dicts."""
     release = m['release']
@@ -815,16 +938,14 @@ def plan_issues(m, existing):
         elif found:
             # A duplicate (for example from a run that overlapped): close it.
             duplicates.append(issue)
-    wanted, keep_as_is = {}, set()
+    wanted, keep_as_is, added = {}, set(), {}
     for kind in ('rebuild', 'wrapper', 'assess', 'tag'):
-        issue = open_by_key.get(kind)
-        items, complete, kept = merged_items(kind, m, issue)
-        if items is None:
-            keep_as_is.add(kind)
-        elif items:
-            title, text = issue_text(kind, release, items, kept)
-            wanted[kind] = (title, f'{text}\n\n{items_comment(items)}')
-        elif not complete:
+        merged = merged_items(kind, m, open_by_key.get(kind))
+        if merged['items']:
+            title, text = issue_text(kind, release, merged['items'], merged['carried'])
+            wanted[kind] = (title, f"{text}\n\n{items_comment(merged['items'])}")
+            added[kind] = merged['added']
+        elif merged['items'] is None or not merged['complete']:
             keep_as_is.add(kind)
     if m['errors']:
         wanted['scan'] = (
@@ -842,13 +963,19 @@ def plan_issues(m, existing):
         if issue is None:
             ops.append({'op': 'create', 'key': k, 'title': title, 'body': body})
         elif issue.get('title') != title or (issue.get('body') or '').strip() != body.strip():
-            ops.append({'op': 'update', 'key': k, 'number': issue['number'], 'title': title, 'body': body})
+            op = {'op': 'update', 'key': k, 'number': issue['number'], 'title': title, 'body': body}
+            if added.get(k):
+                # Editing an issue notifies nobody, and these stay open for a
+                # long time, so what's new on one is said in a comment.
+                names = [f"{i['id']} ({i.get('package') or i['pkg']})" for i in added[k]]
+                op['comment'] = ('New on this list: ' + ', '.join(names[:20])
+                                 + (f' and {len(names) - 20} more' if len(names) > 20 else '') + '.')
+            ops.append(op)
     ops += [{'op': 'close', 'key': 'duplicate', 'number': i['number'],
              'comment': 'A duplicate of another open issue from the daily security scan.'} for i in duplicates]
     for k, issue in open_by_key.items():
         if k not in wanted and k not in keep_as_is:
-            ops.append({'op': 'close', 'key': k, 'number': issue['number'],
-                        'comment': f"The daily security scan of {release} completed and no longer finds this."})
+            ops.append({'op': 'close', 'key': k, 'number': issue['number'], 'comment': closing_comment(k, m, issue)})
     return ops
 
 
@@ -901,10 +1028,13 @@ def main(argv=None):
         return 0
     if args.cmd == 'compare':
         m = compare(args.release, args.scans, args.baseline, args.assessments, released_tree=args.released_tree)
+        # Both worked out before either is written: half a report is worse
+        # than none, which the issues job reports as a scan that failed.
+        report, text = json.dumps(m, indent=2), markdown(m)
         with open(args.out, 'w', encoding='utf-8') as f:
-            json.dump(m, f, indent=2)
+            f.write(report)
         with open(args.markdown, 'w', encoding='utf-8') as f:
-            f.write(markdown(m))
+            f.write(text)
         for e in m['errors']:
             trivy_report.annotate('error', 'Daily security scan', e)
         return 0

@@ -1,14 +1,16 @@
 name: Security scan
 
 # Every day, scans the latest release again: both architectures' images by the
-# exact digests their version tags point at, and the upstream source of the
-# upstream pin that release was built with (not whatever main pins now). The
-# results are compared with the reports attached to the release, so newly
-# disclosed vulnerabilities and newly available fixes stand out
+# exact digests the release published, and the upstream source of the upstream
+# pin that release was built with (not whatever main pins now). The results
+# are compared with the reports attached to the release, so newly disclosed
+# vulnerabilities and newly available fixes stand out
 # (scripts/security_monitor.py). It writes a JSON report and a summary for the
-# run, and keeps one GitHub issue per thing to act on, updated in place:
-# fixes a new release of this app would pick up, inherited findings with no
-# risk assessment, and a scan that didn't complete.
+# run, and keeps one GitHub issue per thing to act on, updated in place and
+# carried from one release to the next: fixes a new release of this app would
+# pick up, everything outstanding in this app's own packages, inherited
+# findings with no risk assessment that covers them, a version tag that moved,
+# and a scan that didn't complete.
 #
 # The scan job installs scanners and pulls images, so it only reads. The job
 # that writes issues runs only the planner and the GitHub CLI, and only from
@@ -212,9 +214,11 @@ jobs:
           RELEASE: ${{ needs.scan.outputs.release }}
         run: |
           set -euo pipefail
-          if [[ ! -f monitor/monitor.json ]]; then
-            # The scan job failed before it could compare: that's a scan that
-            # didn't complete, and it's reported as one.
+          if ! jq -e 'has("release")' monitor/monitor.json >/dev/null 2>&1; then
+            # No report, or not a readable one: the scan job failed before it
+            # finished comparing. That's a scan that didn't complete, and it's
+            # reported as one. Without an artifact there's no folder either.
+            mkdir -p monitor
             python3 -I -c '
           import json, sys
           json.dump({"release": sys.argv[1] or "the latest release", "rebuild": [], "wrapper": [], "assess": [],
@@ -233,7 +237,10 @@ jobs:
               create)
                 gh issue create --label security-scan --title "$(jq -r ".[$i].title" plan.json)" --body-file body.md ;;
               update)
-                gh issue edit "$(jq -r ".[$i].number" plan.json)" --title "$(jq -r ".[$i].title" plan.json)" --body-file body.md ;;
+                gh issue edit "$(jq -r ".[$i].number" plan.json)" --title "$(jq -r ".[$i].title" plan.json)" --body-file body.md
+                # Set when the update adds findings: an edit alone notifies nobody.
+                comment="$(jq -r ".[$i].comment // empty" plan.json)"
+                [[ -z "$comment" ]] || gh issue comment "$(jq -r ".[$i].number" plan.json)" --body "$comment ($RUN_URL)" ;;
               close)
                 gh issue close "$(jq -r ".[$i].number" plan.json)" --comment "$(jq -r ".[$i].comment" plan.json) ($RUN_URL)" ;;
             esac
