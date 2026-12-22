@@ -497,7 +497,9 @@ import socket, time
 socks = []
 for path in ('/run/avahi-daemon/socket', '/run/dbus/system_bus_socket', '/run/atvloadly-backend/atvloadly.sock'):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind(path); s.listen(8); socks.append(s)
-s = socket.socket(); s.bind(('127.0.0.1', 18099)); s.listen(8); socks.append(s)
+# SO_REUSEADDR, as Nginx sets: the ingress tests above leave 18099 in TIME_WAIT.
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('127.0.0.1', 18099)); s.listen(8); socks.append(s)
 time.sleep(30)
 PY
   LISTENERS=$!

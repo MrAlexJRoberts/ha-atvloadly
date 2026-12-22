@@ -1687,7 +1687,7 @@ class TestUpstreamSource(unittest.TestCase):
 class FakeApp:
     """A stand-in for the Ingress proxy: an HTML page referencing assets."""
 
-    def __init__(self, assets=3, js_type='application/javascript'):
+    def __init__(self, assets=3, js_type='application/javascript', refuse_double_encoding=True):
         import http.server
         import threading
         app = self
@@ -1703,21 +1703,31 @@ class FakeApp:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def double_encoded(self):
+                # As the Nginx rule: a %25 before any query is refused.
+                if refuse_double_encoding and '%25' in self.path.split('?', 1)[0]:
+                    self.send(400, 'text/plain', b'bad request')
+                    return True
+                return False
+
             def do_GET(self):
-                if self.path == '/':
+                if self.double_encoded():
+                    return
+                if self.path.split('?', 1)[0] == '/':
                     refs = ''.join(f'<script src="/api/hassio_ingress/CItoken/assets/c{i}.js"></script>'
                                    for i in range(assets))
                     self.send(200, 'text/html', ('<html><head><style id="haos-atv-fluid-layout"></style></head>'
                                                  f'<body>{refs}</body></html>').encode())
                 elif self.path.startswith('/assets/'):
                     self.send(200, app.js_type, b'console.log(1)')
-                elif self.path == '/api/version':
+                elif self.path.split('?', 1)[0] == '/api/version':
                     self.send(200, 'application/json', b'{"code":200}')
                 else:
                     self.send(404, 'text/plain', b'not found')
 
             def do_POST(self):
-                self.send(404, 'text/plain', b'not found')
+                if not self.double_encoded():
+                    self.send(404, 'text/plain', b'not found')
 
         self.js_type = js_type
         self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -1725,7 +1735,12 @@ class FakeApp:
         self.client = ingress.Client(f'http://127.0.0.1:{self.server.server_port}', '/api/hassio_ingress/CItoken')
 
     def check(self):
-        return ingress.check_app(self.client, skip_ws=True)
+        # The malformed requests test Nginx's own limits, which this server
+        # doesn't have; TestIngressCheck checks that they are sent.
+        with mock.patch.object(ingress, 'malformed_requests', return_value=[]) as sent:
+            result = ingress.check_app(self.client, skip_ws=True)
+        self.malformed_sent = sent.called
+        return result
 
     def close(self):
         self.server.shutdown()
@@ -1739,13 +1754,33 @@ class TestIngressCheck(unittest.TestCase):
         return app
 
     def test_passes_a_good_app(self):
-        failures, notes = self.app().check()
+        app = self.app()
+        failures, notes = app.check()
         self.assertEqual(failures, [])
         self.assertIn('checked index.html and 3 assets', notes)
+        self.assertTrue(app.malformed_sent)
+
+    def test_double_encoded_paths_passed_on_fail(self):
+        failures, _ = self.app(refuse_double_encoding=False).check()
+        self.assertEqual(len(failures), 5)
+        self.assertTrue(all('want 400 (encoded percent sign)' in f for f in failures), failures)
+
+    def test_malformed_requests_a_proxy_lets_through_fail(self):
+        # Python's server has none of Nginx's limits: each case must be reported.
+        app = self.app()
+        failures = ingress.malformed_requests(app.client)
+        self.assertEqual(len(failures), 4, failures)
+        self.assertTrue(any(f.startswith('a 20 kB request line: got 404') for f in failures), failures)
+        self.assertFalse(any('not HTTP' in f for f in failures), failures)
+
+    def test_raw_status(self):
+        app = self.app()
+        self.assertEqual(ingress.raw_status(app.client, b'GET /api/version HTTP/1.1\r\nHost: x\r\n\r\n'), 200)
+        self.assertEqual(ingress.raw_status(app.client, b'NOT A REQUEST\r\n\r\n'), 400)
 
     def test_html_served_for_javascript_fails(self):
         failures, _ = self.app(js_type='text/html').check()
-        self.assertEqual(len(failures), 3)
+        self.assertEqual(len(failures), 3, failures)
         self.assertIn("served as 'text/html'", failures[0])
 
     def test_charset_parameter_is_accepted(self):
@@ -1755,7 +1790,7 @@ class TestIngressCheck(unittest.TestCase):
     def test_too_many_assets_fails_instead_of_passing(self):
         with mock.patch.object(ingress, 'MAX_ASSETS', 10):
             failures, _ = self.app(assets=15).check()
-        self.assertEqual(len(failures), 1)
+        self.assertEqual(len(failures), 1, failures)
         self.assertIn('stopped after 10 assets with 5 more not checked', failures[0])
 
 

@@ -6,6 +6,7 @@ Run from the Supervisor's address (172.30.32.2) against a running app:
   ingress_check.py --base http://172.30.32.10:18099 --ingress-path /api/hassio_ingress/CItoken
   ingress_check.py --base http://172.30.32.10:18099 --expect-denied      (from any other address)
   ingress_check.py --scan FILE --ingress-path /api/hassio_ingress/CItoken  (offline: check one file)
+  ingress_check.py --base http://172.30.32.10:18099 --stress     (from 172.30.32.2: load and interruptions)
 
 The Supervisor strips the Ingress prefix and passes it in X-Ingress-Path, so
 requests go to plain paths. The check loads the HTML, every JS and CSS asset
@@ -14,7 +15,10 @@ make the browser request a URL outside the Ingress path, if an asset is not
 served with its own content type (an HTML fallback page for a missing .js
 file would otherwise pass), or if there are more assets than it will follow.
 It also checks the API, the /mcp block and a WebSocket upgrade through the
-proxy.
+proxy, that double-encoded paths are refused, and that malformed and
+oversized requests are turned away by the proxy while the app keeps serving.
+From any other address (--expect-denied), every request, a WebSocket upgrade
+and one claiming the Supervisor's address in its headers are all refused.
 
 Only the Python standard library is used, so it runs inside the app image.
 """
@@ -133,6 +137,80 @@ def websocket_status(client, path):
     return int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
 
 
+def raw_status(client, data, timeout=15):
+    """The status of one raw request, or 0 if the connection closed without one."""
+    with socket.create_connection((client.host, client.port), timeout=timeout) as s:
+        s.sendall(data)
+        reply = b''
+        while b'\r\n' not in reply:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            reply += chunk
+    parts = reply.split(b'\r\n', 1)[0].split()
+    return int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+
+
+def malformed_requests(client):
+    """Requests the proxy must turn away itself; the API must still answer after."""
+    failures = []
+    head = f'Host: {client.host}\r\nX-Ingress-Path: {client.ingress_path}\r\n'
+    cases = (
+        ('a 20 kB request line', f"GET /{'a' * 20000} HTTP/1.1\r\n{head}\r\n", (414,)),
+        ('a 20 kB header', f"GET /api/version HTTP/1.1\r\n{head}X-Big: {'a' * 20000}\r\n\r\n", (400, 431, 494)),
+        ('a request line that is not HTTP', 'NOT A REQUEST\r\n\r\n', (400,)),
+        ('a body over the 4 GiB limit', f'POST /api/upload HTTP/1.1\r\n{head}Content-Type: application/octet-stream\r\n'
+                                        'Content-Length: 5368709120\r\n\r\n', (413,)),
+        ('an invalid Content-Length', f'POST /api/upload HTTP/1.1\r\n{head}Content-Length: -1\r\n\r\n', (400,)),
+    )
+    for what, request, want in cases:
+        try:
+            status = raw_status(client, request.encode())
+        except OSError as err:
+            status = f'error: {err}'
+        if status not in want:
+            failures.append(f'{what}: got {status}, want {" or ".join(map(str, want))} from the proxy')
+    status, _, body = client.request('/api/version')
+    if status != 200:
+        failures.append(f'after the malformed requests, GET /api/version returned {status}')
+    return failures
+
+
+def stress(client, idle=200):
+    """Idle connections held open, then an upload cut off part-way: the API
+    must keep answering through both."""
+    failures = []
+    held = []
+    try:
+        for _ in range(idle):
+            held.append(socket.create_connection((client.host, client.port), timeout=10))
+        status, _, _ = client.request('/api/version')
+        if status != 200:
+            failures.append(f'with {idle} idle connections open, GET /api/version returned {status}')
+    except OSError as err:
+        failures.append(f'opening {idle} connections: {err}')
+    finally:
+        for s in held:
+            s.close()
+    boundary = 'atvcheck'
+    head = (f'POST /api/upload HTTP/1.1\r\nHost: {client.host}\r\nX-Ingress-Path: {client.ingress_path}\r\n'
+            f'Content-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: 52428800\r\n\r\n'
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="cut.ipa"\r\n'
+            'Content-Type: application/octet-stream\r\n\r\n')
+    try:
+        with socket.create_connection((client.host, client.port), timeout=15) as s:
+            s.sendall(head.encode() + b'\0' * (1 << 20))
+    except OSError as err:
+        failures.append(f'starting the upload: {err}')
+    for _ in range(3):
+        status, _, _ = client.request('/api/version')
+        if status == 200:
+            break
+    else:
+        failures.append(f'after an upload cut off part-way, GET /api/version returned {status}')
+    return failures
+
+
 def check_app(client, skip_api=False, skip_ws=False):
     failures, notes = [], []
 
@@ -184,6 +262,17 @@ def check_app(client, skip_api=False, skip_ws=False):
         status, _, _ = client.request(path, method='POST', headers={'Content-Type': 'application/json'})
         if status != 404:
             failures.append(f'POST {path} returned {status}, want 404')
+    # Double encoding: Nginx would match these as other paths and pass them on
+    # as they are, for atvloadly to decode again.
+    for path in ('/%256dcp', '/m%2563p', '/%25%36%64cp', '/api%252f..%252fmcp', '/assets/%2525'):
+        status, _, _ = client.request(path, method='POST', headers={'Content-Type': 'application/json'})
+        if status != 400:
+            failures.append(f'POST {path} returned {status}, want 400 (encoded percent sign)')
+    if not skip_api:
+        status, _, _ = client.request('/api/version?q=%25')
+        if status != 200:
+            failures.append(f'GET /api/version?q=%25 returned {status}: a percent sign in the query must pass')
+        failures += malformed_requests(client)
 
     if not skip_ws:
         status = websocket_status(client, '/ws/tools/scan')
@@ -200,6 +289,7 @@ def main():
     parser.add_argument('--scan', metavar='FILE')
     parser.add_argument('--skip-api', action='store_true')
     parser.add_argument('--skip-ws', action='store_true')
+    parser.add_argument('--stress', action='store_true')
     args = parser.parse_args()
 
     if args.scan:
@@ -214,12 +304,31 @@ def main():
     client = Client(args.base, args.ingress_path)
 
     if args.expect_denied:
+        failures = []
         status, _, _ = client.request('/')
         if status != 403:
-            print(f'FAIL request from a non-Supervisor address returned {status}, want 403')
-            return 1
-        print('PASS request from a non-Supervisor address was denied (403)')
-        return 0
+            failures.append(f'request from a non-Supervisor address returned {status}, want 403')
+        # The allow list is by connecting address: headers can't claim another.
+        status, _, _ = client.request('/api/version', headers={
+            'X-Forwarded-For': '172.30.32.2', 'X-Real-IP': '172.30.32.2', 'Forwarded': 'for=172.30.32.2'})
+        if status != 403:
+            failures.append(f'request claiming the Supervisor in its headers returned {status}, want 403')
+        status = websocket_status(client, '/ws/tools/scan')
+        if status != 403:
+            failures.append(f'WebSocket upgrade from a non-Supervisor address returned {status}, want 403')
+        for f in failures:
+            print('FAIL', f)
+        if not failures:
+            print('PASS requests, a WebSocket upgrade and forged forwarding headers from a non-Supervisor address were denied (403)')
+        return 1 if failures else 0
+
+    if args.stress:
+        failures = stress(client)
+        for f in failures:
+            print('FAIL', f)
+        if not failures:
+            print('PASS the API kept answering with 200 idle connections open and after an upload cut off part-way')
+        return 1 if failures else 0
 
     failures, notes = check_app(client, args.skip_api, args.skip_ws)
     for n in notes:

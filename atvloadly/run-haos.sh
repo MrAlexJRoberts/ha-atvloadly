@@ -157,9 +157,15 @@ harden_dir() {
   [[ ! -L "$dir" ]] || fail "Sensitive directory must not be a symlink: $dir"
   [[ ! -e "$dir" ]] || { [[ -d "$dir" ]] || fail "Sensitive path is not directory: $dir"; chown root:root "$dir"; chmod 0700 "$dir"; }
 }
-for sensitive in /data/app.db /data/app.db-wal /data/app.db-shm /data/settings.json /data/config.yaml /data/machine-id; do
+for sensitive in /data/app.db /data/app.db-wal /data/app.db-shm /data/settings.json /data/config.yaml /data/machine-id \
+                 /data/PlumeImpactor/accounts.json; do
   harden_file "$sensitive"
 done
+# atvloadly's signing keys (keys/), plumesign's Apple account sessions
+# (PlumeImpactor/accounts.json, above) and the device pairing records
+# (PlumeImpactor/pairing_files/, lockdown/). The PlumeImpactor folder itself is
+# closed too, but not walked: it also holds the signing libraries.
+harden_dir /data/PlumeImpactor
 for keydir in /data/keys /data/signing /data/certs /data/certificates; do
   harden_dir "$keydir"
   if [[ -d "$keydir" ]]; then
@@ -171,6 +177,17 @@ for keydir in /data/keys /data/signing /data/certs /data/certificates; do
     while IFS= read -r -d '' keyfile; do harden_file "$keyfile"; done \
       < <(find "$keydir" -maxdepth 1 -type f -print0)
   fi
+done
+# Pairing records: the same, except that a link inside is left alone and
+# logged rather than stopping the app, since these folders aren't ours.
+for recorddir in /data/PlumeImpactor/pairing_files /data/lockdown; do
+  harden_dir "$recorddir"
+  [[ -d "$recorddir" ]] || continue
+  if find "$recorddir" -mindepth 1 -type l -print -quit | grep -q .; then
+    log "Leaving the symlink(s) in $recorddir alone; only regular files are restricted"
+  fi
+  while IFS= read -r -d '' recordfile; do harden_file "$recordfile"; done \
+    < <(find "$recorddir" -maxdepth 1 -type f -print0)
 done
 
 # Persistent D-Bus ID repair retained from tested v0.4.3. The new ID goes to a
