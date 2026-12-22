@@ -1,0 +1,199 @@
+name: Security scan
+
+# Every day, scans the latest release again: both architectures' images by the
+# exact digests their version tags point at, and the upstream source of the
+# upstream pin that release was built with (not whatever main pins now). The
+# results are compared with the reports attached to the release, so newly
+# disclosed vulnerabilities and newly available fixes stand out
+# (scripts/security_monitor.py). It writes a JSON report and a summary for the
+# run, and keeps one GitHub issue per thing to act on, updated in place:
+# fixes a new release of this app would pick up, inherited findings with no
+# risk assessment, and a scan that didn't complete.
+#
+# The scan job installs scanners and pulls images, so it only reads. The job
+# that writes issues runs only the planner and the GitHub CLI, and only from
+# main.
+
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    name: Scan the latest release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      release: ${{ steps.release.outputs.tag }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Report folder
+        run: echo "OUT=$RUNNER_TEMP/scan" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The release tags, to read each release's own pin and image name.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: The latest release and its images
+        id: release
+        run: |
+          set -euo pipefail
+          tag="$(gh release view --json tagName --jq .tagName)"
+          version="${tag#v}"
+          image="$(git show "$tag:atvloadly/config.yaml" | python3 -I -c 'import sys, yaml; print(yaml.safe_load(sys.stdin)["image"])')"
+          read -r upstream_tag upstream_digest < <(python3 -I scripts/repo_tool.py current-upstream --ref "$tag")
+          {
+            echo "tag=$tag"
+            echo "image=$image"
+          } >> "$GITHUB_OUTPUT"
+          for arch in amd64 aarch64; do
+            ref="${image//\{arch\}/$arch}:$version"
+            # Exits 1 on a registry error; a missing tag is an error here too.
+            digest="$(python3 -I scripts/repo_tool.py image-state "$ref")"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::$ref is $digest"; exit 1; }
+            echo "digest_$arch=$digest" >> "$GITHUB_OUTPUT"
+            echo "- $arch: \`${ref%:*}@$digest\`" >> "$GITHUB_STEP_SUMMARY"
+          done
+          echo "Release $tag, built on upstream atvloadly $upstream_tag ($upstream_digest)." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: The reports attached to the release
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/baseline"
+          # A release without them is compared as incomplete, not as clean.
+          gh release download "$TAG" --dir "$RUNNER_TEMP/baseline" \
+            --pattern 'vulnerabilities-*.json' --pattern 'upstream-source-*.json' \
+            || echo "::warning::Could not download the reports attached to $TAG"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        continue-on-error: true
+        with:
+          version: v0.77.0
+          cache: true
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+
+      # scan-image.sh and scan-upstream-source.sh report problems in their
+      # output rather than failing, and compare turns those into "incomplete".
+      - name: Scan the images
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          IMAGE_TEMPLATE: ${{ steps.release.outputs.image }}
+          DIGEST_AMD64: ${{ steps.release.outputs.digest_amd64 }}
+          DIGEST_AARCH64: ${{ steps.release.outputs.digest_aarch64 }}
+        run: |
+          set -uo pipefail
+          for arch in amd64 aarch64; do
+            platform=linux/amd64
+            [[ "$arch" == aarch64 ]] && platform=linux/arm64
+            var="DIGEST_${arch^^}"
+            ref="${IMAGE_TEMPLATE//\{arch\}/$arch}@${!var}"
+            docker pull --platform "$platform" "$ref" || echo "::error::could not pull $ref"
+            UPSTREAM_REF="$TAG" bash scripts/scan-image.sh "$ref" "$platform" "$arch" "$OUT"
+          done
+
+      - name: Scan the upstream source
+        continue-on-error: true
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: UPSTREAM_REF="$TAG" bash scripts/scan-upstream-source.sh "$OUT/upstream-source"
+
+      - name: Compare with the release
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          python3 -I scripts/security_monitor.py compare --release "$TAG" --scans "$OUT" \
+            --baseline "$RUNNER_TEMP/baseline" --assessments .github/inherited-assessments.json \
+            --out "$OUT/monitor.json" --markdown "$OUT/monitor.md"
+          cat "$OUT/monitor.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-scan
+          path: |
+            ${{ runner.temp }}/scan/*.json
+            ${{ runner.temp }}/scan/*.md
+            ${{ runner.temp }}/scan/*.tsv
+            ${{ runner.temp }}/scan/upstream-source/*.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  issues:
+    name: Update the issues
+    needs: scan
+    # Only from main: a run started on another branch reports but leaves the
+    # issues alone.
+    if: always() && github.ref == 'refs/heads/main' && needs.scan.result != 'cancelled'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The scan's report
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: security-scan
+          path: monitor
+
+      - name: Plan and apply
+        env:
+          RELEASE: ${{ needs.scan.outputs.release }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f monitor/monitor.json ]]; then
+            # The scan job failed before it could compare: that's a scan that
+            # didn't complete, and it's reported as one.
+            python3 -I -c '
+          import json, sys
+          json.dump({"release": sys.argv[1] or "the latest release", "rebuild": [], "assess": [],
+                     "errors": [f"the scan job failed before it finished: {sys.argv[2]}"]}, open("monitor/monitor.json", "w"))
+          ' "$RELEASE" "$RUN_URL"
+          fi
+          gh label create security-scan --color B60205 \
+            --description 'Opened and closed by the daily security scan' 2>/dev/null || true
+          gh issue list --label security-scan --state open --json number,title,body --limit 100 > existing.json
+          python3 -I scripts/security_monitor.py issues --monitor monitor/monitor.json --existing existing.json --out plan.json
+          count="$(jq length plan.json)"
+          for i in $(seq 0 $((count - 1))); do
+            op="$(jq -r ".[$i].op" plan.json)"
+            jq -r ".[$i].body // empty" plan.json > body.md
+            case "$op" in
+              create)
+                gh issue create --label security-scan --title "$(jq -r ".[$i].title" plan.json)" --body-file body.md ;;
+              update)
+                gh issue edit "$(jq -r ".[$i].number" plan.json)" --title "$(jq -r ".[$i].title" plan.json)" --body-file body.md ;;
+              close)
+                gh issue close "$(jq -r ".[$i].number" plan.json)" --comment "$(jq -r ".[$i].comment" plan.json) ($RUN_URL)" ;;
+            esac
+            echo "- $op: $(jq -r ".[$i].key" plan.json)" >> "$GITHUB_STEP_SUMMARY"
+          done
+          (( count > 0 )) || echo "No issue changes." >> "$GITHUB_STEP_SUMMARY"

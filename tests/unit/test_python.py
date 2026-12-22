@@ -39,6 +39,7 @@ http_health = load('http_health', ROOT / 'atvloadly' / 'http-health.py')
 check_backend = load('check_backend', ROOT / 'atvloadly' / 'check-backend.py')
 trivy_report = load('trivy_report', ROOT / 'scripts' / 'trivy_report.py')
 upstream_source = load('upstream_source', ROOT / 'scripts' / 'upstream_source.py')
+security_monitor = load('security_monitor', ROOT / 'scripts' / 'security_monitor.py')
 
 NEW_DIGEST = 'sha256:' + 'a' * 64
 SOCKET = '/run/atvloadly-backend/atvloadly.sock'
@@ -1907,6 +1908,223 @@ class TestBlueprint(unittest.TestCase):
         for body in fixture['bodies']:
             decoded = json.loads(base64.b64decode(body['body_base64']))
             self.assertEqual(decoded, {'title': body['title'], 'message': body['message']}, body['name'])
+
+
+def assessment(**overrides):
+    a = {
+        'ids': ['GHSA-aaaa-bbbb-cccc'], 'package': 'left-pad', 'source': 'npm-prod', 'severity': 'high',
+        'present': 'no', 'present_evidence': 'not in the bundle', 'reachable': 'no',
+        'reachable_evidence': 'not in the bundle', 'attacker_access': 'n/a', 'impact': 'none',
+        'compensating_controls': [], 'upstream_fix': 'left-pad 2', 'upstream_refs': [], 'uncertainty': '',
+        'status': 'not-affected', 'evidence': ['grep of the bundle'], 'reviewed': '2026-12-22'}
+    a.update(overrides)
+    return a
+
+
+class TestAssessments(unittest.TestCase):
+    def problems(self, *records):
+        return security_monitor.assessment_problems({'assessments': list(records)})
+
+    def test_the_repository_file_is_complete(self):
+        self.assertEqual(security_monitor.check_assessments(str(ROOT / '.github' / 'inherited-assessments.json')), 0)
+
+    def test_a_complete_record_passes(self):
+        self.assertEqual(self.problems(assessment()), [])
+
+    def test_not_affected_needs_evidence(self):
+        self.assertTrue(any('not-affected needs evidence' in p for p in self.problems(assessment(evidence=[]))))
+        self.assertTrue(any('needs present or reachable to be "no"' in p
+                            for p in self.problems(assessment(present='yes', reachable='unknown',
+                                                              uncertainty='not traced'))))
+
+    def test_mitigated_needs_controls_and_evidence(self):
+        bad = self.problems(assessment(status='mitigated', present='yes', reachable='yes',
+                                       reachable_evidence='called', evidence=[]))
+        self.assertTrue(any('mitigated needs compensating controls' in p for p in bad))
+        ok = self.problems(assessment(status='mitigated', present='yes', reachable='yes', reachable_evidence='called',
+                                      compensating_controls=['Ingress only'], evidence=['integration test']))
+        self.assertEqual(ok, [])
+
+    def test_yes_or_no_needs_its_evidence_and_unknown_needs_uncertainty(self):
+        self.assertTrue(any('present is "no" without present_evidence' in p
+                            for p in self.problems(assessment(present_evidence=''))))
+        self.assertTrue(any('uncertainty must say what' in p
+                            for p in self.problems(assessment(reachable='unknown', status='affected'))))
+
+    def test_shape_and_duplicates(self):
+        self.assertEqual(security_monitor.assessment_problems([]),
+                         ['the file must be a JSON object with an "assessments" list'])
+        self.assertTrue(any('lacks' in p for p in self.problems({'ids': ['X']})))
+        self.assertTrue(any('unknown field(s) severityy' in p for p in self.problems(assessment(severityy='x'))))
+        self.assertTrue(any('status must be one of' in p for p in self.problems(assessment(status='fine'))))
+        self.assertTrue(any('source must be one of' in p for p in self.problems(assessment(source='pypi'))))
+        self.assertTrue(any('reviewed must be a date' in p for p in self.problems(assessment(reviewed='today'))))
+        self.assertTrue(any('assessed twice' in p for p in self.problems(assessment(), assessment())))
+
+
+class TestSecurityMonitor(unittest.TestCase):
+    """compare and issues over a release's report and today's scans."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.scans, self.base = self.tmp / 'scans', self.tmp / 'base'
+        (self.scans / 'upstream-source').mkdir(parents=True)
+        self.base.mkdir()
+        self.audit = {'auditReportVersion': 2, 'vulnerabilities': {
+            'left-pad': {'via': [{'url': 'https://github.com/advisories/GHSA-aaaa-bbbb-cccc', 'severity': 'high',
+                                  'title': 'left-pad pads too much', 'range': '<2'}]}}}
+        self.source = {'complete': True, 'tag': 'v0.9.3', 'commit': 'c' * 40, 'errors': [],
+                       'go': [{'id': 'GO-2026-0001', 'module': 'example.com/m', 'version': 'v1', 'fixed': 'v2',
+                               'level': 'imported', 'summary': 'm is broken'}]}
+        self.assessments = {'assessments': [assessment()]}
+
+    def write(self, path, data):
+        path.write_text(json.dumps(data))
+
+    def scan(self, arch, report, image):
+        """Today's scan files for one architecture, as scan-image.sh leaves them."""
+        platform = dict(security_monitor.ARCHES)[arch]
+        self.write(self.scans / f'vuln-{arch}.json', report)
+        self.write(self.scans / f'upstream-image-{arch}.json',
+                   {platform: {'rootfs': {'diff_ids': ['sha256:base1', 'sha256:base2']}}})
+        self.write(self.scans / f'sbom-{arch}.cdx.json', {'bomFormat': 'CycloneDX', 'metadata': {'component': {'name': image}}})
+        with redirect_stdout(io.StringIO()):
+            trivy_report.main(['summary', '--report', str(self.scans / f'vuln-{arch}.json'),
+                               '--sbom', str(self.scans / f'sbom-{arch}.cdx.json'),
+                               '--upstream-config', str(self.scans / f'upstream-image-{arch}.json'),
+                               '--upstream-packages', str(self.scans / f'upstream-packages-{arch}.tsv'),
+                               '--platform', platform, '--arch', arch, '--image', image, '--upstream-tag', 'v0.9.3',
+                               '--markdown', str(self.scans / f'scan-{arch}.md'),
+                               '--counts', str(self.scans / f'scan-{arch}.json')])
+
+    def report(self, arch, vulns):
+        r = json.loads(json.dumps(TRIVY_REPORT))
+        image = f'ghcr.io/o/atvloadly-haos-{arch}@sha256:' + ('1' if arch == 'amd64' else '2') * 64
+        r['ArtifactName'] = image
+        r['Metadata']['ImageConfig']['architecture'] = trivy_report.TRIVY_ARCH[arch]
+        r['Results'][0]['Vulnerabilities'] = vulns
+        return r, image
+
+    def prepare(self, today_extra=(), release_vulns=None):
+        for arch in ('amd64', 'aarch64'):
+            then = release_vulns if release_vulns is not None else list(TRIVY_REPORT['Results'][0]['Vulnerabilities'])
+            base, image = self.report(arch, then)
+            self.write(self.base / f'vulnerabilities-{arch}.json', base)
+            today, _ = self.report(arch, list(TRIVY_REPORT['Results'][0]['Vulnerabilities']) + list(today_extra))
+            self.scan(arch, today, image)
+        self.write(self.scans / 'upstream-source' / 'upstream-source.json', self.source)
+        self.write(self.scans / 'upstream-source' / 'npm-audit-prod.json', self.audit)
+        self.write(self.base / 'upstream-source-upstream-source.json', self.source)
+        self.write(self.base / 'upstream-source-npm-audit-prod.json', self.audit)
+        self.write(self.tmp / 'assessments.json', self.assessments)
+
+    def compare(self):
+        return security_monitor.compare('v0.7.1', str(self.scans), str(self.base), str(self.tmp / 'assessments.json'))
+
+    def test_new_findings_fixes_and_rebuilds(self):
+        # A new high in an OS package, with a fix in Ubuntu's updates; and the
+        # zlib1g low, which had no fix at release and has one now.
+        new = trivy_vuln('CVE-2026-0010', 'libxml2', '2.9.13', 'HIGH', 'sha256:base1', '2.9.13+dfsg-1ubuntu0.5')
+        zlib_then = [v for v in TRIVY_REPORT['Results'][0]['Vulnerabilities'] if v['PkgName'] != 'zlib1g']
+        zlib_then.append(trivy_vuln('CVE-0000-0004', 'zlib1g', '1:1.2.13', 'LOW', 'sha256:base2'))
+        self.prepare(today_extra=[new], release_vulns=zlib_then)
+        m = self.compare()
+        self.assertTrue(m['complete'], m['errors'])
+        self.assertEqual([f['id'] for f in m['images']['amd64']['new']], ['CVE-2026-0010'])
+        # The release's report had no fix for zlib1g either (same fixture); nothing newly fixed.
+        self.assertEqual(m['images']['amd64']['newly_fixed'], [])
+        rebuild = {(f['id'], f['pkg']): f['arches'] for f in m['rebuild']}
+        self.assertEqual(rebuild[('CVE-2026-0010', 'libxml2')], ['amd64', 'aarch64'])
+        # curl, critical and fixable, is the app's own: a rebuild fixes it too.
+        self.assertIn(('CVE-0000-0003', 'curl'), rebuild)
+        self.assertEqual(m['assess'][0]['id'], 'GO-2026-0001')
+
+    def test_a_fix_that_appears_after_the_release(self):
+        old = trivy_vuln('CVE-2026-0011', 'libyaml-0-2', '0.2.2', 'HIGH', 'sha256:base1')
+        now = trivy_vuln('CVE-2026-0011', 'libyaml-0-2', '0.2.2', 'HIGH', 'sha256:base1', '0.2.2-1ubuntu0.1')
+        base = list(TRIVY_REPORT['Results'][0]['Vulnerabilities']) + [old]
+        for arch in ('amd64', 'aarch64'):
+            r, image = self.report(arch, base)
+            self.write(self.base / f'vulnerabilities-{arch}.json', r)
+            r2, _ = self.report(arch, list(TRIVY_REPORT['Results'][0]['Vulnerabilities']) + [now])
+            self.scan(arch, r2, image)
+        self.prepare_source_only()
+        m = self.compare()
+        self.assertEqual([f['id'] for f in m['images']['aarch64']['newly_fixed']], ['CVE-2026-0011'])
+        self.assertIn('CVE-2026-0011', [f['id'] for f in m['rebuild']])
+
+    def prepare_source_only(self):
+        self.write(self.scans / 'upstream-source' / 'upstream-source.json', self.source)
+        self.write(self.scans / 'upstream-source' / 'npm-audit-prod.json', self.audit)
+        self.write(self.base / 'upstream-source-upstream-source.json', self.source)
+        self.write(self.base / 'upstream-source-npm-audit-prod.json', self.audit)
+        self.write(self.tmp / 'assessments.json', self.assessments)
+
+    def test_esm_only_fixes_are_for_assessment_not_rebuild(self):
+        esm = trivy_vuln('CVE-2026-0012', 'libtiff5', '4.3.0', 'HIGH', 'sha256:base1', '4.3.0-6ubuntu0.10+esm1')
+        self.prepare(today_extra=[esm])
+        m = self.compare()
+        self.assertNotIn('CVE-2026-0012', [f['id'] for f in m['rebuild']])
+        self.assertIn(('CVE-2026-0012', 'libtiff5'), [(a['id'], a['pkg']) for a in m['assess']])
+
+    def test_assessed_advisories_are_tracked_not_raised(self):
+        self.prepare()
+        m = self.compare()
+        self.assertEqual([(t['id'], t['status']) for t in m['tracked']], [('GHSA-aaaa-bbbb-cccc', 'not-affected')])
+        self.assertNotIn('GHSA-aaaa-bbbb-cccc', [a['id'] for a in m['assess']])
+
+    def test_incomplete_parts_are_reported_not_clean(self):
+        self.prepare()
+        (self.scans / 'scan-aarch64.json').unlink()
+        (self.base / 'upstream-source-npm-audit-prod.json').unlink()
+        m = self.compare()
+        self.assertFalse(m['complete'])
+        self.assertTrue(any('no usable scan summary for aarch64' in e for e in m['errors']), m['errors'])
+        self.assertTrue(any("release's upstream source reports are missing" in e for e in m['errors']))
+        self.assertIn('**Incomplete:**', security_monitor.markdown(m))
+        plan = security_monitor.plan_issues(m, [])
+        self.assertIn('scan', [p['key'] for p in plan if p['op'] == 'create'])
+
+    def test_a_scan_problem_today_is_incomplete(self):
+        self.prepare()
+        data = json.loads((self.scans / 'scan-amd64.json').read_text())
+        data.update(complete=False, errors=['vulnerability scan failed: DB download timed out'])
+        self.write(self.scans / 'scan-amd64.json', data)
+        m = self.compare()
+        self.assertFalse(m['complete'])
+        self.assertEqual(m['images']['amd64']['findings'], [])
+        self.assertTrue(any('DB download timed out' in e for e in m['errors']))
+
+    def test_issues_are_created_updated_and_closed_without_duplicates(self):
+        new = trivy_vuln('CVE-2026-0010', 'libxml2', '2.9.13', 'HIGH', 'sha256:base1', '2.9.13+dfsg-1ubuntu0.5')
+        self.prepare(today_extra=[new])
+        m = self.compare()
+        plan = security_monitor.plan_issues(m, [])
+        self.assertEqual(sorted((p['op'], p['key']) for p in plan), [('create', 'assess'), ('create', 'rebuild')])
+        rebuild = next(p for p in plan if p['key'] == 'rebuild')
+        self.assertTrue(rebuild['body'].startswith('<!-- security-monitor:rebuild -->'))
+        self.assertIn('bump-version patch', rebuild['body'])
+        # The next day, nothing changed: no operations.
+        existing = [{'number': 10 + n, 'title': p['title'], 'body': p['body']} for n, p in enumerate(plan)]
+        self.assertEqual(security_monitor.plan_issues(m, existing), [])
+        # A changed finding list updates the issue in place.
+        changed = [dict(e) for e in existing]
+        changed[0]['body'] = changed[0]['body'].replace('CVE', 'CVX')
+        ops = security_monitor.plan_issues(m, changed)
+        self.assertEqual([(o['op'], o['number']) for o in ops], [('update', 10)])
+        # A duplicate is closed, and a condition that's gone closes its issue.
+        dup = existing + [{'number': 99, 'title': 'x', 'body': existing[0]['body']}]
+        m['rebuild'] = []
+        ops = security_monitor.plan_issues(m, dup)
+        self.assertIn(('close', 99), [(o['op'], o['number']) for o in ops])
+        self.assertIn(('close', 10), [(o['op'], o['number']) for o in ops])
+
+    def test_unmarked_issues_are_left_alone(self):
+        self.prepare()
+        m = self.compare()
+        ops = security_monitor.plan_issues(m, [{'number': 5, 'title': 'Someone else', 'body': 'hi'}])
+        self.assertNotIn(5, [o.get('number') for o in ops])
 
 
 if __name__ == '__main__':
