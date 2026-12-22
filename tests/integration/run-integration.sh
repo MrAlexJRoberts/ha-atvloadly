@@ -473,13 +473,16 @@ if [[ -n "${PREVIOUS_IMAGE:-}" ]]; then
   log "Update from the previous release ($PREVIOUS_IMAGE)"
   docker rm -f "$APP" >/dev/null 2>&1 || true
   UPGRADE_DATA="$(mktemp -d)"
-  docker run --rm -i -v "$UPGRADE_DATA:/data" --entrypoint python3 "$IMAGE" -I -c '
+  # Read in a container, not from here: the app has closed $DATA to all but
+  # root by now, and CI doesn't run this script as root.
+  docker run --rm -v "$DATA:/from:ro" -v "$UPGRADE_DATA:/data" --entrypoint python3 "$IMAGE" -I -c '
 import json, sys
-options = json.load(sys.stdin)
+with open("/from/options.json") as f:
+    options = json.load(f)
 options.update(mcp_enabled=True, mcp_token=sys.argv[1])
 with open("/data/options.json", "w") as f:
     json.dump(options, f, indent=2)
-' "$MCP_TOKEN" < "$DATA/options.json"
+' "$MCP_TOKEN"
   if docker image inspect "$PREVIOUS_IMAGE" >/dev/null 2>&1 || docker pull -q "$PREVIOUS_IMAGE" >/dev/null; then
     START_DATA="$UPGRADE_DATA" START_IMAGE="$PREVIOUS_IMAGE" start_app
     docker stop -t 30 "$APP" >/dev/null && docker rm -f "$APP" >/dev/null

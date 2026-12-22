@@ -84,6 +84,16 @@ PY_OPTS
 echo "== Python unit tests"
 check "repo_tool, render-runtime-config and checkers (unittest)" python3 -I "$HERE/test_python.py"
 
+echo "== Integration test script"
+# The app closes its data folder to all but root at its first start, and CI
+# runs the script as an ordinary user. So once the app has started, the script
+# may only reach the folder from inside a container.
+it_no_host_reads() {
+  ! sed '1,/^log "Start /d' "$ROOT/tests/integration/run-integration.sh" \
+    | grep -nE '(<|>|\b(cat|cp|jq|grep|stat|ls|chmod|chown|python3)\b[^|]*) *"\$(DATA|UPGRADE_DATA)/'
+}
+check "it doesn't touch the app's data folder from the host once the app has started" it_no_host_reads
+
 echo "== Sensitive files under /data (harden-data.sh)"
 check "shellcheck harden-data.sh" shellcheck -s bash "$ADDON/harden-data.sh"
 check "run-haos.sh restricts the data folder with harden-data.sh before anything starts" \
