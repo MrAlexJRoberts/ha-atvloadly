@@ -29,7 +29,13 @@
         "required_status_checks": [
           { "context": "Unit / Lint and unit tests", "integration_id": 15368 },
           { "context": "Image (amd64) / Build, test and scan", "integration_id": 15368 },
-          { "context": "Image (aarch64) / Build, test and scan", "integration_id": 15368 }
+          { "context": "Image (aarch64) / Build, test and scan", "integration_id": 15368 },
+          { "context": "Blueprint / Home Assistant (refuses it)", "integration_id": 15368 },
+          { "context": "Blueprint / Home Assistant (first supported)", "integration_id": 15368 },
+          { "context": "Blueprint / Home Assistant (recent)", "integration_id": 15368 },
+          { "context": "Blueprint / Setup guide", "integration_id": 15368 },
+          { "context": "Security lint / Bandit", "integration_id": 15368 },
+          { "context": "Security lint / Gitleaks", "integration_id": 15368 }
         ]
       }
     }

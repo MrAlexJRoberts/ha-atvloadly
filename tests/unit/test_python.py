@@ -2127,5 +2127,157 @@ class TestSecurityMonitor(unittest.TestCase):
         self.assertNotIn(5, [o.get('number') for o in ops])
 
 
+class TestWorkflowSecurity(unittest.TestCase):
+    """What the workflows may do, so a later edit can't quietly widen it."""
+
+    # Which jobs may hold each write permission, as workflow:job.
+    WRITERS = {
+        'id-token': {'build.yml:build', 'publish.yml:build-amd64', 'publish.yml:build-aarch64'},
+        'attestations': {'build.yml:build', 'publish.yml:build-amd64', 'publish.yml:build-aarch64'},
+        'packages': {'build.yml:build', 'publish.yml:build-amd64', 'publish.yml:build-aarch64', 'publish.yml:promote'},
+        'contents': {'publish.yml:release', 'upstream.yml:propose'},
+        'pull-requests': {'upstream.yml:propose'},
+        'actions': {'upstream.yml:propose'},  # starts CI on the pull request it opens
+        'issues': {'security-scan.yml:issues'},
+        'security-events': {'codeql.yml:analyze'},
+    }
+    # The only checkout allowed to keep its credentials: it pushes a branch.
+    PUSHERS = {'upstream.yml:propose'}
+    BUILD_ACTIONS = {'actions/checkout', 'docker/setup-qemu-action', 'docker/setup-buildx-action',
+                     'docker/login-action', 'docker/build-push-action', 'actions/attest'}
+
+    @classmethod
+    def setUpClass(cls):
+        import yaml
+        cls.workflows = {}
+        for path in sorted((ROOT / '.github' / 'workflows').glob('*.yml')):
+            text = path.read_text(encoding='utf-8')
+            data = yaml.safe_load(text)
+            data['on'] = data.pop(True, data.get('on'))  # PyYAML reads "on" as true
+            cls.workflows[path.name] = (text, data)
+
+    def jobs(self):
+        for name, (_, w) in self.workflows.items():
+            for job_id, job in (w.get('jobs') or {}).items():
+                yield name, job_id, job
+
+    def test_actions_are_pinned_to_commits(self):
+        for name, (text, _) in self.workflows.items():
+            for m in re.finditer(r'^\s*(?:-\s*)?uses:\s*(\S+)(.*)$', text, re.M):
+                ref, rest = m.group(1), m.group(2)
+                if ref.startswith('./'):
+                    continue
+                self.assertRegex(ref, r'^[\w.-]+/[\w./-]+@[0-9a-f]{40}$', f'{name}: {ref} is not pinned to a commit')
+                self.assertRegex(rest, r'#\s*v\d', f'{name}: {ref} has no version comment')
+
+    def test_top_level_permissions_are_read_only(self):
+        for name, (_, w) in self.workflows.items():
+            triggers = w['on'] if isinstance(w['on'], dict) else {w['on']: None}
+            if set(triggers) == {'workflow_call'}:
+                continue  # reusable: the caller's job decides
+            self.assertEqual(w.get('permissions'), {'contents': 'read'}, name)
+            self.assertNotIn('pull_request_target', triggers, name)
+
+    def test_write_permissions_only_where_needed(self):
+        seen = {perm: set() for perm in self.WRITERS}
+        for name, job_id, job in self.jobs():
+            for perm, level in (job.get('permissions') or {}).items():
+                if level == 'write':
+                    self.assertIn(perm, self.WRITERS, f'{name}:{job_id} has {perm}: write')
+                    self.assertIn(f'{name}:{job_id}', self.WRITERS[perm], f'{name}:{job_id} has {perm}: write')
+                    seen[perm].add(f'{name}:{job_id}')
+        self.assertEqual(seen, self.WRITERS)
+
+    def test_checkouts_drop_their_credentials(self):
+        for name, job_id, job in self.jobs():
+            for step in job.get('steps') or []:
+                if str(step.get('uses', '')).startswith('actions/checkout@'):
+                    keep = (step.get('with') or {}).get('persist-credentials', True)
+                    if f'{name}:{job_id}' in self.PUSHERS:
+                        self.assertNotEqual(keep, False, f'{name}:{job_id} needs its credentials to push')
+                    else:
+                        self.assertIs(keep, False, f'{name}:{job_id} keeps its checkout credentials')
+
+    def test_event_data_never_goes_straight_into_a_script(self):
+        for name, job_id, job in self.jobs():
+            for step in job.get('steps') or []:
+                script = step.get('run') or ''
+                for m in re.finditer(r'\$\{\{(.*?)\}\}', script):
+                    self.assertNotRegex(m.group(1), r'github\.(event|head_ref)|inputs\.',
+                                        f'{name}:{job_id} puts {m.group(0)} into a script; pass it in env')
+
+    def test_publish_only_from_main(self):
+        _, w = self.workflows['publish.yml']
+        self.assertEqual(set(w['on']), {'push', 'workflow_dispatch'})
+        self.assertEqual(w['on']['push']['branches'], ['main'])
+        first = w['jobs']['prepare']['steps'][0]
+        self.assertEqual(first['if'], "github.ref != 'refs/heads/main'")
+        self.assertIn('exit 1', first['run'])
+        for job_id, job in w['jobs'].items():
+            if job_id != 'prepare':
+                self.assertIn('prepare', job.get('needs', []), f'{job_id} must wait for the main check')
+        for job_id in ('promote', 'release'):
+            self.assertEqual(w['jobs'][job_id].get('environment'), 'release', job_id)
+
+    def test_promotion_verifies_the_build_provenance(self):
+        _, w = self.workflows['publish.yml']
+        script = '\n'.join(st.get('run', '') for st in w['jobs']['promote']['steps'])
+        self.assertIn('gh attestation verify', script)
+        for flag in ('--signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build.yml"',
+                     '--source-ref refs/heads/main', '--source-digest "$GITHUB_SHA"', '--deny-self-hosted-runners'):
+            self.assertIn(flag, script)
+        self.assertLess(script.index('gh attestation verify'), script.index('imagetools create'))
+
+    def ci_checks(self):
+        """The check names CI reports, as a required status check names them."""
+        def names(job):
+            name = job.get('name', '')
+            if '${{' not in name:
+                return [name]
+            include = (job.get('strategy') or {}).get('matrix', {}).get('include', [])
+            out = []
+            for entry in include:
+                expanded = re.sub(r'\$\{\{\s*matrix\.(\w+)\s*\}\}', lambda m: str(entry[m.group(1)]), name)
+                out.append(expanded)
+            self.assertTrue(out and all('${{' not in n for n in out), f'cannot expand the check name {name!r}')
+            return out
+        checks = set()
+        for job in self.workflows['ci.yml'][1]['jobs'].values():
+            called = job.get('uses', '')
+            if called.startswith('./.github/workflows/'):
+                inner = self.workflows[called.rsplit('/', 1)[1]][1]['jobs']
+                checks |= {f"{job['name']} / {n}" for j in inner.values() for n in names(j)}
+            else:
+                checks |= set(names(job))
+        return checks
+
+    def test_required_checks_are_reported_by_ci(self):
+        # A required check that no job reports leaves every pull request waiting.
+        ruleset = json.loads((ROOT / '.github' / 'rulesets' / 'main.json').read_text(encoding='utf-8'))
+        required = {c['context'] for r in ruleset['rules'] if r['type'] == 'required_status_checks'
+                    for c in r['parameters']['required_status_checks']}
+        self.assertLessEqual(required, self.ci_checks())
+        for check in ('Blueprint / Home Assistant (recent)', 'Blueprint / Setup guide',
+                      'Security lint / Bandit', 'Security lint / Gitleaks'):
+            self.assertIn(check, required)
+        self.assertFalse(any(r['type'] == 'pull_request' and r['parameters'].get('required_approving_review_count')
+                             for r in ruleset['rules']), 'the ruleset must not require approvals')
+
+    def test_the_build_job_runs_nothing_else(self):
+        _, w = self.workflows['build.yml']
+        steps = w['jobs']['build']['steps']
+        used = {st['uses'].split('@')[0] for st in steps if 'uses' in st}
+        self.assertEqual(used, self.BUILD_ACTIONS)
+        attest = next(st for st in steps if st.get('uses', '').startswith('actions/attest@'))
+        self.assertEqual(attest['with']['subject-digest'], '${{ steps.push.outputs.digest }}')
+        self.assertIs(attest['with']['push-to-registry'], True)
+        push = next(st for st in steps if st.get('id') == 'push')
+        self.assertIs(push['with']['no-cache'], True)
+        self.assertIs(push['with']['provenance'], False)
+        # The tests and scans, which install tools and run the image, only read.
+        _, image = self.workflows['image.yml']
+        self.assertEqual(image['jobs']['image']['permissions'], {'contents': 'read', 'packages': 'read'})
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=1)

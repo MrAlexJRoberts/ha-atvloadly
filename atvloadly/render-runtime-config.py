@@ -132,7 +132,8 @@ def main(argv=None):
 
     try:
         with open(args.source, encoding='utf-8') as f:
-            cfg = render(yaml.load(f, Loader=UniqueKeyLoader), requested,
+            # UniqueKeyLoader is a SafeLoader: no Python objects are built.
+            cfg = render(yaml.load(f, Loader=UniqueKeyLoader), requested,  # nosec B506
                          os.environ.get('ATV_MCP_TOKEN', ''), args.listen_socket)
     except yaml.YAMLError as err:
         print(f'[atvloadly-haos] invalid upstream config {args.source}: {describe(err)}', file=sys.stderr)

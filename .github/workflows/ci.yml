@@ -2,8 +2,9 @@ name: CI
 
 # Lint and unit tests, then for each architecture: build the image, run the
 # integration test on it, scan it and apply the release gate. Also reports
-# the pinned upstream source's dependency vulnerabilities, and tests the
-# notifications blueprint in Home Assistant. Nothing is pushed.
+# the pinned upstream source's dependency vulnerabilities, tests the
+# notifications blueprint in Home Assistant, and runs Bandit and Gitleaks.
+# CodeQL runs on its own (codeql.yml). Nothing is pushed.
 
 on:
   pull_request:
@@ -30,6 +31,10 @@ jobs:
   blueprint:
     name: Blueprint
     uses: ./.github/workflows/blueprint.yml
+
+  security-lint:
+    name: Security lint
+    uses: ./.github/workflows/security-lint.yml
 
   amd64:
     name: Image (amd64)

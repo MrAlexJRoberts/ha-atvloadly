@@ -212,7 +212,7 @@ def bump_upstream(tag, digest, date=None, notes_url=None, root=ROOT):
 
 def repo_slug_hash(url):
     """Home Assistant's repository hash: sha1 of the lowercased URL, 8 hex chars."""
-    return hashlib.sha1(url.lower().encode()).hexdigest()[:8]
+    return hashlib.sha1(url.lower().encode(), usedforsecurity=False).hexdigest()[:8]
 
 
 def blueprint_url(repository_url):

@@ -35,6 +35,8 @@ jobs:
       UPSTREAM_REPO: bitxeno/atvloadly
       UPSTREAM_IMAGE: ghcr.io/bitxeno/atvloadly
     steps:
+      # The one checkout that keeps its credentials: this job pushes the
+      # update branch. It runs nothing from upstream, only reads its tags.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Find the upstream release
