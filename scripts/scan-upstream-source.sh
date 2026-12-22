@@ -81,6 +81,7 @@ status=0
 python3 -I "$ROOT/scripts/upstream_source.py" summary --tag "$TAG" --commit "$COMMIT" \
   --image "ghcr.io/bitxeno/atvloadly@$DIGEST" --image-config "$OUT/upstream-image.json" --tools "$OUT/tools.json" \
   --npm "$OUT/npm-audit.json" --npm-prod "$OUT/npm-audit-prod.json" --govulncheck "$OUT/govulncheck.json" \
+  --lockfile "$SRC/web/static/package-lock.json" \
   --errors "$ERRORS" --markdown "$OUT/upstream-source.md" --counts "$OUT/upstream-source.json" \
   || { echo "::error title=Upstream source scan::could not write the summary"; status=1; }
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" && -f "$OUT/upstream-source.md" ]]; then

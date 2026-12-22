@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for the repository's Python tools. Run: python3 -I tests/unit/test_python.py"""
 import base64
+import datetime
 import hashlib
 import html
 import importlib.util
@@ -2073,7 +2074,9 @@ def assessment(**overrides):
         'present': 'no', 'present_evidence': 'not in the bundle', 'reachable': 'no',
         'reachable_evidence': 'not in the bundle', 'attacker_access': 'n/a', 'impact': 'none',
         'compensating_controls': [], 'upstream_fix': 'left-pad 2', 'upstream_refs': [], 'uncertainty': '',
-        'status': 'not-affected', 'evidence': ['grep of the bundle'], 'reviewed': '2026-12-22'}
+        'status': 'not-affected', 'evidence': ['grep of the bundle'], 'reviewed': '2026-12-22',
+        'versions': ['1.0.0'], 'upstream': 'v0.9.3', 'release': '0.7.0', 'review_by': '2027-03-22',
+        'bundle_check': {'absent': ['left-pad-signature']}}
     a.update(overrides)
     return a
 
@@ -2118,6 +2121,23 @@ class TestAssessments(unittest.TestCase):
         self.assertTrue(any('reviewed must be a date' in p for p in self.problems(assessment(reviewed='today'))))
         self.assertTrue(any('assessed twice' in p for p in self.problems(assessment(), assessment())))
 
+    def test_records_are_scoped(self):
+        self.assertTrue(any('versions must list' in p for p in self.problems(assessment(versions=[]))))
+        self.assertTrue(any('upstream must be the upstream tag' in p for p in self.problems(assessment(upstream='main'))))
+        self.assertTrue(any('release must be the app release' in p for p in self.problems(assessment(release='v0.7'))))
+        self.assertTrue(any('review_by is before reviewed' in p
+                            for p in self.problems(assessment(review_by='2026-01-01'))))
+        self.assertTrue(any('lacks' in p and 'review_by' in p
+                            for p in self.problems({k: v for k, v in assessment().items() if k != 'review_by'})))
+
+    def test_a_frontend_package_said_not_to_ship_needs_a_bundle_check(self):
+        no_check = {k: v for k, v in assessment().items() if k != 'bundle_check'}
+        self.assertTrue(any('needs bundle_check.absent' in p for p in self.problems(no_check)))
+        self.assertTrue(any('bundle_check must have' in p
+                            for p in self.problems(assessment(bundle_check={'absent': ['short']}))))
+        # Go and image records don't need one.
+        self.assertEqual(self.problems({**no_check, 'source': 'go'}), [])
+
 
 class TestSecurityMonitor(unittest.TestCase):
     """compare and issues over a release's report and today's scans."""
@@ -2132,6 +2152,7 @@ class TestSecurityMonitor(unittest.TestCase):
             'left-pad': {'via': [{'url': 'https://github.com/advisories/GHSA-aaaa-bbbb-cccc', 'severity': 'high',
                                   'title': 'left-pad pads too much', 'range': '<2'}]}}}
         self.source = {'complete': True, 'tag': 'v0.9.3', 'commit': 'c' * 40, 'errors': [],
+                       'npm_prod_packages': [{'name': 'left-pad', 'severity': 'high', 'versions': ['1.0.0']}],
                        'go': [{'id': 'GO-2026-0001', 'module': 'example.com/m', 'version': 'v1', 'fixed': 'v2',
                                'level': 'imported', 'summary': 'm is broken'}]}
         self.assessments = {'assessments': [assessment()]}
@@ -2175,9 +2196,23 @@ class TestSecurityMonitor(unittest.TestCase):
         self.write(self.base / 'upstream-source-upstream-source.json', self.source)
         self.write(self.base / 'upstream-source-npm-audit-prod.json', self.audit)
         self.write(self.tmp / 'assessments.json', self.assessments)
+        self.extras()
 
-    def compare(self):
-        return security_monitor.compare('v0.7.1', str(self.scans), str(self.base), str(self.tmp / 'assessments.json'))
+    def extras(self, moved=None, bundle_ok=True):
+        """The tag check and the bundle check, as security-scan.yml leaves them."""
+        tags = {}
+        for arch in ('amd64', 'aarch64'):
+            digest = 'sha256:' + ('1' if arch == 'amd64' else '2') * 64
+            tags[arch] = {'tag': f'ghcr.io/o/atvloadly-haos-{arch}:0.7.1', 'digest': moved if moved else digest,
+                          'error': ''}
+            self.write(self.scans / f'bundle-{arch}.json', {'complete': True, 'errors': [], 'results': [
+                {'ids': ['GHSA-aaaa-bbbb-cccc'], 'package': 'left-pad', 'ok': bundle_ok,
+                 'problems': [] if bundle_ok else ["'left-pad-signature' is in the bundle"]}]})
+        self.write(self.scans / 'tags.json', tags)
+
+    def compare(self, upstream='v0.9.3', today=datetime.date(2026, 12, 23)):
+        return security_monitor.compare('v0.7.1', str(self.scans), str(self.base), str(self.tmp / 'assessments.json'),
+                                        upstream=upstream, today=today)
 
     def test_new_findings_fixes_and_rebuilds(self):
         # A new high in an OS package, with a fix in Ubuntu's updates; and the
@@ -2217,6 +2252,7 @@ class TestSecurityMonitor(unittest.TestCase):
         self.write(self.base / 'upstream-source-upstream-source.json', self.source)
         self.write(self.base / 'upstream-source-npm-audit-prod.json', self.audit)
         self.write(self.tmp / 'assessments.json', self.assessments)
+        self.extras()
 
     def test_esm_only_fixes_are_for_assessment_not_rebuild(self):
         esm = trivy_vuln('CVE-2026-0012', 'libtiff5', '4.3.0', 'HIGH', 'sha256:base1', '4.3.0-6ubuntu0.10+esm1')
@@ -2276,6 +2312,165 @@ class TestSecurityMonitor(unittest.TestCase):
         ops = security_monitor.plan_issues(m, dup)
         self.assertIn(('close', 99), [(o['op'], o['number']) for o in ops])
         self.assertIn(('close', 10), [(o['op'], o['number']) for o in ops])
+
+    def issues_for(self, m, existing=()):
+        plan = security_monitor.plan_issues(m, list(existing))
+        return plan, {p['key']: p for p in plan}
+
+    def as_existing(self, plan):
+        return [{'number': 10 + n, 'title': p['title'], 'body': p['body']} for n, p in enumerate(plan)
+                if p['op'] == 'create']
+
+    def test_an_incomplete_scan_keeps_findings_and_closes_nothing(self):
+        new = trivy_vuln('CVE-2026-0010', 'libxml2', '2.9.13', 'HIGH', 'sha256:base1', '2.9.13+dfsg-1ubuntu0.5')
+        self.prepare(today_extra=[new])
+        existing = self.as_existing(security_monitor.plan_issues(self.compare(), []))
+        self.assertEqual(sorted(e['body'].splitlines()[0] for e in existing),
+                         ['<!-- security-monitor:assess -->', '<!-- security-monitor:rebuild -->'])
+        # The next day aarch64's scan fails and amd64 no longer shows the
+        # finding: aarch64 can't say it's fixed, so it stays, and nothing closes.
+        self.prepare()
+        data = json.loads((self.scans / 'scan-aarch64.json').read_text())
+        data.update(complete=False, findings=[], errors=['vulnerability scan failed: DB download timed out'])
+        self.write(self.scans / 'scan-aarch64.json', data)
+        m = self.compare()
+        self.assertNotIn('CVE-2026-0010', [f['id'] for f in m['rebuild']])
+        plan, by_key = self.issues_for(m, existing)
+        self.assertFalse([p for p in plan if p['op'] == 'close'], plan)
+        self.assertIn('scan', by_key)
+        rebuild = next(e for e in existing if 'security-monitor:rebuild' in e['body'])
+        body = by_key['rebuild']['body'] if 'rebuild' in by_key else rebuild['body']
+        self.assertIn('CVE-2026-0010', body)
+        self.assertIn('carried over from an earlier scan', by_key.get('rebuild', {}).get('body', 'carried over from an earlier scan'))
+        # Once both scans complete without it, it goes (curl, still fixable, keeps the issue open).
+        self.prepare()
+        plan, by_key = self.issues_for(self.compare(), existing)
+        self.assertEqual(by_key['rebuild']['op'], 'update')
+        self.assertNotIn('CVE-2026-0010', by_key['rebuild']['body'])
+        self.assertNotIn('carried over', by_key['rebuild']['body'])
+
+    def test_a_failed_source_scan_keeps_the_assessment_issue(self):
+        self.prepare()
+        existing = self.as_existing(security_monitor.plan_issues(self.compare(), []))
+        self.assertTrue(any('GO-2026-0001' in e['body'] for e in existing))
+        (self.scans / 'upstream-source' / 'upstream-source.json').write_text(json.dumps({'complete': False,
+                                                                                          'errors': ['npm failed']}))
+        m = self.compare()
+        self.assertEqual(m['assess'], [])
+        plan, by_key = self.issues_for(m, existing)
+        self.assertNotIn('close', [p['op'] for p in plan if p['key'] == 'assess'])
+        self.assertIn('GO-2026-0001', by_key['assess']['body'] if 'assess' in by_key else existing[0]['body'])
+
+    def test_an_unusable_assessments_file_leaves_the_assessment_issue_alone(self):
+        self.prepare()
+        existing = self.as_existing(security_monitor.plan_issues(self.compare(), []))
+        (self.tmp / 'assessments.json').write_text('{"assessments": [{"ids": []}]}')
+        plan, by_key = self.issues_for(self.compare(), existing)
+        self.assertNotIn('assess', by_key)
+        self.assertIn('scan', by_key)
+
+    def test_an_issue_without_recorded_items_is_not_closed_on_an_incomplete_scan(self):
+        self.prepare()
+        (self.scans / 'scan-amd64.json').unlink()
+        old = {'number': 7, 'title': 'old', 'body': '<!-- security-monitor:rebuild -->\nfrom before items were kept'}
+        plan, _ = self.issues_for(self.compare(), [old])
+        self.assertNotIn(7, [p.get('number') for p in plan])
+
+    def test_a_failed_scan_job_closes_nothing(self):
+        # What the issues job writes when the scan job died before comparing:
+        # no record of which parts completed, so nothing may be called fixed.
+        m = {'release': 'v0.7.1', 'rebuild': [], 'assess': [], 'errors': ['the scan job failed before it finished']}
+        items = {
+            'rebuild': {'id': 'CVE-1', 'pkg': 'libc6', 'package': 'libc6', 'severity': 'HIGH', 'installed': '1',
+                        'fixed': '2', 'arches': ['amd64'], 'parts': ['amd64']},
+            'assess': {'id': 'GHSA-1', 'pkg': 'axios', 'source': 'npm-prod', 'severity': 'HIGH', 'detail': 'd',
+                       'reason': 'no assessment', 'parts': ['source']},
+            'tag': {'id': 'x:0.7.1', 'pkg': 'amd64', 'arch': 'amd64', 'tag': 'x:0.7.1', 'now': 'sha256:b',
+                    'released': 'sha256:a', 'parts': ['tags']},
+        }
+        existing = [{'number': n, 'title': k,
+                     'body': f'<!-- security-monitor:{k} -->\nbefore\n{security_monitor.items_comment([items[k]])}'}
+                    for n, k in ((3, 'rebuild'), (4, 'assess'), (5, 'tag'))]
+        plan = security_monitor.plan_issues(m, existing)
+        self.assertFalse([p for p in plan if p['op'] == 'close'], plan)
+        self.assertEqual([p['key'] for p in plan if p['op'] == 'create'], ['scan'])
+
+    def reopened(self, **record):
+        self.assessments = {'assessments': [assessment(**record)]}
+        self.prepare()
+        return self.compare()
+
+    def test_assessments_reopen_when_their_scope_changes(self):
+        cases = {
+            'versions': ({'versions': ['0.9.0']}, 'assessed for 0.9.0, now 1.0.0'),
+            'upstream': ({'upstream': 'v0.9.2'}, 'assessed for upstream v0.9.2, the release has v0.9.3'),
+            'review': ({'reviewed': '2026-01-01', 'review_by': '2026-06-01'}, 'review was due by 2026-06-01'),
+            'severity': ({'severity': 'moderate'}, 'now HIGH, assessed as moderate'),
+            'fixed': ({'status': 'fixed', 'present': 'yes', 'present_evidence': 'x', 'reachable': 'unknown',
+                       'uncertainty': 'u', 'bundle_check': {'present': ['left-pad-signature']}},
+                      'marked fixed, but still detected'),
+        }
+        for name, (record, reason) in cases.items():
+            m = self.reopened(**record)
+            got = {(a['id'], a['reason']) for a in m['assess']}
+            self.assertIn(('GHSA-aaaa-bbbb-cccc', reason), got, name)
+            self.assertNotIn('GHSA-aaaa-bbbb-cccc', [t['id'] for t in m['tracked']], name)
+
+    def test_a_failing_bundle_check_reopens_and_a_missing_one_is_incomplete(self):
+        self.prepare()
+        self.extras(bundle_ok=False)
+        m = self.compare()
+        self.assertIn(('GHSA-aaaa-bbbb-cccc', "the shipped bundle no longer matches: amd64: 'left-pad-signature' is "
+                       "in the bundle; aarch64: 'left-pad-signature' is in the bundle"),
+                      {(a['id'], a['reason']) for a in m['assess']})
+        (self.scans / 'bundle-aarch64.json').unlink()
+        m = self.compare()
+        self.assertFalse(m['parts_complete']['bundle'])
+        self.assertTrue(any('aarch64 bundle check did not run' in e for e in m['errors']))
+
+    def test_a_moved_tag_is_reported_and_the_release_digest_is_what_counts(self):
+        self.prepare()
+        self.extras(moved='sha256:' + '9' * 64)
+        m = self.compare()
+        self.assertEqual([t['arch'] for t in m['tag']], ['amd64', 'aarch64'])
+        plan, by_key = self.issues_for(m)
+        self.assertIn('has moved', by_key['tag']['title'])
+        self.assertIn('sha256:' + '9' * 64, by_key['tag']['body'])
+        # An unreadable tag is incomplete: an open tag issue stays open.
+        existing = self.as_existing(plan)
+        self.write(self.scans / 'tags.json', {'amd64': {'tag': 't', 'digest': '', 'error': 'registry error'}})
+        plan, _ = self.issues_for(self.compare(), existing)
+        self.assertNotIn(('close', 'tag'), [(p['op'], p['key']) for p in plan])
+        # Back where it was: closed.
+        self.extras()
+        plan, _ = self.issues_for(self.compare(), existing)
+        self.assertIn(('close', 'tag'), [(p['op'], p['key']) for p in plan])
+
+    def test_a_scan_of_another_digest_is_refused(self):
+        self.prepare()
+        data = json.loads((self.scans / 'scan-amd64.json').read_text())
+        data['image'] = 'ghcr.io/o/atvloadly-haos-amd64@sha256:' + '9' * 64
+        self.write(self.scans / 'scan-amd64.json', data)
+        m = self.compare()
+        self.assertFalse(m['images']['amd64']['complete'])
+        self.assertTrue(any('not sha256:' + '1' * 64 in e for e in m['errors']), m['errors'])
+
+    def test_check_bundle(self):
+        records = self.tmp / 'records.json'
+        self.write(records, {'assessments': [assessment()]})
+        binary = self.tmp / 'atvloadly'
+        binary.write_bytes(b'\0ELF AxiosError baseURL:"./" app code')
+        result = security_monitor.check_bundle(str(records), str(binary))
+        self.assertTrue(result['complete'])
+        self.assertEqual(result['results'][0]['ok'], True)
+        binary.write_bytes(b'AxiosError baseURL:"./" left-pad-signature')
+        self.assertEqual(security_monitor.check_bundle(str(records), str(binary))['results'][0]['problems'],
+                         ["'left-pad-signature' is in the bundle"])
+        # Without the frontend in it, an absence proves nothing.
+        binary.write_bytes(b'a Go binary with no web assets')
+        result = security_monitor.check_bundle(str(records), str(binary))
+        self.assertFalse(result['complete'])
+        self.assertIn("doesn't carry the web frontend", result['errors'][0])
 
     def test_unmarked_issues_are_left_alone(self):
         self.prepare()

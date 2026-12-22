@@ -187,6 +187,21 @@ def provenance(commit, labels):
     return out
 
 
+def lock_versions(path):
+    """{package name: sorted versions} from an npm lockfile (version 2 or 3)."""
+    with open(path, encoding='utf-8') as f:
+        lock = json.load(f)
+    packages = lock.get('packages') if isinstance(lock, dict) else None
+    if not isinstance(packages, dict) or lock.get('lockfileVersion') not in (2, 3):
+        raise ValueError('not an npm lockfile of version 2 or 3')
+    out = {}
+    for where, entry in packages.items():
+        if '/node_modules/' in f'/{where}' and isinstance(entry, dict) and entry.get('version'):
+            name = where.rsplit('node_modules/', 1)[1]
+            out.setdefault(name, set()).add(str(entry['version']))
+    return {name: sorted(v) for name, v in sorted(out.items())}
+
+
 def summary(args):
     errors = []
     if args.errors and os.path.exists(args.errors):
@@ -222,6 +237,14 @@ def summary(args):
                 out['npm_prod_packages'] = packages
         except (OSError, ValueError) as err:
             errors.append(f'npm audit output unusable: {err}')
+    # The installed versions, so an assessment can say which one it covers.
+    if args.lockfile:
+        try:
+            versions = lock_versions(args.lockfile)
+            for entry in out.get('npm_prod_packages', []):
+                entry['versions'] = versions.get(entry['name'], [])
+        except (OSError, ValueError) as err:
+            errors.append(f'the frontend lockfile is unusable: {err}')
     if not args.govulncheck or not os.path.exists(args.govulncheck):
         errors.append('govulncheck did not run')
     else:
@@ -328,6 +351,7 @@ def main(argv=None):
     s.add_argument('--npm')
     s.add_argument('--npm-prod')
     s.add_argument('--govulncheck')
+    s.add_argument('--lockfile', help="the frontend's package-lock.json, for the installed versions")
     s.add_argument('--tools')
     s.add_argument('--errors')
     s.add_argument('--markdown', required=True)

@@ -199,6 +199,21 @@ jobs:
           REF: ${{ steps.ref.outputs.ref }}
         run: bash scripts/scan-image.sh "$REF" "$PLATFORM" "$ARCH" "$RUNNER_TEMP/scan"
 
+      # The frontend that ships is embedded in the atvloadly binary. An
+      # assessment that says a package isn't in it is checked against it here;
+      # a mismatch is a warning (the daily scan reopens the assessment), not a
+      # reason to hold back a release.
+      - name: Bundle check of the inherited assessments
+        continue-on-error: true
+        env:
+          REF: ${{ steps.ref.outputs.ref }}
+        run: |
+          cid="$(docker create --platform "$PLATFORM" "$REF")"
+          docker cp "$cid:/usr/bin/atvloadly" "$RUNNER_TEMP/atvloadly"
+          docker rm "$cid" >/dev/null
+          python3 -I scripts/security_monitor.py check-bundle --assessments .github/inherited-assessments.json \
+            --binary "$RUNNER_TEMP/atvloadly" --out "$RUNNER_TEMP/scan/bundle-$ARCH.json"
+
       - name: Keep the scan report and SBOM
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

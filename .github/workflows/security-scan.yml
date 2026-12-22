@@ -47,26 +47,18 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: The latest release and its images
+      - name: The latest release
         id: release
         run: |
           set -euo pipefail
           tag="$(gh release view --json tagName --jq .tagName)"
-          version="${tag#v}"
           image="$(git show "$tag:atvloadly/config.yaml" | python3 -I -c 'import sys, yaml; print(yaml.safe_load(sys.stdin)["image"])')"
           read -r upstream_tag upstream_digest < <(python3 -I scripts/repo_tool.py current-upstream --ref "$tag")
           {
             echo "tag=$tag"
             echo "image=$image"
+            echo "upstream=$upstream_tag"
           } >> "$GITHUB_OUTPUT"
-          for arch in amd64 aarch64; do
-            ref="${image//\{arch\}/$arch}:$version"
-            # Exits 1 on a registry error; a missing tag is an error here too.
-            digest="$(python3 -I scripts/repo_tool.py image-state "$ref")"
-            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::$ref is $digest"; exit 1; }
-            echo "digest_$arch=$digest" >> "$GITHUB_OUTPUT"
-            echo "- $arch: \`${ref%:*}@$digest\`" >> "$GITHUB_STEP_SUMMARY"
-          done
           echo "Release $tag, built on upstream atvloadly $upstream_tag ($upstream_digest)." >> "$GITHUB_STEP_SUMMARY"
 
       - name: The reports attached to the release
@@ -78,6 +70,39 @@ jobs:
           gh release download "$TAG" --dir "$RUNNER_TEMP/baseline" \
             --pattern 'vulnerabilities-*.json' --pattern 'upstream-source-*.json' \
             || echo "::warning::Could not download the reports attached to $TAG"
+
+      # The digest each image had when it was released is in the release's own
+      # report, and that is what gets scanned. The version tag is only read to
+      # check it still points there; a tag that moved is reported, not followed.
+      - name: The released digests, and where the tags point now
+        id: digests
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          IMAGE_TEMPLATE: ${{ steps.release.outputs.image }}
+        run: |
+          set -uo pipefail
+          mkdir -p "$OUT"
+          echo '{}' > "$OUT/tags.json"
+          for arch in amd64 aarch64; do
+            repo="${IMAGE_TEMPLATE//\{arch\}/$arch}"
+            ref="$repo:${TAG#v}"
+            released="$(python3 -I -c 'import json, re, sys; m = re.search(r"@(sha256:[0-9a-f]{64})$", json.load(open(sys.argv[1])).get("ArtifactName", "")); print(m.group(1) if m else "")' "$RUNNER_TEMP/baseline/vulnerabilities-$arch.json" 2>/dev/null || true)"
+            now="" error=""
+            now="$(python3 -I scripts/repo_tool.py image-state "$ref" 2>&1)" || { error="$now"; now=""; }
+            [[ "$now" =~ ^sha256:[0-9a-f]{64}$ ]] || { [[ -n "$error" ]] || error="the tag is $now"; now=""; }
+            python3 -I -c 'import json, sys; p, arch, ref, now, err = sys.argv[1:]; d = json.load(open(p)); d[arch] = {"tag": ref, "digest": now, "error": err}; json.dump(d, open(p, "w"), indent=2)' \
+              "$OUT/tags.json" "$arch" "$ref" "$now" "$error"
+            if [[ -n "$released" ]]; then
+              echo "digest_$arch=$released" >> "$GITHUB_OUTPUT"
+              echo "- $arch: \`$repo@$released\`, as released" >> "$GITHUB_STEP_SUMMARY"
+              [[ -z "$now" || "$now" == "$released" ]] || echo "::error::$ref now points at $now, not $released, the digest $TAG published"
+            elif [[ -n "$now" ]]; then
+              echo "::error::The release's $arch report doesn't say which digest it published; scanning what $ref points at now, $now"
+              echo "digest_$arch=$now" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::Neither the release's $arch report nor $ref says which image to scan"
+            fi
+          done
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -98,17 +123,28 @@ jobs:
         env:
           TAG: ${{ steps.release.outputs.tag }}
           IMAGE_TEMPLATE: ${{ steps.release.outputs.image }}
-          DIGEST_AMD64: ${{ steps.release.outputs.digest_amd64 }}
-          DIGEST_AARCH64: ${{ steps.release.outputs.digest_aarch64 }}
+          DIGEST_AMD64: ${{ steps.digests.outputs.digest_amd64 }}
+          DIGEST_AARCH64: ${{ steps.digests.outputs.digest_aarch64 }}
         run: |
           set -uo pipefail
           for arch in amd64 aarch64; do
             platform=linux/amd64
             [[ "$arch" == aarch64 ]] && platform=linux/arm64
             var="DIGEST_${arch^^}"
+            [[ -n "${!var}" ]] || continue
             ref="${IMAGE_TEMPLATE//\{arch\}/$arch}@${!var}"
             docker pull --platform "$platform" "$ref" || echo "::error::could not pull $ref"
             UPSTREAM_REF="$TAG" bash scripts/scan-image.sh "$ref" "$platform" "$arch" "$OUT"
+            # The frontend that ships is embedded in the atvloadly binary.
+            if cid="$(docker create --platform "$platform" "$ref" 2>/dev/null)" \
+               && docker cp "$cid:/usr/bin/atvloadly" "$RUNNER_TEMP/atvloadly-$arch" >/dev/null; then
+              python3 -I scripts/security_monitor.py check-bundle --assessments .github/inherited-assessments.json \
+                --binary "$RUNNER_TEMP/atvloadly-$arch" --out "$OUT/bundle-$arch.json"
+            else
+              echo "{\"complete\": false, \"errors\": [\"could not copy /usr/bin/atvloadly out of $ref\"], \"results\": []}" > "$OUT/bundle-$arch.json"
+            fi
+            [[ -z "${cid:-}" ]] || docker rm "$cid" >/dev/null
+            cid=""
           done
 
       - name: Scan the upstream source
@@ -120,8 +156,9 @@ jobs:
       - name: Compare with the release
         env:
           TAG: ${{ steps.release.outputs.tag }}
+          UPSTREAM: ${{ steps.release.outputs.upstream }}
         run: |
-          python3 -I scripts/security_monitor.py compare --release "$TAG" --scans "$OUT" \
+          python3 -I scripts/security_monitor.py compare --release "$TAG" --upstream "$UPSTREAM" --scans "$OUT" \
             --baseline "$RUNNER_TEMP/baseline" --assessments .github/inherited-assessments.json \
             --out "$OUT/monitor.json" --markdown "$OUT/monitor.md"
           cat "$OUT/monitor.md" >> "$GITHUB_STEP_SUMMARY"
