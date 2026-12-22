@@ -60,13 +60,29 @@ if ! docker buildx imagetools inspect "ghcr.io/bitxeno/atvloadly@$UPSTREAM_DIGES
   rm -f "$OUT/upstream-image-$ARCH.json"
 fi
 
+# Upstream's own image, scanned the same way: a finding in a package this
+# build updated is inherited only if upstream's version had it too.
+UPSTREAM_IMAGE="ghcr.io/bitxeno/atvloadly@$UPSTREAM_DIGEST"
+UPSTREAM_REPORT="$OUT/upstream-vulnerabilities-$ARCH.json"
+if ! trivy image --quiet --timeout 15m --cache-dir "$CACHE" --scanners vuln --platform "$PLATFORM" --format json \
+     --output "$UPSTREAM_REPORT" "$UPSTREAM_IMAGE" >> "$LOG" 2>&1; then
+  problem "the scan of upstream's own image failed: $(last_lines)"
+  rm -f "$UPSTREAM_REPORT"
+fi
+
 # Copied out of the image without running it. An image built before the
 # list existed has none, and its OS packages are then placed by layer.
 PACKAGES="$OUT/upstream-packages-$ARCH.tsv"
-rm -f "$PACKAGES"
+KEPT="$OUT/kept-back-$ARCH.tsv"
+HELD="$OUT/held-packages-$ARCH.tsv"
+rm -f "$PACKAGES" "$KEPT" "$HELD"
 if cid="$(docker create "$REF" 2>> "$LOG")"; then
   docker cp "$cid:/usr/local/share/atvloadly/upstream-packages.tsv" "$PACKAGES" >> "$LOG" 2>&1 \
     || echo "No upstream package list in the image; OS packages are placed by layer." >> "$LOG"
+  docker cp "$cid:/usr/local/share/atvloadly/kept-back.tsv" "$KEPT" >> "$LOG" 2>&1 \
+    || echo "No list of kept-back packages in the image." >> "$LOG"
+  docker cp "$cid:/usr/local/share/atvloadly/held-packages.tsv" "$HELD" >> "$LOG" 2>&1 \
+    || echo "No list of held packages in the image." >> "$LOG"
   docker rm "$cid" > /dev/null 2>&1 || true
 else
   problem "could not read the image's files to find upstream's package list: $(last_lines)"
@@ -76,6 +92,7 @@ status=0
 python3 -I "$ROOT/scripts/trivy_report.py" summary \
   --report "$OUT/vulnerabilities-$ARCH.json" --sbom "$OUT/sbom-$ARCH.cdx.json" \
   --upstream-config "$OUT/upstream-image-$ARCH.json" --upstream-packages "$PACKAGES" \
+  --upstream-report "$UPSTREAM_REPORT" --upstream-image "$UPSTREAM_IMAGE" --kept-back "$KEPT" --held "$HELD" \
   --platform "$PLATFORM" --arch "$ARCH" --image "$REF" --upstream-tag "$UPSTREAM_TAG" \
   --errors "$ERRORS" --markdown "$OUT/scan-$ARCH.md" --counts "$OUT/scan-$ARCH.json" \
   || { echo "::error title=Vulnerability scan ($ARCH)::could not write the scan summary"; status=1; }

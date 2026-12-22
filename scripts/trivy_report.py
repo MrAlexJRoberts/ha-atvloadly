@@ -63,7 +63,7 @@ import sys
 
 SEVERITIES = ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'UNKNOWN')
 GATED_SEVERITIES = ('CRITICAL', 'HIGH')
-GATED_ORIGINS = ('app', 'unknown')
+GATED_ORIGINS = ('app', 'upgrade', 'unknown')
 SCHEMA = 1
 PACKAGE_NAME = re.compile(r'[a-z0-9][a-z0-9+.-]*')
 ESM_VERSION = re.compile(r'[+~]esm\d')
@@ -71,10 +71,15 @@ TRIVY_ARCH = {'amd64': 'amd64', 'aarch64': 'arm64'}
 EXCEPTION_KEYS = {'id', 'package', 'expires', 'reason', 'target', 'arch'}
 ORIGINS = {
     'app': "Added by this app's layers",
+    'upgrade': "Introduced by this app's update of an upstream package (upstream's version didn't have it)",
     'upstream': 'Inherited from upstream atvloadly {tag}',
     'unknown': 'Origin unknown (upstream layers not available)',
 }
 LIST_LIMIT = 50
+# How the gate names the origin of a finding it stops a release for.
+GATE_ORIGIN = {'app': "added by this app's layers",
+               'upgrade': "brought in by this build's update of an upstream package",
+               'unknown': 'whose origin is unknown, so it counts as this app\'s'}
 
 
 def upstream_layers(config, platform):
@@ -174,8 +179,13 @@ def fix_source(fixed):
     return 'ubuntu' if any(not ESM_VERSION.search(v) for v in versions) else 'esm'
 
 
-def findings(report, layers, upstream_packages=None):
-    """One entry per vulnerability, package and version, with its origin."""
+def findings(report, layers, upstream_packages=None, upstream_ids=None):
+    """One entry per vulnerability, package and version, with its origin.
+
+    With upstream_ids (the (vulnerability, package) pairs a scan of upstream's
+    own image found), a finding in an upstream package this build updated is
+    only inherited if upstream's version had it too; otherwise the update
+    brought it in, and it counts as this app's ('upgrade')."""
     found = {}
     for result in report.get('Results') or []:
         os_pkgs = result.get('Class') == 'os-pkgs'
@@ -192,6 +202,8 @@ def findings(report, layers, upstream_packages=None):
             if os_pkgs and upstream_packages is not None:
                 origin = 'upstream' if pkg in upstream_packages else 'app'
                 upgraded = pkg in upstream_packages and installed != upstream_packages[pkg]
+                if upgraded and upstream_ids is not None and (vuln.get('VulnerabilityID'), pkg) not in upstream_ids:
+                    origin = 'upgrade'
             elif not layers or not diff_id:
                 origin = 'unknown'
             else:
@@ -237,7 +249,7 @@ def count(found):
     counts = {}
     for origin in ORIGINS:
         mine = [f for f in found if f['origin'] == origin]
-        if mine or origin != 'unknown':
+        if mine or origin in ('app', 'upstream'):
             counts[origin] = {s: sum(f['severity'] == s for f in mine) for s in SEVERITIES}
             counts[origin]['fixable'] = sum(bool(f['fixed']) for f in mine)
             counts[origin]['total'] = len(mine)
@@ -253,6 +265,30 @@ def table(rows):
     return '\n'.join(lines)
 
 
+def upstream_finding_ids(path, image, arch):
+    """The (vulnerability, package) pairs in the scan of upstream's own image."""
+    with open(path, encoding='utf-8') as f:
+        report = json.load(f)
+    problems = report_problems(report, image, arch)
+    if problems:
+        raise ValueError('; '.join(problems))
+    return {(v.get('VulnerabilityID'), v.get('PkgName')) for r in report.get('Results') or []
+            if r.get('Class') == 'os-pkgs' for v in r.get('Vulnerabilities') or []}
+
+
+def load_rows(path, columns):
+    """The three-column rows of one of the build's lists (kept-back.tsv:
+    name, installed, candidate; held-packages.tsv: name, version, why), or
+    None if the image has no such list."""
+    if not path or not os.path.exists(path):
+        return None
+    with open(path, encoding='utf-8') as f:
+        rows = [line.rstrip('\n').split('\t') for line in f if line.strip()]
+    if not all(len(r) == 3 and all(r) for r in rows):
+        raise ValueError(f'{os.path.basename(path)} lines must be {columns}')
+    return rows
+
+
 def summary(args):
     errors = []
     if args.errors and os.path.exists(args.errors):
@@ -265,6 +301,25 @@ def summary(args):
         upstream_packages = None
         errors.append(f"upstream's package list is unusable: {err}")
     out['classification'] = 'packages' if upstream_packages is not None else 'layers'
+    upstream_ids = None
+    if upstream_packages is not None:
+        if args.upstream_report and args.upstream_image:
+            try:
+                upstream_ids = upstream_finding_ids(args.upstream_report, args.upstream_image, args.arch)
+            except (OSError, ValueError) as err:
+                errors.append("the scan of upstream's own image is unusable, so a finding in a package this build "
+                              f'updated cannot be told from one upstream already had: {err}')
+        else:
+            errors.append("no scan of upstream's own image, so a finding in a package this build updated cannot be "
+                          'told from one upstream already had')
+    for field, path, columns, what in (
+            ('kept_back', args.kept_back, 'name<TAB>installed<TAB>candidate', 'the packages the build kept back'),
+            ('held', args.held, 'name<TAB>version<TAB>why', "the packages the build held as upstream's own")):
+        try:
+            out[field] = load_rows(path, columns)
+        except (OSError, ValueError) as err:
+            out[field] = None
+            errors.append(f'the list of {what} is unusable: {err}')
     md = [f'### Vulnerability scan: {args.arch}', '', f'`{args.image}`', '']
     try:
         with open(args.report, encoding='utf-8') as f:
@@ -298,7 +353,7 @@ def summary(args):
     if errors:
         md.append('')
     if report is not None:
-        found = findings(report, set(layers), upstream_packages)
+        found = findings(report, set(layers), upstream_packages, upstream_ids)
         counts = out['counts'] = count(found)
         out['findings'] = found
         out['upgraded_packages'] = upgraded_count(args.sbom, upstream_packages)
@@ -308,7 +363,8 @@ def summary(args):
                         and f['severity'] in GATED_SEVERITIES and f['fixed']]
         version = (report.get('Trivy') or {}).get('Version', 'unknown')
         md += [f"Trivy {version}, scanned {report.get('CreatedAt', '')[:19].replace('T', ' ')} UTC. "
-               "A fixable critical or high finding added by this app's layers blocks the release; "
+               "A fixable critical or high finding that this app adds, or brings in by updating an upstream "
+               "package, blocks the release; "
                'inherited findings are reported only.', '']
         if upstream_packages is not None:
             n = out['upgraded_packages']
@@ -325,11 +381,16 @@ def summary(args):
         if app:
             md += ['', f"<details><summary>Added by this app's layers ({len(app)})</summary>", '', table(app), '',
                    '</details>']
-        rebuild = [f for f in found if f['origin'] != 'app' and f['fix_source'] == 'ubuntu']
+        introduced = [f for f in found if f['origin'] == 'upgrade']
+        if introduced:
+            md += ['', "<details><summary>Introduced by this build's update of an upstream package "
+                   f'({len(introduced)})</summary>', '', table(introduced), '', '</details>']
+        ours = ('app', 'upgrade')
+        rebuild = [f for f in found if f['origin'] not in ours and f['fix_source'] == 'ubuntu']
         if rebuild:
             md += ['', f"<details><summary>Inherited, fixed in Ubuntu's updates: this app's next build picks the fix "
                    f'up ({len(rebuild)})</summary>', '', table(rebuild), '', '</details>']
-        elsewhere = [f for f in found if f['origin'] != 'app' and f['fixed'] and f['fix_source'] != 'ubuntu']
+        elsewhere = [f for f in found if f['origin'] not in ours and f['fixed'] and f['fix_source'] != 'ubuntu']
         if elsewhere:
             md += ['', f'<details><summary>Inherited, fixed upstream or only in Ubuntu Pro ({len(elsewhere)})'
                    '</summary>', '', table(elsewhere), '', '</details>']
@@ -337,9 +398,18 @@ def summary(args):
             md += ['', 'No known vulnerabilities.' if not errors else
                    'The report lists no vulnerabilities, but the scan is incomplete (see above), so this is not '
                    'a clean result.']
+        if out.get('held'):
+            md += ['', f"Held at upstream's version by the build's upgrade ({len(out['held'])}): "
+                   + ', '.join(f'{n} {v} ({why})' for n, v, why in out['held'])]
+        if out.get('kept_back'):
+            md += ['', f"Kept back by the build's upgrade, so their fixes aren't in this image "
+                   f"({len(out['kept_back'])}): " + ', '.join(f'{n} {i} (candidate: {v})' for n, i, v in
+                                                                 out['kept_back'])]
         a = counts['app']
+        up = counts.get('upgrade', {'CRITICAL': 0, 'HIGH': 0})
         note = (f"this app's layers: {a['CRITICAL']} critical, {a['HIGH']} high ({a['fixable']} fixable); "
-                f"inherited: {sum(c['total'] for o, c in counts.items() if o != 'app')}")
+                f"introduced by updating upstream packages: {up['CRITICAL']} critical, {up['HIGH']} high; "
+                f"inherited: {sum(c['total'] for o, c in counts.items() if o not in ours)}")
         level = 'warning' if a['CRITICAL'] or a['HIGH'] else 'notice'
         annotate(level, f'Vulnerability scan ({args.arch})', note)
     out['complete'] = report is not None and not errors
@@ -419,20 +489,21 @@ def gate(path, exceptions_path=None, today=None):
         if match:
             problems.append(f"{what}: its exception expired on {match['expires']}")
         else:
-            problems.append(f"{what}, added by this app's layers")
+            problems.append(f"{what}, {GATE_ORIGIN.get(f.get('origin'), GATE_ORIGIN['app'])}")
     for p in problems:
         annotate('error', f'Release gate ({arch})', p)
         print(f'gate ({arch}): {p}', file=sys.stderr)
     if not problems:
-        print(f"gate ({arch}): passed: no fixable critical or high finding added by this app's layers")
+        print(f"gate ({arch}): passed: no fixable critical or high finding that this app adds or brings in")
     return 1 if problems else 0
 
 
 def release_notes(paths):
     lines = ['### Vulnerability scan', '',
              'Each architecture was scanned with Trivy before release; the full reports and CycloneDX SBOMs are '
-             "attached. A fixable critical or high finding added by this app's layers blocks a release; "
-             'findings inherited from upstream are reported here and fixed upstream.', '']
+             "attached. A fixable critical or high finding that this app adds, or brings in by updating an "
+             "upstream package, blocks a release; findings upstream's own image already had are reported here "
+             'and fixed upstream.', '']
     for path in paths:
         try:
             with open(path, encoding='utf-8') as f:
@@ -444,11 +515,14 @@ def release_notes(paths):
             lines.append(f"- **{data.get('arch', '?')}**: scan incomplete, no counts given "
                          f"({'; '.join(data.get('errors') or ['no report'])})")
             continue
-        app, inherited = counts.get('app', {}), [c for o, c in counts.items() if o != 'app']
+        app, upgrade = counts.get('app', {}), counts.get('upgrade')
+        inherited = [c for o, c in counts.items() if o not in ('app', 'upgrade')]
         crit = sum(c['CRITICAL'] for c in inherited)
         high = sum(c['HIGH'] for c in inherited)
+        brought = (f"brought in by updating upstream packages: {upgrade.get('CRITICAL', 0)} critical, "
+                   f"{upgrade.get('HIGH', 0)} high, {upgrade.get('total', 0)} in all; " if upgrade else '')
         lines.append(f"- **{data['arch']}**: added by this app: {app.get('CRITICAL', 0)} critical, "
-                     f"{app.get('HIGH', 0)} high, {app.get('total', 0)} in all; inherited from upstream: "
+                     f"{app.get('HIGH', 0)} high, {app.get('total', 0)} in all; {brought}inherited from upstream: "
                      f"{crit} critical, {high} high, {sum(c['total'] for c in inherited)} in all "
                      f"({sum(c['fixable'] for c in inherited)} with a fix available).")
     print('\n'.join(lines))
@@ -468,6 +542,10 @@ def main(argv=None):
     s.add_argument('--sbom', required=True)
     s.add_argument('--upstream-config', required=True)
     s.add_argument('--upstream-packages')
+    s.add_argument('--upstream-report', help="Trivy's report of upstream's own image, for this platform")
+    s.add_argument('--upstream-image', help='the upstream image that report names')
+    s.add_argument('--kept-back', help="the build's kept-back.tsv, if the image has one")
+    s.add_argument('--held', help="the build's held-packages.tsv, if the image has one")
     s.add_argument('--platform', required=True)
     s.add_argument('--arch', required=True)
     s.add_argument('--image', required=True)

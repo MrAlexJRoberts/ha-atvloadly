@@ -1272,7 +1272,10 @@ class TestTrivyReport(unittest.TestCase):
         (self.tmp / 'sbom.json').write_text(json.dumps(
             {'bomFormat': 'CycloneDX', 'metadata': {'component': {'type': 'container', 'name': 'atv-ci:amd64'}}}))
 
-    def summarise(self, report='report.json', upstream='upstream.json', errors=None, sbom='sbom.json', packages=None):
+    UPSTREAM_IMAGE = 'ghcr.io/bitxeno/atvloadly@sha256:' + 'a' * 64
+
+    def summarise(self, report='report.json', upstream='upstream.json', errors=None, sbom='sbom.json', packages=None,
+                  upstream_vulns=None, upstream_report=True, kept_back=None, held=None):
         args = ['summary', '--report', str(self.tmp / report), '--sbom', str(self.tmp / sbom),
                 '--upstream-config', str(self.tmp / upstream),
                 '--platform', 'linux/amd64', '--arch', 'amd64', '--image', 'atv-ci:amd64',
@@ -1281,6 +1284,21 @@ class TestTrivyReport(unittest.TestCase):
         if packages is not None:
             (self.tmp / 'packages.tsv').write_text(packages)
             args += ['--upstream-packages', str(self.tmp / 'packages.tsv')]
+            if upstream_report:
+                # Upstream's own image: by default it had every finding the fixture has.
+                up = json.loads(json.dumps(TRIVY_REPORT))
+                up['ArtifactName'] = self.UPSTREAM_IMAGE
+                if upstream_vulns is not None:
+                    up['Results'][0]['Vulnerabilities'] = upstream_vulns
+                (self.tmp / 'upstream-report.json').write_text(json.dumps(up))
+                args += ['--upstream-report', str(self.tmp / 'upstream-report.json'),
+                         '--upstream-image', self.UPSTREAM_IMAGE]
+        if kept_back is not None:
+            (self.tmp / 'kept-back.tsv').write_text(kept_back)
+            args += ['--kept-back', str(self.tmp / 'kept-back.tsv')]
+        if held is not None:
+            (self.tmp / 'held-packages.tsv').write_text(held)
+            args += ['--held', str(self.tmp / 'held-packages.tsv')]
         if errors is not None:
             (self.tmp / 'errors.txt').write_text(errors)
             args += ['--errors', str(self.tmp / 'errors.txt')]
@@ -1362,6 +1380,73 @@ class TestTrivyReport(unittest.TestCase):
         self.assertEqual(data['upgraded_packages'], 1)
         self.assertIn('this build updated 1 of them', md)
         self.assertIn("fixed in Ubuntu's updates: this app's next build picks the fix up (1)", md)
+
+    def upgraded(self):
+        report = json.loads(json.dumps(TRIVY_REPORT))
+        for v in report['Results'][0]['Vulnerabilities']:
+            if v['PkgName'] == 'libssl3':
+                v['Layer'] = {'DiffID': 'sha256:app1'}
+        (self.tmp / 'upgraded.json').write_text(json.dumps(report))
+        return report
+
+    def test_a_finding_the_upgrade_brought_in_is_this_apps(self):
+        # Upstream's own libssl3 didn't have the finding: this build's update did.
+        report = self.upgraded()
+        others = [v for v in report['Results'][0]['Vulnerabilities'] if v['PkgName'] != 'libssl3']
+        data, md = self.summarise(report='upgraded.json', packages='libssl3\t3.0.14-1\nzlib1g\t1:1.2.13\n',
+                                  upstream_vulns=others)
+        self.assertTrue(data['complete'], data['errors'])
+        by_pkg = {f['pkg']: f for f in data['findings']}
+        self.assertEqual(by_pkg['libssl3']['origin'], 'upgrade')
+        self.assertEqual(by_pkg['zlib1g']['origin'], 'upstream')
+        self.assertIn("Introduced by this build's update of an upstream package", md)
+        # A fixable high finding the update brought in goes to the release gate.
+        self.assertIn(('CVE-0000-0001', 'libssl3'), [(g['id'], g['pkg']) for g in data['gated']])
+        self.assertEqual(trivy_report.main(['gate', str(self.tmp / 'scan.json')]), 1)
+
+    def test_an_upgraded_package_that_upstream_had_the_finding_in_stays_inherited(self):
+        # Upstream's 3.0.14-1 had CVE-0000-0001 too: updating didn't bring it in,
+        # so it is upstream's and doesn't block a release.
+        self.upgraded()
+        data, _ = self.summarise(report='upgraded.json', packages='libssl3\t3.0.14-1\nzlib1g\t1:1.2.13\n')
+        self.assertTrue(data['complete'], data['errors'])
+        ssl = [f for f in data['findings'] if f['pkg'] == 'libssl3']
+        self.assertTrue(ssl and all(f['origin'] == 'upstream' and f['upgraded'] for f in ssl), ssl)
+        self.assertNotIn('libssl3', [g['pkg'] for g in data['gated']])
+
+    def test_release_notes_keep_upgrade_findings_apart_from_inherited_ones(self):
+        report = self.upgraded()
+        others = [v for v in report['Results'][0]['Vulnerabilities'] if v['PkgName'] != 'libssl3']
+        self.summarise(report='upgraded.json', packages='libssl3\t3.0.14-1\nzlib1g\t1:1.2.13\n', upstream_vulns=others)
+        with redirect_stdout(io.StringIO()) as out:
+            trivy_report.main(['release-notes', str(self.tmp / 'scan.json')])
+        notes = out.getvalue()
+        self.assertIn('brought in by updating upstream packages: 0 critical, 1 high, 1 in all', notes)
+        self.assertIn('inherited from upstream: 0 critical, 0 high,', notes)
+
+    def test_upgraded_packages_need_upstreams_own_scan(self):
+        self.upgraded()
+        data, md = self.summarise(report='upgraded.json', packages='libssl3\t3.0.14-1\n', upstream_report=False)
+        self.assertFalse(data['complete'])
+        self.assertTrue(any("no scan of upstream's own image" in e for e in data['errors']), data['errors'])
+
+    def test_kept_back_packages_are_listed(self):
+        data, md = self.summarise(packages='libssl3\t3.0.14-1\n', kept_back='libssl3\t3.0.14-1\t3.0.15-1\n')
+        self.assertEqual(data['kept_back'], [['libssl3', '3.0.14-1', '3.0.15-1']])
+        self.assertIn('Kept back by the build', md)
+        data, _ = self.summarise(packages='libssl3\t3.0.14-1\n', kept_back='libssl3 3.0.14-1\n')
+        self.assertFalse(data['complete'])
+
+    def test_held_packages_are_listed(self):
+        held = "usbmuxd2\t1.0.0-1\tlisted as upstream's own build\n"
+        data, md = self.summarise(packages='usbmuxd2\t1.0.0-1\n', held=held)
+        self.assertEqual(data['held'], [['usbmuxd2', '1.0.0-1', "listed as upstream's own build"]])
+        self.assertIn("Held at upstream's version by the build's upgrade (1): usbmuxd2 1.0.0-1", md)
+        data, _ = self.summarise(packages='usbmuxd2\t1.0.0-1\n', held='usbmuxd2\t1.0.0-1\n')
+        self.assertFalse(data['complete'])
+        # An image built before the list existed simply has none.
+        data, _ = self.summarise(packages='usbmuxd2\t1.0.0-1\n')
+        self.assertIsNone(data['held'])
 
     def test_unusable_package_list_is_a_scan_problem(self):
         data, md = self.summarise(packages='not a package list\n')
