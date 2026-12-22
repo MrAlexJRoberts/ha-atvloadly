@@ -1767,17 +1767,89 @@ class TestIngressCheck(unittest.TestCase):
         self.assertTrue(all('want 400 (encoded percent sign)' in f for f in failures), failures)
 
     def test_malformed_requests_a_proxy_lets_through_fail(self):
-        # Python's server has none of Nginx's limits: each case must be reported.
-        app = self.app()
-        failures = ingress.malformed_requests(app.client)
-        self.assertEqual(len(failures), 4, failures)
+        # A proxy that passes everything on: each case must be reported, and
+        # only the request line that isn't HTTP is answered as Nginx does.
+        def passes_everything(head):
+            if head.startswith(b'NOT A REQUEST'):
+                return b'HTTP/1.1 400 Bad Request\r\n\r\n'
+            return b'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n'
+        failures = ingress.malformed_requests(self.raw_server(passes_everything))
+        self.assertEqual(len(failures), 5, failures)
         self.assertTrue(any(f.startswith('a 20 kB request line: got 404') for f in failures), failures)
         self.assertFalse(any('not HTTP' in f for f in failures), failures)
+        self.assertIn('after the malformed requests, GET /api/version returned 404', failures)
+
+    def test_malformed_requests_pass_when_refused_as_nginx_does(self):
+        def like_nginx(head):
+            line = head.split(b'\r\n', 1)[0]
+            if len(line) > 8192:
+                status = b'414 Request-URI Too Large'
+            elif b'X-Big:' in head:
+                status = b'400 Bad Request'
+            elif not line.endswith(b'HTTP/1.1'):
+                status = b'400 Bad Request'
+            elif b'Content-Length: 5368709120' in head:
+                status = b'413 Request Entity Too Large'
+            elif b'Content-Length: -1' in head:
+                status = b'400 Bad Request'
+            else:
+                status = b'200 OK'
+            return b'HTTP/1.1 ' + status + b'\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+        self.assertEqual(ingress.malformed_requests(self.raw_server(like_nginx)), [])
 
     def test_raw_status(self):
-        app = self.app()
-        self.assertEqual(ingress.raw_status(app.client, b'GET /api/version HTTP/1.1\r\nHost: x\r\n\r\n'), 200)
-        self.assertEqual(ingress.raw_status(app.client, b'NOT A REQUEST\r\n\r\n'), 400)
+        replies = {b'GET': b'HTTP/1.1 200 OK\r\n\r\n', b'BAD': b'HTTP/1.1 400 Bad Request\r\n\r\n',
+                   b'NIN': b'<html>no status line</html>', b'CLO': b''}
+        client = self.raw_server(lambda head: replies[head[:3]])
+        self.assertEqual(ingress.raw_status(client, b'GET /api/version HTTP/1.1\r\nHost: x\r\n\r\n'), 200)
+        self.assertEqual(ingress.raw_status(client, b'BAD REQUEST\r\n\r\n'), 400)
+        # No status line, or the connection closed without a reply: 0, never a guess.
+        self.assertEqual(ingress.raw_status(client, b'NINE\r\n\r\n'), 0)
+        self.assertEqual(ingress.raw_status(client, b'CLOSE\r\n\r\n'), 0)
+
+    def raw_server(self, reply):
+        """A socket server that reads one request's head and sends reply(head).
+
+        Python's http.server answers some malformed requests differently from
+        one version to the next (with or without a status line), so the
+        checker's own logic is tested against fixed replies here. The real
+        Nginx limits are checked by the integration test."""
+        import socket
+        import threading
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(('127.0.0.1', 0))
+        srv.listen(16)
+        srv.settimeout(0.2)
+        stop = threading.Event()
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    continue
+                with conn:
+                    conn.settimeout(5)
+                    head = b''
+                    try:
+                        while b'\r\n\r\n' not in head and len(head) < 65536:
+                            chunk = conn.recv(65536)
+                            if not chunk:
+                                break
+                            head += chunk
+                        conn.sendall(reply(head))
+                    except OSError:
+                        pass
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+
+        def close():
+            stop.set()
+            thread.join(2)
+            srv.close()
+        self.addCleanup(close)
+        return ingress.Client(f'http://127.0.0.1:{srv.getsockname()[1]}', '/api/hassio_ingress/CItoken')
 
     def test_html_served_for_javascript_fails(self):
         failures, _ = self.app(js_type='text/html').check()
