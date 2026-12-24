@@ -36,6 +36,8 @@
           { "context": "Blueprint / Home Assistant (recent)", "integration_id": 15368 },
           { "context": "Blueprint / Setup guide", "integration_id": 15368 },
           { "context": "Security lint / Bandit", "integration_id": 15368 },
+          { "context": "Analyse (python)", "integration_id": 15368 },
+          { "context": "Analyse (actions)", "integration_id": 15368 },
           { "context": "Security lint / Gitleaks", "integration_id": 15368 }
         ]
       }

@@ -1,3 +1,4 @@
+import itertools
 import json
 import os
 import pathlib
@@ -201,12 +202,13 @@ class TestWorkflowSecurity(unittest.TestCase):
         with self.assertRaises(repo_tool.ToolError):
             repo_tool.expects_attestation('v0.7.1')
 
-    def ci_checks(self):
+    def pull_request_checks(self):
         def names(job):
             name = job.get('name', '')
             if '${{' not in name:
                 return [name]
-            include = (job.get('strategy') or {}).get('matrix', {}).get('include', [])
+            matrix = (job.get('strategy') or {}).get('matrix', {})
+            include = matrix.get('include') or [dict(zip(matrix, values)) for values in itertools.product(*matrix.values())]
             out = []
             for entry in include:
                 expanded = re.sub(r'\$\{\{\s*matrix\.(\w+)\s*\}\}', lambda m: str(entry[m.group(1)]), name)
@@ -214,7 +216,8 @@ class TestWorkflowSecurity(unittest.TestCase):
             self.assertTrue(out and all('${{' not in n for n in out), f'cannot expand the check name {name!r}')
             return out
         checks = set()
-        for job in self.workflows['ci.yml'][1]['jobs'].values():
+        jobs = [job for _, w in self.workflows.values() if 'pull_request' in w['on'] for job in w['jobs'].values()]
+        for job in jobs:
             called = job.get('uses', '')
             if called.startswith('./.github/workflows/'):
                 inner = self.workflows[called.rsplit('/', 1)[1]][1]['jobs']
@@ -223,14 +226,14 @@ class TestWorkflowSecurity(unittest.TestCase):
                 checks |= set(names(job))
         return checks
 
-    def test_required_checks_are_reported_by_ci(self):
+    def test_required_checks_run_on_pull_requests(self):
         # A required check that no job reports leaves every pull request waiting.
         ruleset = json.loads((ROOT / '.github' / 'rulesets' / 'main.json').read_text(encoding='utf-8'))
         required = {c['context'] for r in ruleset['rules'] if r['type'] == 'required_status_checks'
                     for c in r['parameters']['required_status_checks']}
-        self.assertLessEqual(required, self.ci_checks())
+        self.assertLessEqual(required, self.pull_request_checks())
         for check in ('Blueprint / Home Assistant (recent)', 'Blueprint / Setup guide',
-                      'Security lint / Bandit', 'Security lint / Gitleaks'):
+                      'Security lint / Bandit', 'Security lint / Gitleaks', 'Analyse (python)', 'Analyse (actions)'):
             self.assertIn(check, required)
         self.assertFalse(any(r['type'] == 'pull_request' and r['parameters'].get('required_approving_review_count')
                              for r in ruleset['rules']), 'the ruleset must not require approvals')

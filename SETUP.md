@@ -49,7 +49,7 @@ gh api repos/OWNER/REPO/rulesets --jq '.[] | select(.name == "Protect main") | .
 gh api -X PUT repos/OWNER/REPO/rulesets/RULESET_ID --input .github/rulesets/main.json
 ```
 
-Leave CodeQL's default setup off, or GitHub refuses the results of `codeql.yml`. It isn't a required check because it doesn't run on the upstream workflow's pull requests.
+Leave CodeQL's default setup off, or GitHub refuses the results of `codeql.yml`. Both of its checks are required, so let it run on a pull request first too.
 
 ## 5. Security settings
 
