@@ -466,7 +466,9 @@ docker rm -f "$APP" >/dev/null
 start_app
 
 log "A service that dies stops the app"
-stops_the_app "a killed Avahi" 'Avahi exited unexpectedly' 40 'pkill -x avahi-daemon'
+stops_the_app "a killed Avahi" 'Avahi exited unexpectedly (status ' 40 'pkill -x avahi-daemon'
+start_app
+stops_the_app "a killed atvloadly" 'atvloadly exited unexpectedly (status 137, as after SIGKILL)' 40 'pkill -KILL -x atvloadly'
 
 if [[ -n "${PREVIOUS_IMAGE:-}" ]]; then
   log "Update from the previous release ($PREVIOUS_IMAGE)"

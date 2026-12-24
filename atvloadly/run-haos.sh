@@ -51,6 +51,16 @@ cleanup() {
 trap cleanup EXIT
 trap shutdown TERM INT
 
+# D-Bus forks, so it isn't this script's child and has no status to read. bash gives
+# 128 plus the signal for a killed process, which one that exits with 137 can imitate.
+service_died() {  # service_died <name:pid> <when>
+  local name="${1%:*}" code=0 signal=''
+  [[ "$name" != D-Bus ]] || fail "$name exited $2"
+  wait "${1##*:}" || code=$?
+  (( code <= 128 )) || signal="$(kill -l "$(( code - 128 ))" 2>/dev/null)" || true
+  fail "$name exited $2 (status $code${signal:+, as after SIG$signal})"
+}
+
 # No --no-new-privs: AppArmor won't move a process that has it into a narrower
 # profile.
 NO_CAPS=(--init-groups --inh-caps=-all --bounding-set=-all --)
@@ -261,7 +271,7 @@ AVAHI_PID=$!
 AVAHI_READY=false
 deadline=$(( $(now_ms) + WAIT * 1000 ))
 while :; do
-  kill -0 "$AVAHI_PID" 2>/dev/null || fail 'Avahi exited during startup'
+  kill -0 "$AVAHI_PID" 2>/dev/null || service_died "Avahi:$AVAHI_PID" 'during startup'
   if [[ -S /run/avahi-daemon/socket ]]; then AVAHI_READY=true; break; fi
   (( $(now_ms) < deadline )) || break
   sleep 0.2
@@ -281,7 +291,7 @@ NGINX_PID=$!
 NGINX_READY=false
 deadline=$(( $(now_ms) + 5000 ))
 while :; do
-  kill -0 "$NGINX_PID" 2>/dev/null || fail 'Ingress proxy (Nginx) exited during startup'
+  kill -0 "$NGINX_PID" 2>/dev/null || service_died "Ingress proxy (Nginx):$NGINX_PID" 'during startup'
   if (exec 3<>"/dev/tcp/$INGRESS_HOST/18099") 2>/dev/null \
      && { [[ "$MCP_LISTEN" == false ]] || (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; }; then
     NGINX_READY=true
@@ -299,7 +309,7 @@ bash /usr/local/share/atvloadly/usbmuxd-service.sh &
 USBMUXD_PID=$!
 deadline=$(( $(now_ms) + 20000 ))
 until [[ -s /run/atvloadly-usbmuxd/state ]]; do
-  kill -0 "$USBMUXD_PID" 2>/dev/null || fail "usbmuxd's service exited during startup"
+  kill -0 "$USBMUXD_PID" 2>/dev/null || service_died "usbmuxd's service:$USBMUXD_PID" 'during startup'
   (( $(now_ms) < deadline )) || fail "usbmuxd's service did not come up within 20s"
   sleep 0.2
 done
@@ -325,7 +335,7 @@ why='no answer yet'
 deadline=$(( $(now_ms) + READY_TIMEOUT * 1000 ))
 while :; do
   for svc in "D-Bus:$DBUS_PID" "Avahi:$AVAHI_PID" "Ingress proxy (Nginx):$NGINX_PID" "usbmuxd's service:$USBMUXD_PID" "atvloadly:$UPSTREAM_PID"; do
-    kill -0 "${svc##*:}" 2>/dev/null || fail "${svc%:*} exited during startup"
+    kill -0 "${svc##*:}" 2>/dev/null || service_died "$svc" 'during startup'
   done
   left=$(( deadline - $(now_ms) ))
   (( left > 0 )) || break
@@ -398,7 +408,7 @@ while :; do
   [[ "$STOP_REQUESTED" != true ]] || exit 0
   # D-Bus first: Avahi exits with it, and the log should name the cause.
   for svc in "D-Bus:$DBUS_PID" "Avahi:$AVAHI_PID" "Ingress proxy (Nginx):$NGINX_PID" "usbmuxd's service:$USBMUXD_PID" "atvloadly:$UPSTREAM_PID"; do
-    kill -0 "${svc##*:}" 2>/dev/null || fail "${svc%:*} exited unexpectedly"
+    kill -0 "${svc##*:}" 2>/dev/null || service_died "$svc" unexpectedly
   done
   if reason="$(/usr/local/bin/atv-healthcheck --sockets-only 2>&1)"; then
     (( HEALTH_FAILURES == 0 )) || log "Health check passing again after $HEALTH_FAILURES failure(s)"

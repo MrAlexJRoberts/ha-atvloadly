@@ -581,6 +581,24 @@ check "port check: an address it cannot bind is not reported as in use" bash -c 
 check "no all-interfaces fallback for the Ingress listener" \
   bash -c "! grep -Eq 'INGRESS_LISTEN=[\"]?18099|listen 18099|0\\.0\\.0\\.0:18099' '$ADDON/run-haos.sh'"
 
+echo "== How a service ended"
+awk '/^service_died\(\) \{/{f=1} f{print} f && /^\}/{exit}' "$ADDON/run-haos.sh" > "$WORK/died.sh"
+died() {  # died <name> <message> <what the service does>
+  local out
+  out="$(bash -c 'set -Eeuo pipefail; fail() { echo "$*"; exit 1; }; source "$0"
+    bash -c "$2" & pid=$!
+    while kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
+    service_died "$1:$pid" unexpectedly' "$WORK/died.sh" "$1" "$3" 2>/dev/null)"
+  [[ "$out" == "$2" ]]
+}
+check "an exit status is reported as it is" died Avahi 'Avahi exited unexpectedly (status 3)' 'exit 3'
+check "so is a clean exit" died Avahi 'Avahi exited unexpectedly (status 0)' 'exit 0'
+check "a killed service names the signal, and nothing about why" \
+  died atvloadly 'atvloadly exited unexpectedly (status 137, as after SIGKILL)' 'kill -KILL $$'
+check "a crash names its signal" died atvloadly 'atvloadly exited unexpectedly (status 139, as after SIGSEGV)' 'kill -SEGV $$'
+check "a high status that is no signal isn't called one" died usbmuxd 'usbmuxd exited unexpectedly (status 255)' 'exit 255'
+check "D-Bus has no status to give" died D-Bus 'D-Bus exited unexpectedly' 'exit 3'
+
 echo "== Nginx gateway"
 mkdir -p "$WORK/www/assets"
 cp "$FIXTURES/stub-bundle.js" "$WORK/www/assets/index.js"
