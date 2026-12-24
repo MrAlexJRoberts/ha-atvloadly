@@ -80,7 +80,7 @@ assert set(cfg["arch"]) == {"amd64", "aarch64"}, cfg["arch"]
 PY_OPTS
 
 echo "== Python unit tests"
-check "repo_tool, render-runtime-config and checkers (unittest)" python3 -I "$HERE/test_python.py"
+check "repo_tool, render-runtime-config and checkers (unittest)" python3 -I -m unittest discover -s "$HERE"
 
 echo "== Integration test script"
 # CI runs that script as an ordinary user, who can't read /data once the app has
