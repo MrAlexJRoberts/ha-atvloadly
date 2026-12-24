@@ -1,24 +1,8 @@
 #!/usr/bin/env bash
-# Report the dependency vulnerabilities of the pinned upstream atvloadly
-# source: npm audit of the web frontend's lockfile, and govulncheck of the Go
-# code. Upstream's findings never fail this. Incomplete coverage does: the
-# summary is still written, saying what is missing, and the script exits 1 so
-# the CI job shows it. (Publish does not wait for this job; see publish.yml.)
-#
 # Usage: scripts/scan-upstream-source.sh <out-dir>
 #
-# Scans the upstream tag pinned in atvloadly/Dockerfile or, with UPSTREAM_REF
-# set to a git ref (a release tag), the one pinned there.
-#
-# Needs git, npm, Go (at least the version in upstream's go.mod) and python3;
-# installs govulncheck into <out-dir>/bin. Writes to <out-dir>:
-#   npm-audit.json, npm-audit-prod.json   npm's reports (all; without dev)
-#   govulncheck.json                      govulncheck's JSON output
-#   upstream-image.json                   the pinned image's config (its labels)
-#   tools.json                            npm, govulncheck and Go versions
-#   upstream-source.md                    the summary, also added to the run summary
-#   upstream-source.json                  counts, for the release notes
-# A problem running a scan is reported, never shown as a clean result.
+# Runs npm audit and govulncheck on the pinned upstream source. Findings never fail
+# it, an incomplete scan does. UPSTREAM_REF takes the pin from another git ref.
 set -uo pipefail
 
 OUT="${1:?usage: scan-upstream-source.sh <out-dir>}"
@@ -36,16 +20,13 @@ pin_args=()
 [[ -z "${UPSTREAM_REF:-}" ]] || pin_args=(--ref "$UPSTREAM_REF")
 read -r TAG DIGEST < <(python3 -I "$ROOT/scripts/repo_tool.py" current-upstream "${pin_args[@]}") \
   || { echo "cannot read the pinned upstream image" >&2; exit 2; }
-# Upstream's source is data here: nothing from it is run. npm audit only
-# reads the lockfile; govulncheck loads the Go packages without building
-# them, with cgo off so no C toolchain runs either.
+# Nothing from upstream is run: npm audit only reads the lockfile, and cgo is off.
 SRC="$OUT/src"
 rm -rf "$SRC"
 COMMIT=''
 if git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$TAG" https://github.com/bitxeno/atvloadly.git "$SRC" > "$LOG" 2>&1; then
   COMMIT="$(git -C "$SRC" rev-parse HEAD)"
-  # npm audit exits 1 when it finds anything; whether its JSON is usable is
-  # what tells a result from a failure.
+  # npm audit exits 1 when it finds anything.
   for variant in all prod; do
     file="$OUT/npm-audit.json"; extra=()
     [[ "$variant" == prod ]] && { file="$OUT/npm-audit-prod.json"; extra=(--omit=dev); }
@@ -65,8 +46,6 @@ else
   problem "could not fetch upstream atvloadly $TAG: $(last_lines)"
 fi
 
-# What the pinned image's labels claim about the commit it was built from,
-# per platform; upstream_source.py compares them with the scanned commit.
 if ! docker buildx imagetools inspect "ghcr.io/bitxeno/atvloadly@$DIGEST" --format '{{json .Image}}' \
      > "$OUT/upstream-image.json" 2> "$OUT/inspect.err"; then
   problem "could not read the pinned image's config: $(tail -n 2 "$OUT/inspect.err" | tr '\n' ' ')"

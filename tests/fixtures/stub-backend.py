@@ -1,18 +1,9 @@
-"""Minimal stand-in for the atvloadly backend: serves a directory, and
-answers anything under /mcp with a marker so a proxy leak is obvious.
+"""Stand-in for atvloadly. Usage: stub-backend.py <directory> <port | /path/to/unix.sock>
 
-Usage: stub-backend.py <directory> <port | /path/to/unix.sock>
-
-Given a path, it listens on a Unix socket there with mode 0660, as atvloadly
-v0.9.3 does for listen_addr unix:<path>.
-
-/mcp answers 200 with MCP-REACHED and the method, raw request path and
-whether an Authorization header arrived, so tests can see exactly what a
-proxy passed on. /api/version answers like upstream's. /healthcheck answers
-like upstream's; a file named healthcheck.mode in the served directory picks
-the answer: healthy (the default), expired, dberror, hang (never answers),
-drip (sends the headers, then one byte a second), redirect (302 to
-/healthcheck2) or huge (a 1 MiB body)."""
+/mcp answers MCP-REACHED with the path it got, so a proxy leak shows. A file named
+healthcheck.mode in the directory picks the /healthcheck answer: healthy, expired,
+dberror, hang, drip (a byte a second), redirect or huge (1 MiB).
+"""
 import functools
 import http.server
 import json

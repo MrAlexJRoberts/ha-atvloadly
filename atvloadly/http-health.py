@@ -3,30 +3,12 @@
 
 Usage: http-health.py [--version] <backend socket> [timeout seconds]
 
-Without --version it requests /healthcheck, prints one line describing the
-result and exits with:
-  0  healthy: 200, no enabled app has an expired signature
-  3  expired: 503 saying some enabled apps have expired signatures. atvloadly
-     is working; the apps need refreshing. Not a reason to restart.
-  4  answered, but not in a form this script knows (for example after an
-     upstream change). atvloadly is responding, so not a failure either.
-  1  failed: no answer within the timeout, connection refused, a server error,
-     or a 503 saying atvloadly could not read its database.
+Exits 0 if healthy, 1 if it failed, and 3 (apps with expired signatures) or 4 (an
+answer this doesn't recognise) if atvloadly is working but there's something to
+say. --version checks /api/version instead, and exits 0 or 1.
 
-With --version it requests /api/version, the startup readiness check, and
-exits 0 (printing the version) only for a 200 carrying atvloadly's JSON
-envelope with a version in it; anything else exits 1 with the reason.
-
-Upstream's responses (web/router.go, web/api_result.go in atvloadly v0.9.3):
-  200 {"code":200,"msg":"success","data":{"status":"healthy",...}}
-  503 {"code":200,"msg":"success","data":{"status":"unhealthy",...}}   expired apps
-  503 {"code":-1,"msg":"failed to check app status","data":null}       database error
-  200 {"code":200,"msg":"success","data":{"commit":..,"version":..,"build_date":..}}  /api/version
-
-The timeout is a hard limit on the whole request, not on each socket
-operation. Redirects are never followed and at most 4 KiB of the body is
-read. Only the Python standard library is used. Each request is one line in
-atvloadly's log, except /healthcheck, which v0.9.3+ leaves out.
+The answers are in web/router.go and web/api_result.go: a 503 with code 200 means
+expired apps, and with code -1 a database error.
 """
 import http.client
 import json
@@ -45,7 +27,6 @@ class Deadline(Exception):
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
-    """HTTP/1.1 over a Unix socket."""
 
     def __init__(self, path, timeout):
         super().__init__('localhost', timeout=timeout)
@@ -67,9 +48,8 @@ def _expired(signum, frame):
 
 
 def get(path, url, timeout):
-    """(status, first MAX_BODY bytes of the body) of GET url, within timeout.
-
-    Uses SIGALRM for the overall deadline, so call it from the main thread.
+    """The timeout is for the whole request. It uses SIGALRM, so call this from the main
+    thread.
     """
     conn = UnixHTTPConnection(path, timeout)
     previous = signal.signal(signal.SIGALRM, _expired)
@@ -85,7 +65,6 @@ def get(path, url, timeout):
 
 
 def request(path, url, timeout):
-    """(status, body), or (None, reason) when there was no usable answer."""
     try:
         return get(path, url, timeout)
     except (Deadline, socket.timeout, TimeoutError):
@@ -97,7 +76,6 @@ def request(path, url, timeout):
 
 
 def envelope(body):
-    """atvloadly's {"code","msg","data"} JSON object, or None."""
     try:
         doc = json.loads(body.decode('utf-8'))
     except (UnicodeDecodeError, ValueError):
@@ -106,7 +84,6 @@ def envelope(body):
 
 
 def classify(status, body):
-    """(exit code, description) for a /healthcheck status and response body."""
     doc = envelope(body)
     data = doc.get('data') if doc else None
     reported = data.get('status') if isinstance(data, dict) else None
@@ -126,7 +103,6 @@ def classify(status, body):
 
 
 def classify_version(status, body):
-    """(exit code, version or reason) for an /api/version status and body."""
     if status != 200:
         return FAILED, f'/api/version answered {status}: {body[:80]!r}'
     doc = envelope(body)

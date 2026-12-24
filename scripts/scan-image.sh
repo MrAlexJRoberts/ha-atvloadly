@@ -1,28 +1,10 @@
 #!/usr/bin/env bash
-# Scan the app image with Trivy, report only.
-#
 # Usage: scripts/scan-image.sh <image-ref> <platform> <arch> <out-dir>
 #
-# The image must be in the local Docker daemon (CI loads or pulls it first).
-# Needs trivy, docker buildx and python3. The upstream image it compares with
-# is the one pinned in atvloadly/Dockerfile, or, with UPSTREAM_REF set to a
-# git ref (a release tag), the one pinned there: the daily scan of a release
-# uses the pin that release was built with. Writes to <out-dir>:
-#   vulnerabilities-<arch>.json   Trivy's full report
-#   sbom-<arch>.cdx.json          CycloneDX SBOM of the image
-#   upstream-image-<arch>.json    the pinned upstream image's config (its layers)
-#   upstream-packages-<arch>.tsv  upstream's package list, from the image (built
-#                                 by 0.7.1 and later; see upgrade-os-packages.sh)
-#   scan-<arch>.md                the summary, also added to the CI run summary
-#   scan-<arch>.json              counts and findings, for the release notes
-#                                 and the daily scan
-#
-# This script reports, and exits 0 whatever it finds; the release gate
-# (trivy_report.py gate on scan-<arch>.json) decides. A scanner problem (for
-# example the vulnerability database could not be downloaded), or a report
-# or SBOM that is incomplete or of another image, is reported as an error
-# annotation and in the summary, and the gate fails on it. It exits 1 only if
-# the summary itself cannot be written.
+# Scans a local image with Trivy and writes the report, SBOM and summary to
+# <out-dir>. Always exits 0: the release gate (trivy_report.py gate) decides, and
+# fails if the scan had a problem. UPSTREAM_REF takes the upstream pin from another
+# git ref.
 set -uo pipefail
 
 REF="${1:?usage: scan-image.sh <image-ref> <platform> <arch> <out-dir>}"
@@ -60,8 +42,8 @@ if ! docker buildx imagetools inspect "ghcr.io/bitxeno/atvloadly@$UPSTREAM_DIGES
   rm -f "$OUT/upstream-image-$ARCH.json"
 fi
 
-# Upstream's own image, scanned the same way: a finding in a package this
-# build updated is inherited only if upstream's version had it too.
+# A finding in a package this build updated only counts as inherited if upstream's
+# version had it too.
 UPSTREAM_IMAGE="ghcr.io/bitxeno/atvloadly@$UPSTREAM_DIGEST"
 UPSTREAM_REPORT="$OUT/upstream-vulnerabilities-$ARCH.json"
 if ! trivy image --quiet --timeout 15m --cache-dir "$CACHE" --scanners vuln --platform "$PLATFORM" --format json \
@@ -70,8 +52,7 @@ if ! trivy image --quiet --timeout 15m --cache-dir "$CACHE" --scanners vuln --pl
   rm -f "$UPSTREAM_REPORT"
 fi
 
-# Copied out of the image without running it. An image built before the
-# list existed has none, and its OS packages are then placed by layer.
+# Images before 0.7.1 have no list.
 PACKAGES="$OUT/upstream-packages-$ARCH.tsv"
 KEPT="$OUT/kept-back-$ARCH.tsv"
 HELD="$OUT/held-packages-$ARCH.tsv"

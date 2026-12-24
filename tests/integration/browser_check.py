@@ -1,32 +1,11 @@
 #!/usr/bin/env python3
-"""Load the web UI in a real browser at an Ingress path, the way Home
-Assistant shows it, and check that nothing leaves that path.
+"""Load the web UI in headless Chromium at an Ingress path.
 
 Usage: browser_check.py --url http://172.30.32.2:8099/api/hassio_ingress/CItoken/
                         [--executable PATH] [--screenshots DIR]
 
-The URL is a stand-in for the Supervisor's Ingress proxy (run-integration.sh
-starts one at the Supervisor's address): it serves the app under the Ingress
-path only, strips the path and passes the request on, as the Supervisor does.
-In headless Chromium (Playwright), the check:
-  - loads the page and each of the app's routes, checks that each route shows
-    its own page (one element that page always renders, with or without an
-    Apple TV or account), and reloads a deep route;
-  - asks the safe read-only API endpoints, from the page, and checks they
-    answer with atvloadly's JSON;
-  - opens the Tools page, whose scanner connects a WebSocket;
-  - uploads an 8 MB file that is not an IPA through the page (atvloadly saves
-    it, fails to parse it, deletes it and says so), so a request body goes
-    through Ingress, Nginx and the socket;
-and fails if any request, WebSocket included, goes outside the Ingress path,
-if a script, stylesheet, image, font or page fails to load, if a module or
-chunk fails to load, if the app shell or a route's page does not render, if
-an API call the page makes gets a server error, if a safe endpoint does not
-answer properly, or if the scanner's WebSocket or the upload does not get
-through. Other page errors are listed but do not fail it. This is a smoke
-test of the UI at the Ingress path, not a test of every feature.
-
-Needs the playwright Python package and its Chromium (or --executable).
+Fails if a request leaves the Ingress path, an asset or API call fails, or a
+route doesn't show its own page. Needs the playwright package.
 """
 import argparse
 import json
@@ -34,7 +13,7 @@ import pathlib
 import sys
 import time
 
-# Each route and an element its page always renders (v0.9.3's page templates).
+# Each route and an element its page always renders.
 ROUTES = {
     'home': '.home-page',
     'add-device': '.alert.atv-warning',
@@ -44,7 +23,6 @@ ROUTES = {
     'account': '.atv-account-page .atv-account-table',
     'laboratory': '.alert.atv-warning',
 }
-# Read-only endpoints and what their data must be.
 SAFE_API = {
     'api/version': lambda d: isinstance(d, dict) and isinstance(d.get('version'), str) and d['version'],
     'api/settings': lambda d: isinstance(d, dict) and {'app', 'task', 'update', 'notification', 'network'} <= set(d),
@@ -68,7 +46,6 @@ UPLOAD = '''async () => {
 
 
 class Watch:
-    """Everything the page asks for, and what went wrong."""
 
     def __init__(self, page, prefix):
         self.prefix = prefix
@@ -108,7 +85,6 @@ class Watch:
 
 
 def settle(page, watch, quiet=0.7, limit=20.0):
-    """Wait until no request has been in flight for `quiet` seconds."""
     deadline, calm_since = time.monotonic() + limit, None
     while time.monotonic() < deadline:
         page.wait_for_timeout(100)

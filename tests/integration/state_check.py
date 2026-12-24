@@ -1,29 +1,15 @@
 #!/usr/bin/env python3
 """Check the running app's sockets and file permissions from inside it.
 
-  state_check.py listeners --tcp ADDR:PORT:COMM [--tcp ...] --udp-user USER [...] [--docker-dns]
+  state_check.py listeners --tcp ADDR:PORT:USER [--tcp ...] --udp-user USER [...] [--docker-dns]
   state_check.py permissions
 
-listeners lists every listening TCP socket and bound UDP socket in the app's
-network namespace with the process that holds it, and fails on any that the
-arguments don't allow: a TCP socket only at that address and port and held by
-that process name, a UDP socket only when owned by one of the --udp-user
-accounts. A process that has changed user (Avahi does) can't have its open
-files read here without CAP_SYS_PTRACE, so the owning account, which the
-kernel records with each socket, is what's matched. With --docker-dns,
-sockets on 127.0.0.11 that no process here holds are allowed: that's Docker's
-own DNS resolver on a user-defined network, which the test runs on and Home
-Assistant OS doesn't have. It also fails on any listening abstract Unix
-socket: those belong to the network namespace, and on Home Assistant OS every
-host-network app shares this one, so any of them could connect.
+Runs as root in the app container: docker exec ... python3 -I - < state_check.py
 
-permissions fails if anything under /data (atvloadly's data, signing keys,
-Apple account sessions and pairing records) is not owned by root or can be
-read, written or entered by anyone else, and checks the runtime files with
-secrets in them.
-
-Run as root in the app container (docker exec ... python3 -I - < state_check.py).
-Only the Python standard library is used.
+Sockets are matched by the account that owns them, because another user's open
+files can't be read without CAP_SYS_PTRACE. --docker-dns allows Docker's own
+resolver on 127.0.0.11. Abstract Unix sockets always fail: every host-network app
+on Home Assistant OS could connect to one.
 """
 import argparse
 import ipaddress
@@ -48,7 +34,7 @@ def hex_addr(text, family):
 
 
 def socket_owners():
-    """{inode: process name} for every socket a process holds."""
+    """{inode: process name}"""
     owners = {}
     for pid in filter(str.isdigit, os.listdir('/proc')):
         try:
@@ -64,8 +50,7 @@ def socket_owners():
 
 
 def inet_sockets(owners):
-    """[(proto, addr, port, comm, user)] of listening TCP and bound UDP sockets;
-    comm is '?' when no process here can be seen holding it."""
+    """[(proto, addr, port, comm, user)]. comm is '?' if no process here holds it."""
     found = []
     for proto, family, wanted in (('tcp', socket.AF_INET, '0A'), ('tcp6', socket.AF_INET6, '0A'),
                                   ('udp', socket.AF_INET, '07'), ('udp6', socket.AF_INET6, '07')):
@@ -97,22 +82,22 @@ def listeners(args):
     owners = socket_owners()
     allowed_tcp = set()
     for spec in args.tcp or []:
-        addr, port, comm = spec.rsplit(':', 2)
-        allowed_tcp.add((str(ipaddress.ip_address(addr)), int(port), comm))
+        addr, port, user = spec.rsplit(':', 2)
+        allowed_tcp.add((str(ipaddress.ip_address(addr)), int(port), user))
     failures = []
     for proto, addr, port, comm, user in inet_sockets(owners):
         held = f'{comm}, user {user}'
-        if proto == 'tcp' and (addr, port, comm) in allowed_tcp:
+        if proto == 'tcp' and (addr, port, user) in allowed_tcp:
             print(f'PASS  tcp {addr}:{port} ({held}) is expected')
-            allowed_tcp.discard((addr, port, comm))
+            allowed_tcp.discard((addr, port, user))
         elif proto == 'udp' and user in (args.udp_user or []):
             print(f'PASS  udp {addr}:{port} ({held}) is expected')
         elif args.docker_dns and addr == '127.0.0.11' and comm == '?':
             print(f"INFO  {proto} {addr}:{port}: Docker's DNS resolver for the test network")
         else:
             failures.append(f'unexpected {proto} socket {addr}:{port} ({held})')
-    for addr, port, comm in sorted(allowed_tcp):
-        failures.append(f'expected tcp {addr}:{port} ({comm}) is not listening')
+    for addr, port, user in sorted(allowed_tcp):
+        failures.append(f'expected tcp {addr}:{port} (user {user}) is not listening')
     for name, comm in abstract_listeners(owners):
         failures.append(f'abstract Unix socket {name} held by {comm}: reachable from every host-network app')
     for f in failures:
@@ -147,38 +132,52 @@ def _group(gid):
         return str(gid)
 
 
+ROOT_ONLY = ('/data/options.json', '/data/config.yaml', '/data/machine-id')
+FIXED = (
+    ('/data', 0o1771, 'root:atvloadly'),
+    ('/data/options.json', 0o600, 'root:root'),
+    ('/data/config.yaml', 0o600, 'root:root'),
+    ('/data/machine-id', 0o600, 'root:root'),
+    ('/data/lockdown', 0o770, 'usbmux:usbmux'),
+    ('/run/atvloadly-secure-config.yaml', 0o640, 'root:atvloadly'),
+    ('/run/atvloadly-backend', 0o2750, 'root:www-data'),
+    ('/run/atvloadly-backend/atvloadly.sock', 0o660, 'root:www-data'),
+    ('/run/atvloadly-usbmuxd/request', 0o620, 'root:atvloadly'),
+    ('/run/dbus/system_bus_socket', 0o660, 'messagebus:atvbus'),
+    ('/run/usbmuxd', 0o660, 'root:atvloadly'),
+)
+
+
 def permissions(args):
     failures, checked = [], 0
-    for path, mode, owner in (('/data', 0o700, 'root:root'),
-                              ('/data/config.yaml', 0o600, 'root:root'),
-                              ('/data/machine-id', 0o600, 'root:root'),
-                              ('/run/atvloadly-secure-config.yaml', 0o600, 'root:root'),
-                              ('/run/atvloadly-backend', 0o2750, 'root:www-data')):
+    for path, mode, owner in FIXED:
         if os.path.lexists(path):
             problem = mode_problem(path, mode, owner)
             failures += [problem] if problem else []
-        elif path != '/data/machine-id':
+        else:
             failures.append(f'{path} is missing')
     for root, dirs, files in os.walk('/data', followlinks=False):
         for name in dirs + files:
             path = os.path.join(root, name)
-            # The Supervisor's own file, rewritten on every options change.
-            if path == '/data/options.json':
+            if path in ROOT_ONLY or path == '/data/lockdown':
                 continue
             st = os.lstat(path)
             checked += 1
-            if stat.S_ISLNK(st.st_mode):
-                continue
-            if st.st_uid != 0 or st.st_gid != 0:
-                failures.append(f'{path} is owned by {_user(st.st_uid)}:{_group(st.st_gid)}, not root')
-            elif stat.S_IMODE(st.st_mode) & 0o077:
-                failures.append(f'{path} is {stat.S_IMODE(st.st_mode):04o}: open to group or others')
+            owner = f'{_user(st.st_uid)}:{_group(st.st_gid)}'
+            records = root == '/data/lockdown'
+            want = 'usbmux:usbmux' if records else 'atvloadly:atvloadly'
+            if owner != want:
+                failures.append(f'{path} is owned by {owner}, not {want}')
+            elif not stat.S_ISLNK(st.st_mode) and stat.S_IMODE(st.st_mode) & (0o037 if records else 0o077):
+                failures.append(f'{path} is {stat.S_IMODE(st.st_mode):04o}: open to '
+                                + ('others, or writable by its group' if records else 'group or others'))
     for f in failures[:40]:
         print(f'FAIL  {f}')
     if len(failures) > 40:
         print(f'FAIL  …and {len(failures) - 40} more')
     if not failures:
-        print(f'PASS  {checked} entries under /data are root-only; the runtime secrets and socket folder are locked down')
+        print(f"PASS  {checked} entries under /data belong to the right user and are closed to the others; so are the "
+              "runtime secrets and each service's socket")
     return 1 if failures else 0
 
 

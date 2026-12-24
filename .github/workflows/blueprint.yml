@@ -1,9 +1,5 @@
 name: Blueprint
 
-# The notifications blueprint in a real Home Assistant, and the setup guide's
-# notification tools in a browser. Called by CI. Nothing here is part of the
-# app image.
-
 on:
   workflow_call:
 
@@ -12,8 +8,7 @@ permissions:
 
 jobs:
   home-assistant:
-    # The names are required checks (.github/rulesets/main.json), so they
-    # name the role, not the version: raising a version keeps the check.
+    # Required checks (.github/rulesets/main.json), so named by role, not version.
     name: Home Assistant (${{ matrix.role }})
     runs-on: ubuntu-latest
     permissions:
@@ -21,9 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 2026.4.4 refuses the blueprint, so it runs the manual automation
-        # from DOCS.md instead. 2026.5.0 is the first version the blueprint
-        # supports. The last is a recent release: raise it now and then.
+        # 2026.4.4 has to refuse the blueprint, and 2026.5.0 is the first it supports.
         include:
           - role: refuses it
             version: '2026.4.4'
@@ -47,9 +40,6 @@ jobs:
           python -m venv "$RUNNER_TEMP/ha"
           "$RUNNER_TEMP/ha/bin/pip" install --quiet "homeassistant==$HA_VERSION"
 
-      # Starts Home Assistant in a temporary folder with fake Companion App
-      # devices, imports the blueprint and sends webhooks the way atvloadly
-      # does.
       - name: Test the blueprint
         run: '"$RUNNER_TEMP/ha/bin/python" tests/blueprint/ha_check.py'
 

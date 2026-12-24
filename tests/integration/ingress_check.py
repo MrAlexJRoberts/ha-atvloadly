@@ -1,26 +1,13 @@
 #!/usr/bin/env python3
 """Check the app's Ingress proxy the way Home Assistant's Supervisor uses it.
 
-Run from the Supervisor's address (172.30.32.2) against a running app:
+ingress_check.py --base http://172.30.32.10:18099 --ingress-path /api/hassio_ingress/CItoken
+ingress_check.py --base http://172.30.32.10:18099 --expect-denied
+ingress_check.py --base http://172.30.32.10:18099 --stress
+ingress_check.py --scan FILE --ingress-path /api/hassio_ingress/CItoken
 
-  ingress_check.py --base http://172.30.32.10:18099 --ingress-path /api/hassio_ingress/CItoken
-  ingress_check.py --base http://172.30.32.10:18099 --expect-denied      (from any other address)
-  ingress_check.py --scan FILE --ingress-path /api/hassio_ingress/CItoken  (offline: check one file)
-  ingress_check.py --base http://172.30.32.10:18099 --stress     (from 172.30.32.2: load and interruptions)
-
-The Supervisor strips the Ingress prefix and passes it in X-Ingress-Path, so
-requests go to plain paths. The check loads the HTML, every JS and CSS asset
-it references (following chunk references), and fails if any of them would
-make the browser request a URL outside the Ingress path, if an asset is not
-served with its own content type (an HTML fallback page for a missing .js
-file would otherwise pass), or if there are more assets than it will follow.
-It also checks the API, the /mcp block and a WebSocket upgrade through the
-proxy, that double-encoded paths are refused, and that malformed and
-oversized requests are turned away by the proxy while the app keeps serving.
-From any other address (--expect-denied), every request, a WebSocket upgrade
-and one claiming the Supervisor's address in its headers are all refused.
-
-Only the Python standard library is used, so it runs inside the app image.
+Run it from 172.30.32.2, except --expect-denied (any other address) and --scan
+(offline). Only the standard library, as it runs inside the app image.
 """
 import argparse
 import base64
@@ -37,16 +24,12 @@ ROOT_ABSOLUTE = re.compile(r'(["\'`(])(/' + APP_DIRS + r'/[^"\'`)\s]{0,80})')
 LOCATION_HOST = re.compile(r'location\.host')
 PRELOAD_BASE = re.compile(r'[A-Za-z_$][\w$]*="/",[A-Za-z_$][\w$]*=function')
 ROOT_LINK = re.compile(r'href(?::|=)"/"')
-# atvloadly v0.9.3+ (bitxeno/atvloadly#336) keeps "/api/..." in its axios calls,
-# e.g. l({url:"/api/version"}), and creates the client with baseURL "./", so
-# axios requests "./api/version", relative to the page. Like upstream's own
-# relative-URL test, accept exactly that: an /api/ URL given as an axios url:
-# in a file that also sets the relative base.
+# atvloadly resolves axios's "/api/..." against baseURL "./", so that form is
+# relative to the page, but only in a file that sets the base.
 RELATIVE_API_BASE = re.compile(r'baseURL:\s*["\']\./["\']')
 AXIOS_URL_KEY = re.compile(r'\burl:\s*$')
 ASSET_REF = re.compile(r'(?:^|[^\w/.-])((?:\./|/)?(?:[\w.-]+/)*assets/[\w.-]+\.(?:js|css))')
-# The upstream build has well under 100 assets. Reaching this limit fails the
-# check rather than passing with assets left unchecked.
+# Well above what upstream has. Reaching it fails, so none go unchecked.
 MAX_ASSETS = 1000
 ASSET_TYPES = {
     '.js': ('application/javascript', 'text/javascript'),
@@ -55,7 +38,6 @@ ASSET_TYPES = {
 
 
 def content_type_problem(path, ctype):
-    """Why ctype is wrong for the asset at path, or None."""
     want = ASSET_TYPES.get(os.path.splitext(path)[1])
     mime = ctype.split(';', 1)[0].strip().lower()
     if want and mime not in want:
@@ -64,7 +46,6 @@ def content_type_problem(path, ctype):
 
 
 def find_problems(text, ingress_path, name):
-    """Return descriptions of URLs in text that would escape the Ingress path."""
     problems = []
     prefix = ingress_path.rstrip('/') + '/'
 
@@ -75,8 +56,7 @@ def find_problems(text, ingress_path, name):
     for m in ROOT_ABSOLUTE.finditer(text):
         axios_url = relative_api and AXIOS_URL_KEY.search(text, max(0, m.start() - 16), m.start())
         if m.group(2).startswith(prefix):
-            # A proxy rewrite added the Ingress path, but the client still
-            # resolves the URL against "./", so the path would appear twice.
+            # The client still resolves it against "./", so the path would double.
             if axios_url:
                 problems.append(f'{name}: axios URL {m.group(2)!r} already carries the Ingress path; '
                                 f'with baseURL "./" it is requested with the path doubled: …{context(m.start())}…')
@@ -138,7 +118,7 @@ def websocket_status(client, path):
 
 
 def raw_status(client, data, timeout=15):
-    """The status of one raw request, or 0 if the connection closed without one."""
+    """0 if the connection closed without one."""
     with socket.create_connection((client.host, client.port), timeout=timeout) as s:
         s.sendall(data)
         reply = b''
@@ -152,7 +132,6 @@ def raw_status(client, data, timeout=15):
 
 
 def malformed_requests(client):
-    """Requests the proxy must turn away itself; the API must still answer after."""
     failures = []
     head = f'Host: {client.host}\r\nX-Ingress-Path: {client.ingress_path}\r\n'
     cases = (
@@ -177,8 +156,6 @@ def malformed_requests(client):
 
 
 def stress(client, idle=200):
-    """Idle connections held open, then an upload cut off part-way: the API
-    must keep answering through both."""
     failures = []
     held = []
     try:
@@ -262,8 +239,6 @@ def check_app(client, skip_api=False, skip_ws=False):
         status, _, _ = client.request(path, method='POST', headers={'Content-Type': 'application/json'})
         if status != 404:
             failures.append(f'POST {path} returned {status}, want 404')
-    # Double encoding: Nginx would match these as other paths and pass them on
-    # as they are, for atvloadly to decode again.
     for path in ('/%256dcp', '/m%2563p', '/%25%36%64cp', '/api%252f..%252fmcp', '/assets/%2525'):
         status, _, _ = client.request(path, method='POST', headers={'Content-Type': 'application/json'})
         if status != 400:
@@ -308,7 +283,7 @@ def main():
         status, _, _ = client.request('/')
         if status != 403:
             failures.append(f'request from a non-Supervisor address returned {status}, want 403')
-        # The allow list is by connecting address: headers can't claim another.
+        # The allow list is by address, so headers can't claim another.
         status, _, _ = client.request('/api/version', headers={
             'X-Forwarded-For': '172.30.32.2', 'X-Real-IP': '172.30.32.2', 'Forwarded': 'for=172.30.32.2'})
         if status != 403:

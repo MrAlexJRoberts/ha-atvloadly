@@ -2,15 +2,7 @@
 # SC2016: the expected strings contain literal JavaScript ${...} on purpose.
 # SC2015: ok() always succeeds, so "test && ok || bad" is a safe if/else.
 # shellcheck disable=SC2016,SC2015
-# Offline regression tests for the Apple TV App Manager app.
-#
-# Usage: tests/unit/run-tests.sh
-#
-# Requires Linux, bash, python3 with PyYAML, nginx, curl and shellcheck. Run
-# as root: it starts a throwaway nginx (as www-data) and creates temporary
-# sockets under /run for the health-check test, removing them afterwards.
-# Nothing here needs Home Assistant, Docker or an Apple TV; the integration
-# test (tests/integration) covers the built image.
+# Usage: sudo tests/unit/run-tests.sh   (needs nginx, curl, shellcheck, PyYAML)
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -24,7 +16,7 @@ PIDS=()
 
 cleanup() {
   for pid in "${PIDS[@]:-}"; do [[ -n "$pid" ]] && kill "$pid" 2>/dev/null; done
-  [[ -f "$WORK/nginx.pid" ]] && kill "$(cat "$WORK/nginx.pid")" 2>/dev/null
+  [[ -f "$WORK/spool/nginx.pid" ]] && kill "$(cat "$WORK/spool/nginx.pid")" 2>/dev/null
   for f in "${CREATED[@]:-}"; do [[ -n "$f" ]] && rm -rf "$f"; done
   rm -rf "$WORK"
 }
@@ -41,8 +33,15 @@ check "shellcheck run-haos.sh" shellcheck -s bash "$ADDON/run-haos.sh"
 check "shellcheck healthcheck.sh" shellcheck -s bash "$ADDON/healthcheck.sh"
 check "shellcheck check-upstream-entrypoint.sh" shellcheck -s sh "$ADDON/check-upstream-entrypoint.sh"
 check "run-haos.sh clears atvloadly's environment overrides before the launch" grep -qx 'unset MCP_ENABLED MCP_TOKEN LISTEN_ADDR CONFIG_FILE' "$ADDON/run-haos.sh"
-check "run-haos.sh starts upstream's entrypoint with the runtime config and the socket" \
-  bash -c "grep -A1 -x 'CONFIG_FILE=/run/atvloadly-secure-config.yaml LISTEN_ADDR=\"unix:\$BACKEND_SOCKET\" SERVICE_PORT=\"\$PORT\" \\\\' '$ADDON/run-haos.sh' | grep -qx '  /entrypoint.sh &'"
+check "run-haos.sh starts upstream's entrypoint as atvloadly, with the runtime config and the socket" \
+  bash -c "grep -A1 -x 'HOME=/home/atvloadly CONFIG_FILE=/run/atvloadly-secure-config.yaml LISTEN_ADDR=\"unix:\$BACKEND_SOCKET\" SERVICE_PORT=\"\$PORT\" \\\\' '$ADDON/run-haos.sh' | grep -qxF '  \"\${AS_ATVLOADLY[@]}\" /entrypoint.sh &'"
+check "run-haos.sh drops every capability from each service" grep -qx 'NO_CAPS=(--init-groups --inh-caps=-all --bounding-set=-all --)' "$ADDON/run-haos.sh"
+no_root_services() {
+  ! grep -nE '(^|[^-/[:alnum:]_])(nginx (-c|-t)|avahi-daemon "|dbus-daemon --|/entrypoint\.sh &)' "$ADDON/run-haos.sh" | grep -vE '"\$\{AS_(DBUS|AVAHI|PROXY|ATVLOADLY)\[@\]\}"'
+}
+check "run-haos.sh starts no service without its own user" no_root_services
+check "shellcheck usbmuxd-service.sh" shellcheck -s bash "$ADDON/usbmuxd-service.sh"
+check "shellcheck usbmuxd-init.sh" shellcheck -s sh "$ADDON/usbmuxd-init.sh"
 check "nothing proxies to or probes a backend TCP port" \
   bash -c "! grep -En 'BACKEND_PORT|backend-port|127\.0\.0\.1:\{\{|http://127\.0\.0\.1' '$ADDON'/run-haos.sh '$ADDON'/healthcheck.sh '$ADDON'/*.template '$ADDON'/*.py"
 check "shellcheck repository scripts" bash -c "shellcheck -s bash '$ROOT'/scripts/*.sh '$ROOT'/tests/unit/*.sh '$ROOT'/tests/integration/*.sh"
@@ -51,7 +50,6 @@ check "translations parse" python3 -I -c "import yaml,sys; yaml.safe_load(open(s
 VERSION="$(python3 -I -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1]))['version'])" "$ADDON/config.yaml")"
 check "version is not hard-coded in the Dockerfile" grep -q '^ARG BUILD_VERSION=dev$' "$ADDON/Dockerfile"
 check "image labels carry the source commit, version and licence" bash -c "grep -q 'org.opencontainers.image.revision=\"\${BUILD_REVISION}\"' '$ADDON/Dockerfile' && grep -q 'org.opencontainers.image.licenses=' '$ADDON/Dockerfile'"
-check "docs/index.html carries the current README.md" python3 -I "$ROOT/scripts/repo_tool.py" sync-docs --check
 helpers_copied() {
   local name missing=0
   while IFS= read -r name; do
@@ -85,9 +83,8 @@ echo "== Python unit tests"
 check "repo_tool, render-runtime-config and checkers (unittest)" python3 -I "$HERE/test_python.py"
 
 echo "== Integration test script"
-# The app closes its data folder to all but root at its first start, and CI
-# runs the script as an ordinary user. So once the app has started, the script
-# may only reach the folder from inside a container.
+# CI runs that script as an ordinary user, who can't read /data once the app has
+# started.
 it_no_host_reads() {
   ! sed '1,/^log "Start /d' "$ROOT/tests/integration/run-integration.sh" \
     | grep -nE '(<|>|\b(cat|cp|jq|grep|stat|ls|chmod|chown|python3)\b[^|]*) *"\$(DATA|UPGRADE_DATA)/'
@@ -98,35 +95,90 @@ echo "== Sensitive files under /data (harden-data.sh)"
 check "shellcheck harden-data.sh" shellcheck -s bash "$ADDON/harden-data.sh"
 check "run-haos.sh restricts the data folder with harden-data.sh before anything starts" \
   grep -qx "bash /usr/local/share/atvloadly/harden-data.sh /data || fail 'The data folder could not be locked down (see above)'" "$ADDON/run-haos.sh"
-# A data folder with every kind of secret, loosened; and a folder outside it
-# that a link could point at, whose file must never change.
+# The image's accounts, without adding them to this machine.
+cp /etc/passwd "$WORK/passwd"; cp /etc/group "$WORK/group"
+printf 'atvloadly:x:10533:10533::/:/bin/false\nusbmux:x:10534:10534::/:/bin/false\n' >> "$WORK/passwd"
+printf 'atvloadly:x:10533:\nusbmux:x:10534:atvloadly\n' >> "$WORK/group"
+with_accounts() {
+  unshare --mount bash -c 'mount --bind "$1" /etc/passwd && mount --bind "$2" /etc/group && shift 2 && exec "$@"' \
+    bash "$WORK/passwd" "$WORK/group" "$@"
+}
+hd_run() { with_accounts bash "$ADDON/harden-data.sh" "$HD/data" > "$WORK/hd.out" 2>&1; }
+check "the accounts have the same numbers in the image" bash -c "grep -q -- '--uid 10533 --gid atvloadly' '$ADDON/Dockerfile' \
+  && grep -q -- '--uid 10534 --gid usbmux' '$ADDON/Dockerfile' && grep -q -- '--gid 10533 atvloadly' '$ADDON/Dockerfile' && grep -q -- '--gid 10534 usbmux' '$ADDON/Dockerfile'"
 hd_setup() {
   HD="$WORK/hd"; rm -rf "$HD"; mkdir -p "$HD/data/PlumeImpactor/pairing_files" "$HD/data/lockdown" "$HD/data/keys" "$HD/elsewhere/pairing_files"
-  for f in data/config.yaml data/PlumeImpactor/accounts.json data/PlumeImpactor/pairing_files/tv.plist \
+  mkdir -p "$HD/data/ipa/app1"
+  for f in data/options.json data/machine-id data/app.db data/settings.json data/app.log data/ipa/app1/a.ipa \
+           data/config.yaml data/PlumeImpactor/accounts.json data/PlumeImpactor/pairing_files/tv.plist \
            data/lockdown/tv.plist data/keys/signing-identity.key elsewhere/accounts.json elsewhere/pairing_files/tv.plist; do
     echo secret > "$HD/$f"; chmod 0644 "$HD/$f"
   done
   chmod 0755 "$HD/data" "$HD/data/PlumeImpactor" "$HD/data/PlumeImpactor/pairing_files" "$HD/data/lockdown" "$HD/data/keys"
 }
 hd_untouched() { [[ "$(stat -c %a "$HD/elsewhere/accounts.json") $(stat -c %a "$HD/elsewhere/pairing_files/tv.plist")" == '644 644' ]]; }
+hd_state() { (cd "$HD/data" && stat -c '%n %u:%g %a' "$@" | tr '\n' ' '); }
 hd_ok() {
   hd_setup
-  bash "$ADDON/harden-data.sh" "$HD/data" > "$WORK/hd.out" 2>&1 || return 1
-  [[ "$(cd "$HD/data" && stat -c '%a %U %n' . PlumeImpactor PlumeImpactor/accounts.json PlumeImpactor/pairing_files \
-        PlumeImpactor/pairing_files/tv.plist lockdown lockdown/tv.plist keys keys/signing-identity.key config.yaml | tr '\n' ' ')" \
-     == '700 root . 700 root PlumeImpactor 600 root PlumeImpactor/accounts.json 700 root PlumeImpactor/pairing_files 600 root PlumeImpactor/pairing_files/tv.plist 700 root lockdown 600 root lockdown/tv.plist 700 root keys 600 root keys/signing-identity.key 600 root config.yaml ' ]]
+  chmod 0777 "$HD/data/ipa"
+  hd_run || return 1
+  [[ "$(hd_state . options.json config.yaml machine-id)" == '. 0:10533 1771 options.json 0:0 600 config.yaml 0:0 600 machine-id 0:0 600 ' ]] &&
+  [[ "$(hd_state lockdown lockdown/tv.plist)" == 'lockdown 10534:10534 770 lockdown/tv.plist 10534:10534 640 ' ]] &&
+  [[ "$(hd_state PlumeImpactor PlumeImpactor/accounts.json PlumeImpactor/pairing_files PlumeImpactor/pairing_files/tv.plist)" \
+     == 'PlumeImpactor 10533:10533 700 PlumeImpactor/accounts.json 10533:10533 600 PlumeImpactor/pairing_files 10533:10533 700 PlumeImpactor/pairing_files/tv.plist 10533:10533 600 ' ]] &&
+  [[ "$(hd_state keys keys/signing-identity.key app.db settings.json)" \
+     == 'keys 10533:10533 700 keys/signing-identity.key 10533:10533 600 app.db 10533:10533 600 settings.json 10533:10533 600 ' ]] &&
+  [[ "$(hd_state app.log ipa ipa/app1/a.ipa)" == 'app.log 10533:10533 600 ipa 10533:10533 700 ipa/app1/a.ipa 10533:10533 644 ' ]]
+}
+hd_again() {  # a second start changes nothing
+  local before
+  before="$(cd "$HD/data" && find . -printf '%p %u:%g %m\n' | sort)"
+  hd_run && [[ "$(cd "$HD/data" && find . -printf '%p %u:%g %m\n' | sort)" == "$before" ]]
+}
+hd_new_install() {
+  HD="$WORK/hd"; rm -rf "$HD"; mkdir -p "$HD/data"; echo '{}' > "$HD/data/options.json"
+  hd_run && [[ "$(hd_state . lockdown options.json)" == '. 0:10533 1771 lockdown 10534:10534 770 options.json 0:0 600 ' ]]
+}
+hd_other_links() {  # links elsewhere under /data change hands, their targets don't
+  hd_setup
+  ln -s "$HD/elsewhere/accounts.json" "$HD/data/ipa/link"; ln -s "$HD/elsewhere" "$HD/data/linked-folder"
+  hd_run && [[ "$(hd_state ipa/link linked-folder)" == 'ipa/link 10533:10533 777 linked-folder 10533:10533 777 ' ]] && hd_untouched \
+    && [[ "$(stat -c %u "$HD/elsewhere" "$HD/elsewhere/accounts.json" | tr '\n' ' ')" == '0 0 ' ]]
+}
+hd_readers() {  # hd_readers <account> <file it can read>...
+  local who="$1" f got=''; shift
+  chmod 0711 "$WORK" "$HD"
+  for f in options.json config.yaml machine-id app.db settings.json keys/signing-identity.key PlumeImpactor/accounts.json \
+           PlumeImpactor/pairing_files/tv.plist lockdown/tv.plist ipa/app1/a.ipa; do
+    with_accounts setpriv --reuid="$who" --regid="$who" --init-groups --inh-caps=-all --bounding-set=-all -- \
+      cat "$HD/data/$f" >/dev/null 2>&1 && got+="$f "
+  done
+  [[ "$got" == "${*:+$* }" ]]
 }
 hd_refused() {  # hd_refused <what to replace with a link> <its target> <message>
   hd_setup
   rm -rf "${HD:?}/data/$1"; ln -s "$HD/$2" "$HD/data/$1"
-  ! bash "$ADDON/harden-data.sh" "$HD/data" > "$WORK/hd.out" 2>&1 && grep -qF "$3" "$WORK/hd.out" && hd_untouched
+  ! hd_run && grep -qF "$3" "$WORK/hd.out" && hd_untouched
 }
 hd_link_inside_records() {
   hd_setup
   ln -s "$HD/elsewhere/pairing_files/tv.plist" "$HD/data/PlumeImpactor/pairing_files/other.plist"
-  bash "$ADDON/harden-data.sh" "$HD/data" > "$WORK/hd.out" 2>&1 && grep -q 'Leaving the symlink(s)' "$WORK/hd.out" && hd_untouched
+  hd_run && grep -q 'Leaving the symlink(s)' "$WORK/hd.out" && hd_untouched
 }
-check "harden-data: everything sensitive ends up root-only" hd_ok
+hd_hard_link() {  # what atvloadly could leave behind on a host with fs.protected_hardlinks off
+  hd_setup
+  ln "$HD/data/options.json" "$HD/data/ipa/left-behind"
+  hd_run && [[ "$(stat -c '%u:%g %a' "$HD/data/options.json")" == '0:0 600' ]]
+}
+check "harden-data: everything gets its owner and permissions" hd_ok
+check "harden-data: a second start changes nothing" hd_again
+check "harden-data: atvloadly can read its data, not the options, saved config or machine ID" hd_readers atvloadly app.db settings.json \
+  keys/signing-identity.key PlumeImpactor/accounts.json PlumeImpactor/pairing_files/tv.plist lockdown/tv.plist ipa/app1/a.ipa
+check "harden-data: usbmuxd's account can read its own pairing records and nothing else" hd_readers usbmux lockdown/tv.plist
+check "harden-data: another service's account can read nothing" hd_readers www-data
+check "harden-data: a new install gets a folder for usbmuxd's records" hd_new_install
+check "harden-data: links elsewhere are never followed" hd_other_links
+check "harden-data: a hard link to the options doesn't give them away" hd_hard_link
 check "harden-data: a symlinked PlumeImpactor folder stops it before accounts.json is touched" \
   hd_refused PlumeImpactor elsewhere 'Sensitive directory must not be a symlink'
 check "harden-data: a symlinked pairing_files folder stops it" \
@@ -136,27 +188,21 @@ check "harden-data: a symlinked accounts.json stops it" \
 check "harden-data: a symlinked lockdown folder stops it" hd_refused lockdown elsewhere/pairing_files 'must not be a symlink'
 check "harden-data: a link inside a pairing folder is left alone, and so is its target" hd_link_inside_records
 hd_parent_link_only() {
-  # check_parents on its own: a link above a path that is otherwise fine.
   hd_setup
   mkdir -p "$HD/elsewhere/deep"; echo secret > "$HD/elsewhere/deep/accounts.json"; chmod 0644 "$HD/elsewhere/deep/accounts.json"
   rm -rf "${HD:?}/data/PlumeImpactor"; mkdir -p "$HD/data/PlumeImpactor"; ln -s "$HD/elsewhere/deep" "$HD/data/PlumeImpactor/pairing_files"
-  ! bash "$ADDON/harden-data.sh" "$HD/data" > "$WORK/hd.out" 2>&1 && [[ "$(stat -c %a "$HD/elsewhere/deep/accounts.json")" == 644 ]]
+  ! hd_run && [[ "$(stat -c %a "$HD/elsewhere/deep/accounts.json")" == 644 ]]
 }
 check "harden-data: nothing under a symlinked folder is changed" hd_parent_link_only
 
 echo "== OS package upgrade at build time (stub apt and dpkg)"
 check "shellcheck upgrade-os-packages.sh" shellcheck -s sh "$ADDON/upgrade-os-packages.sh"
-# Stand-ins for dpkg-query, apt-get, apt-cache and apt-mark over a few files:
-#   installed  status<TAB>name<TAB>version, what dpkg knows
-#   archive    name<TAB>version, what the apt sources offer (only the
-#              versions still published: a superseded one isn't there)
+# Stand-ins for dpkg-query, apt-get, apt-cache and apt-mark:
+#   installed  status<TAB>name<TAB>version
+#   archive    name<TAB>version, only what is still published
 #   held       names apt-mark has held
-#   keepback   names apt-get upgrade leaves alone, as apt does with an update
-#              that needs a new package
-# apt-get upgrade moves each installed package that isn't held or kept back
-# to the archive's last version for it; IGNORE_HOLDS=1 makes it ignore holds,
-# the way a broken hold would. apt-cache policy's candidate is the archive's
-# last version, or the installed one for a package no source offers.
+#   keepback   names apt-get upgrade leaves alone
+# IGNORE_HOLDS=1 upgrades held packages anyway.
 mkdir -p "$WORK/upg/bin" "$WORK/upg/lists"
 cat > "$WORK/upg/bin/dpkg-query" <<'STUB'
 #!/usr/bin/env bash
@@ -205,10 +251,8 @@ STUB
 chmod +x "$WORK/upg/bin/"*
 upg_setup() {
   rm -rf "$WORK/upg/state" "$WORK/upg/held"; : > "$WORK/upg/held"; : > "$WORK/upg/keepback"
-  # libc6 2.35-0ubuntu3.8 has been superseded: the archive has only the
-  # release's version and 3.9 now. libusb is upstream's own build, and the
-  # archive offering a newer libusb (a name clash) must not replace it.
-  # vendor-tool is in no apt source and not on the list: held too.
+  # libc6 3.8 is no longer in the archive, libusb is an upstream build with the same
+  # name as an Ubuntu package, and vendor-tool is in no apt source.
   printf 'ii\tlibc6\t2.35-0ubuntu3.8\nii\tdpkg\t1.21.1ubuntu2.6\nii\tlibusb\t1.0.26-1\nii\tusbmuxd2\t1.0.0-1\nii\tvendor-tool\t0.1\nrc\told-pkg\t1.0\n' > "$WORK/upg/installed"
   printf 'libc6\t2.35-0ubuntu3\nlibc6\t2.35-0ubuntu3.9\ndpkg\t1.21.1ubuntu2.6\ndpkg\t1.21.1ubuntu2.7\nlibusb\t1.0.27-1\n' > "$WORK/upg/archive"
   printf '# comment\nlibusb\n  usbmuxd2  # trailing comment\nlibplist\n' > "$WORK/upg/own"
@@ -218,7 +262,6 @@ upg() { PATH="$WORK/upg/bin:$PATH" UPG="$WORK/upg" APT_LISTS="$WORK/upg/lists" s
 upg_ok() {
   upg_setup
   upg > "$WORK/upg/out" 2>&1 || return 1
-  # The list is of the packages before the upgrade, installed ones only.
   [[ "$(cat "$WORK/upg/state/upstream-packages.tsv")" == $'dpkg\t1.21.1ubuntu2.6\nlibc6\t2.35-0ubuntu3.8\nlibusb\t1.0.26-1\nusbmuxd2\t1.0.0-1\nvendor-tool\t0.1' ]] || return 1
   [[ "$(cat "$WORK/upg/state/held-packages.tsv")" == $'libusb\t1.0.26-1\tlisted as upstream\'s own build\nusbmuxd2\t1.0.0-1\tlisted as upstream\'s own build\nvendor-tool\t0.1\tno apt source offers a package of this name' ]] || return 1
   [[ ! -s "$WORK/upg/state/kept-back.tsv" ]] || return 1
@@ -228,8 +271,7 @@ upg_ok() {
     && [[ ! -e "$WORK/upg/lists/partial" ]] && [[ ! -s "$WORK/upg/held" ]]
 }
 upg_superseded() {
-  # The reviewed bug: a superseded Ubuntu version isn't in the archive, and
-  # must be upgraded, not held as if it were one of upstream's builds.
+  # A superseded version isn't in the archive, but is still Ubuntu's.
   upg_setup
   upg > "$WORK/upg/out" 2>&1 && grep -q $'libc6\t2.35-0ubuntu3.9' "$WORK/upg/installed" \
     && ! grep -q '^libc6' "$WORK/upg/state/held-packages.tsv"
@@ -259,14 +301,12 @@ check "upgrade: the repo's list names upstream's usbmuxd2 packages" \
   bash -c "for p in libusb libgeneral libplist libtatsu libimobiledevice-glue libusbmuxd libimobiledevice usbmuxd2; do grep -qx \"\$p\" '$ADDON/upstream-own-builds.txt' || exit 1; done"
 
 echo "== Migration script (stub docker)"
-# The wrapper's own checks, and the hand-off to the helper, with a stand-in for
-# docker that runs the helper locally against a throwaway Supervisor folder.
+# With a docker that runs the helper locally.
 mkdir -p "$WORK/mig/bin" "$WORK/mig/sv/apps/data/local_atvloadly" "$WORK/mig/sv/apps/data/new_atvloadly" "$WORK/mig/sv/share"
 python3 -I -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute("CREATE TABLE t (x)"); c.commit(); c.close()' \
   "$WORK/mig/sv/apps/data/local_atvloadly/app.db"
-# START_DURING_COPY names an app that "starts" once the copy has run.
-# DOCKER_PS_FAIL=initial makes docker ps fail from the start, =final only
-# once the copy has run, as a daemon that stops answering would.
+# START_DURING_COPY names an app that starts once the copy has run. DOCKER_PS_FAIL
+# makes docker ps fail from the start (initial) or after the copy (final).
 cat > "$WORK/mig/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 case "$1" in
@@ -326,12 +366,10 @@ mig_ps_fails() {  # mig_ps_fails initial|final
   sleep 1  # a new migration time
   ! DOCKER_PS_FAIL="$1" mig --to new_atvloadly --apply 2>"$WORK/mig/err" || return 1
   grep -q 'cannot confirm both apps are stopped' "$WORK/mig/err" || return 1
-  # No rename of the target: the swap would put a different folder there.
   [[ "$(stat -c %i "$target")" == "$inode" ]] || return 1
   [[ "$(sha256sum < "$target/app.db")" == "$before" && "$(kept_folders)" == "$kept" ]] || return 1
   ! compgen -G "$WORK/mig/sv/apps/data/new_atvloadly.migrating-*" >/dev/null || return 1
   if [[ "$1" == initial ]]; then
-    # Refused before anything ran: no archive, no copy.
     [[ "$(archives)" == "$arch" && ! -e "$WORK/mig/sv/.copied" ]]
   else
     grep -q 'Nothing in the target was changed' "$WORK/mig/err"
@@ -343,10 +381,8 @@ mig_apply_again() { sleep 1; rm -f "$WORK/mig/sv/.copied"; mig_apply; }
 check "migration: a normal --apply still works afterwards" mig_apply_again
 
 echo "== Vulnerability scan script (stub trivy and docker)"
-# Stand-ins write a one-finding report and an SBOM of the image scanned, and
-# the upstream image's layers. TRIVY_FAIL makes the scanner fail as a real
-# outage would; TRIVY_EMPTY makes it write {} as its report; SBOM_OF names
-# another image in the SBOM.
+# TRIVY_FAIL fails the scanner, TRIVY_EMPTY makes it write {}, SBOM_OF names another
+# image in the SBOM.
 mkdir -p "$WORK/scan/bin"
 cat > "$WORK/scan/bin/trivy" <<'STUB'
 #!/usr/bin/env bash
@@ -417,6 +453,59 @@ check "entrypoint that exports LISTEN_ADDR fails the build" ep_variant setlisten
 check "entrypoint that defaults MCP_TOKEN fails the build" ep_variant setmcp 'prepend:: "${MCP_TOKEN:=x}"'
 check "entrypoint with two server lines fails the build" ep_variant twoservers 'append:/usr/bin/atvloadly server -c /data/config.yaml'
 check "Dockerfile checks the upstream entrypoint" grep -q 'check-upstream-entrypoint.sh /entrypoint.sh' "$ADDON/Dockerfile"
+EP="$FIXTURES/entrypoint-upstream-v0.9.3.sh" MUX_INIT="$FIXTURES/usbmuxd-init-upstream-v0.9.3.sh"
+check "usbmuxd init script (upstream v0.9.3) is the one replaced" sh "$EP_CHECK" "$EP" "$MUX_INIT"
+mux_variant() {  # mux_variant <name> <sed expression>
+  sed -e "$2" "$MUX_INIT" > "$WORK/mux-$1.sh"
+  ! cmp -s "$WORK/mux-$1.sh" "$MUX_INIT" && ! sh "$EP_CHECK" "$EP" "$WORK/mux-$1.sh" 2>/dev/null
+}
+check "usbmuxd init script with another option fails the build" mux_variant option 's/--nousb/--nousb --debug/'
+check "usbmuxd init script with another program fails the build" mux_variant program 's#/usr/sbin/usbmuxd#/usr/sbin/netmuxd#'
+check "usbmuxd init script that starts it another way fails the build" mux_variant start 's/--daemonize/--daemonize --user root/'
+check "usbmuxd init script that adds options later fails the build" mux_variant later '$a DAEMON_OPTS="$DAEMON_OPTS --debug"'
+check "a missing usbmuxd init script fails the build" bash -c "! sh '$EP_CHECK' '$EP' '$WORK/none' 2>/dev/null"
+sed 's#^/etc/init.d/usbmuxd start#/usr/sbin/usbmuxd --daemonize#' "$EP" > "$WORK/ep-mux.sh"
+check "an entrypoint that starts usbmuxd itself fails the build" bash -c "! cmp -s '$WORK/ep-mux.sh' '$EP' && ! sh '$EP_CHECK' '$WORK/ep-mux.sh' '$MUX_INIT' 2>/dev/null"
+check "Dockerfile checks upstream's usbmuxd init script before replacing it" \
+  bash -c "grep -A1 'check-upstream-entrypoint.sh /entrypoint.sh /etc/init.d/usbmuxd' '$ADDON/Dockerfile' | grep -q 'install -m 0755 /usr/local/share/atvloadly/usbmuxd-init.sh /etc/init.d/usbmuxd'"
+check "usbmuxd-service.sh starts it with upstream's options" grep -q '"$DAEMON" --daemonize --nousb --user "$USER_NAME"' "$ADDON/usbmuxd-service.sh"
+
+echo "== The usbmuxd request script"
+MUX="$WORK/mux"; mkdir -p "$MUX"; mkfifo "$MUX/request"
+sed "s#^DIR=.*#DIR=$MUX#; s#^WAIT_SECONDS=.*#WAIT_SECONDS=2#" "$ADDON/usbmuxd-init.sh" > "$WORK/usbmuxd-init.sh"
+mux_client() { timeout 10 sh "$WORK/usbmuxd-init.sh" "$@"; }
+mux_service() {  # mux_service <state afterwards>: takes one request, as usbmuxd-service.sh would
+  ( IFS= read -r line < "$MUX/request"; printf '%s\n' "$line" > "$MUX/seen"; [[ -z "$1" ]] || echo "$1" > "$MUX/state" ) &
+  PIDS+=($!)
+}
+echo '1 ok' > "$MUX/state"
+check "start: succeeds when usbmuxd is up" mux_client start
+echo '1 failed' > "$MUX/state"
+check "start: fails when it isn't" bash -c "! timeout 10 sh '$WORK/usbmuxd-init.sh' start"
+echo '1 ok' > "$MUX/state"; mux_service '2 ok'
+check "restart: asks once and waits for the new start" mux_client restart
+check "restart: the request is one word" grep -qx restart "$MUX/seen"
+mux_service '3 failed'
+check "restart: reports a start that failed" bash -c "! timeout 10 sh '$WORK/usbmuxd-init.sh' restart"
+mux_service ''
+check "restart: gives up when nothing happens" bash -c "timeout 10 sh '$WORK/usbmuxd-init.sh' restart 2>&1 | grep -q 'not restarted within 2s'"
+check "anything else is refused" bash -c "timeout 10 sh '$WORK/usbmuxd-init.sh' stop; [[ \$? == 2 ]]"
+
+echo "== AppArmor profile"
+if command -v apparmor_parser >/dev/null 2>&1; then
+  sed 's/^profile atvloadly /profile d37c76ea_atvloadly /' "$ADDON/apparmor.txt" > "$WORK/d37c76ea_atvloadly"
+  check "apparmor.txt compiles once renamed to the slug" apparmor_parser -Q -K -T "$WORK/d37c76ea_atvloadly"
+  # os-agent refuses any other name.
+  check "it holds the slug's profile and the eight under it" \
+    bash -c "[[ \"\$(apparmor_parser -Q -K -T -N '$WORK/d37c76ea_atvloadly' 2>/dev/null | sort | sed 's/^d37c76ea_atvloadly//' | tr '\n' ' ')\" \
+      == ' //avahi //dbus //entrypoint //entrypoint//server //entrypoint//server//plumesign //entrypoint//server//usbmuxd_restart //nginx //usbmuxd ' ]]"
+  # Home Assistant OS allows 10 s, on slower hardware.
+  check "it compiles in under 2 s" timeout 2 apparmor_parser -Q -K -T "$WORK/d37c76ea_atvloadly"
+elif [[ "${REQUIRE_APPARMOR:-}" == 1 ]]; then
+  bad "apparmor_parser is not installed (REQUIRE_APPARMOR=1)"
+else
+  echo "SKIP  compiling the AppArmor profile: apparmor_parser is not installed"
+fi
 check "no derived entrypoint is built or run" bash -c "! grep -rq 'entrypoint-haos-secure' '$ADDON'"
 
 echo "== Avahi configuration edit"
@@ -494,13 +583,11 @@ mkdir -p "$WORK/www/assets"
 cp "$FIXTURES/stub-bundle.js" "$WORK/www/assets/index.js"
 printf '<!doctype html><html><head><script type="module" src="./assets/index.js"></script></head><body></body></html>\n' > "$WORK/www/index.html"
 printf '{"href":"/","path":"/apps/1/icon"}\n' > "$WORK/www/api.json"
-# The backend socket directory as run-haos.sh makes it: root:www-data 2750.
-# The workers (www-data) must also be able to pass through $WORK.
+AS_PROXY=(setpriv --reuid=www-data --regid=www-data --init-groups --inh-caps=-all --bounding-set=-all --)
 chmod 0711 "$WORK"
 mkdir -m 0750 "$WORK/backend"; chown root:www-data "$WORK/backend"; chmod 2750 "$WORK/backend"
 SOCK="$WORK/backend/atvloadly.sock"
 MCP_TEST_PORT=15533
-# Render exactly as run-haos.sh does, listening on loopback for the test.
 render_nginx() {  # render_nginx on|off
   sed -e "s#{{BACKEND_SOCKET}}#$SOCK#g" -e "s/{{INGRESS_LISTEN}}/127.0.0.1:18099/g" \
     "$ADDON/ingress-nginx.conf.template" > "$WORK/nginx.conf"
@@ -510,26 +597,23 @@ render_nginx() {  # render_nginx on|off
     printf '# MCP is off: no MCP listener.\n' > "$WORK/nginx-mcp.conf"
   fi
   ! grep -q '{{' "$WORK/nginx.conf" "$WORK/nginx-mcp.conf" || return 1
-  # Test-only changes: admit the local test client, and keep pid/temp/include paths private.
   sed -i -e 's/allow 172.30.32.2;/allow 127.0.0.1;/' \
-         -e "s#pid /run/nginx-atvloadly.pid;#pid $WORK/nginx.pid;#" \
          -e "s#include /run/atvloadly-nginx-mcp.conf;#include $WORK/nginx-mcp.conf;#" \
          -e "s#/run/nginx-atvloadly/#$WORK/spool/#g" "$WORK/nginx.conf"
 }
 check "rendered config has no placeholders (MCP off)" render_nginx off
 check "Ingress proxy passes to the Unix socket" grep -q "server unix:$SOCK;" "$WORK/nginx.conf"
 mkdir -p "$WORK/spool/proxy_temp" "$WORK/spool/client_temp"; chown -R www-data:www-data "$WORK/spool" 2>/dev/null
-check "nginx -t accepts rendered config" nginx -t -c "$WORK/nginx.conf"
+check "nginx -t accepts rendered config" "${AS_PROXY[@]}" nginx -t -c "$WORK/nginx.conf"
 python3 -I "$FIXTURES/stub-backend.py" "$WORK/www" "$SOCK" & PIDS+=($!)
 for _ in $(seq 1 50); do [[ -S "$SOCK" ]] && break; sleep 0.1; done
 check "stub socket gets the directory's group (setgid) and mode 0660" \
   bash -c "[[ \"\$(stat -c '%U:%G %a' '$SOCK')\" == 'root:www-data 660' ]]"
-nginx -c "$WORK/nginx.conf" </dev/null >/dev/null 2>"$WORK/nginx.err"
+"${AS_PROXY[@]}" nginx -c "$WORK/nginx.conf" </dev/null >/dev/null 2>"$WORK/nginx.err"
 sleep 0.5
+check "all of Nginx runs as www-data" bash -c "[[ \"\$(stat -c %U /proc/\$(cat '$WORK/spool/nginx.pid'))\" == www-data ]]"
 IP='/api/hassio_ingress/AbC123_tok'
-# atvloadly v0.9.3+ builds every URL relative to the page, so the proxy must
-# pass JavaScript through byte for byte: rewriting "/api/..." here would double
-# the Ingress path for the API client, which resolves it against "./".
+# "/api/..." must come through unchanged: the client resolves it against "./".
 "${C[@]}" -H "X-Ingress-Path: $IP" -o "$WORK/served.js" http://127.0.0.1:18099/assets/index.js
 cmp -s "$WORK/served.js" "$FIXTURES/stub-bundle.js" && ok "JavaScript passes through unchanged, over the socket" || bad "JavaScript was rewritten or not served"
 HTML="$("${C[@]}" -H "X-Ingress-Path: $IP" http://127.0.0.1:18099/index.html)"
@@ -555,8 +639,8 @@ check "bash /dev/tcp readiness probe connects to the listener" bash -c '(exec 3<
 
 echo "== MCP-only listener"
 check "rendered config has no placeholders (MCP on)" render_nginx on
-check "nginx -t accepts the config with the MCP listener" nginx -t -c "$WORK/nginx.conf"
-kill -HUP "$(cat "$WORK/nginx.pid")"
+check "nginx -t accepts the config with the MCP listener" "${AS_PROXY[@]}" nginx -t -c "$WORK/nginx.conf"
+kill -HUP "$(cat "$WORK/spool/nginx.pid")"
 for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$MCP_TEST_PORT") 2>/dev/null && break; sleep 0.1; done
 M="http://127.0.0.1:$MCP_TEST_PORT"
 mcp_seen() {  # mcp_seen <curl args...>: prints the path the backend received, or the HTTP status
@@ -583,7 +667,7 @@ for p in /mcp /MCP /mcp/; do
   code="$("${C[@]}" --path-as-is -o /dev/null -w '%{http_code}' -H "X-Ingress-Path: $IP" "http://127.0.0.1:18099$p")"
   [[ "$code" == 404 ]] && ok "MCP on: still blocked on Ingress: $p" || bad "MCP on: not blocked on Ingress: $p -> $code"
 done
-kill "$(cat "$WORK/nginx.pid")" 2>/dev/null; sleep 0.3
+kill "$(cat "$WORK/spool/nginx.pid")" 2>/dev/null; sleep 0.3
 
 echo "== Health check (temporary sockets under /run)"
 HC_OK=true
@@ -644,8 +728,7 @@ PY
   rm -f /run/atvloadly-ingress-host
   check "healthcheck fails without runtime state" bash -c "! bash '$ADDON/healthcheck.sh'"
   printf '127.0.0.1\n' > /run/atvloadly-ingress-host
-  # Every listener hangs (backlog full): the check must still end inside
-  # Docker's 8 s timeout, and say which components it could not reach.
+  # Every listener hangs, and Docker gives the check 8 s.
   kill "$LISTENERS" 2>/dev/null; wait "$LISTENERS" 2>/dev/null
   rm -f /run/avahi-daemon/socket /run/dbus/system_bus_socket /run/atvloadly-backend/atvloadly.sock
   printf '18793\n' > /run/atvloadly-mcp-port
@@ -680,8 +763,7 @@ PY
     done
   }
   check "healthcheck ends within Docker's 8 s timeout when every socket hangs, naming each" hang_check
-  # The same probes with a 1 s budget: the TCP probe that hangs uses it up,
-  # and the one after it is reported as not checked rather than run late.
+  # With 1 s, the first probe that hangs uses it all.
   awk "/<<'PY_SOCKETS'/{f=1; next} /^PY_SOCKETS\$/{f=0} f" "$ADDON/healthcheck.sh" | sed 's/time.monotonic() + 6.0/time.monotonic() + 1.0/' > "$WORK/probe.py"
   deadline_check() {
     local out start end

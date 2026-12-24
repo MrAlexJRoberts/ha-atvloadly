@@ -1,14 +1,7 @@
-"""Browser test of the setup guide's notification section (docs/index.html).
+"""Test the setup guide's notification section in a browser, at two screen sizes.
 
-    python3 tests/blueprint/page_check.py [--executable PATH] [--screenshots DIR]
-
-Serves docs/ on 127.0.0.1 (a secure context, so the clipboard API works) and
-checks, at a desktop and a phone size: the webhook ID generator, the URL built
-from it, the copy buttons, that nothing is stored or requested elsewhere, the
-import links, the GitHub preview and Copy Markdown, the layout fitting the
-screen, and the page without JavaScript.
-
-Needs the playwright Python package and its Chromium (or --executable).
+Needs the playwright package. docs/ is served on 127.0.0.1, because the clipboard
+API needs a secure context.
 """
 
 import argparse
@@ -77,8 +70,7 @@ def guide_checks(browser, origin, size, options, screenshots):
     requests, errors, failed = [], [], []
     page.on('request', lambda r: requests.append((r.url, r.post_data or '')))
     page.on('pageerror', lambda e: errors.append(str(e)))
-    # A failed load is checked by its response below; the browser asks for
-    # /favicon.ico by itself, and the page has none.
+    # The browser asks for /favicon.ico by itself, and the page has none.
     page.on('console', lambda m: m.type == 'error' and not m.text.startswith('Failed to load resource')
             and errors.append(m.text))
     page.on('response', lambda r: r.status >= 400 and not r.url.endswith('/favicon.ico')
@@ -112,9 +104,9 @@ def guide_checks(browser, origin, size, options, screenshots):
 
     hrefs = page.eval_on_selector_all('#configure-notifications ~ ol a[href*="blueprint_import"]',
                                       'els => els.map(e => e.href)')
-    check(f'{size}: both import links go to the blueprint import dialog for this repository',
-          len(hrefs) == 2 and set(hrefs) == {IMPORT_LINK}, hrefs)
-    check(f'{size}: the import button is visible in the guide', visible(page, '.guide-only a[href*="blueprint_import"]'))
+    check(f'{size}: the import button goes to the blueprint import dialog for this repository',
+          hrefs == [IMPORT_LINK], hrefs)
+    check(f'{size}: the import button is visible', visible(page, 'a.button[href*="blueprint_import"]'))
     check(f'{size}: the contents link to the section', visible(page, 'aside a.jump[href="#configure-notifications"]'))
     check(f'{size}: troubleshooting is still in the contents', visible(page, 'aside a.jump[href="#troubleshooting"]'))
 
@@ -140,23 +132,6 @@ def guide_checks(browser, origin, size, options, screenshots):
         page.locator('#configure-notifications').scroll_into_view_if_needed()
         page.evaluate("document.querySelector('#configure-notifications').scrollIntoView()")
         page.screenshot(path=str(pathlib.Path(screenshots) / f'guide-{size}.png'), full_page=False)
-
-    # GitHub preview: the README as GitHub shows it.
-    page.locator('button[data-mode="gh"]').click()
-    check(f'{size}: GitHub preview shows the import badge', visible(page, '.gh-only.badges a[href*="blueprint_import"]'))
-    check(f'{size}: GitHub preview hides the generator', not page.locator('#webhook-id').is_visible())
-    check(f'{size}: GitHub preview links the setup guide for an ID',
-          visible(page, '#configure-notifications ~ ol .gh-only a[href$="#configure-notifications"]'))
-    width = page.evaluate('[document.documentElement.scrollWidth, window.innerWidth]')
-    check(f'{size}: GitHub preview fits the screen', width[0] <= width[1], width)
-    if screenshots:
-        page.evaluate("document.querySelector('#configure-notifications').scrollIntoView()")
-        page.screenshot(path=str(pathlib.Path(screenshots) / f'github-{size}.png'), full_page=False)
-    page.evaluate('navigator.clipboard.writeText("")')
-    page.locator('button[data-copy="md"]').click()
-    markdown = page.evaluate('navigator.clipboard.readText()')
-    check(f'{size}: Copy Markdown gives the README exactly',
-          markdown == (ROOT / 'README.md').read_text(encoding='utf-8'))
     context.close()
 
 

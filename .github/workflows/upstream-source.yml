@@ -1,12 +1,7 @@
 name: Upstream source
 
-# Reports the dependency vulnerabilities of the pinned upstream atvloadly
-# source (npm audit of the web frontend's lockfile, govulncheck of the Go
-# code), which the image scan cannot see. The findings are upstream's to fix
-# and never fail this job. Incomplete coverage (a scan that did not run or
-# gave unusable output) does fail it, so a pull request shows it. Publish
-# does not wait for it: the release notes then say the report is incomplete.
-# Called by CI and by Publish.
+# Upstream's findings never fail this, but an incomplete scan does. Publish doesn't
+# wait for it.
 
 on:
   workflow_call:

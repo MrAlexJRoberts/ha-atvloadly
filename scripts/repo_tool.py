@@ -1,62 +1,25 @@
 #!/usr/bin/env python3
-"""Maintenance tool for this Home Assistant app repository.
+"""Maintenance tool for this repository.
 
-  repo_tool.py current-upstream [--ref GIT_REF]
-      Print the pinned upstream image as "<tag> <digest>".
-  repo_tool.py bump-upstream --tag vX.Y.Z --digest sha256:<64 hex> [--date YYYY-MM-DD] [--notes-url URL]
-      Pin a new upstream release: update the Dockerfile FROM line, bump the
-      app version (patch) and add a changelog entry. Does nothing if the tag
-      and digest are already pinned.
-  repo_tool.py bump-version (patch|minor|major|X.Y.Z)
-      Set the app version in config.yaml.
-  repo_tool.py version
-      Print the app version.
-  repo_tool.py set-repository --owner OWNER --repo REPO
-      Point config.yaml, repository.yaml, README.md and the notifications
-      blueprint at a GitHub repository and its GHCR images, and print the app
-      slug Home Assistant will use.
-  repo_tool.py changelog-section VERSION
-      Print the changelog entry for VERSION (used for release notes).
-  repo_tool.py sync-docs [--check]
-      Copy README.md into the setup guide (docs/index.html), which carries it
-      for its "copy as Markdown" button. With --check, only fail if the copy
-      is out of date.
-  repo_tool.py package-local [OUTPUT-DIR]
-      Build a deterministic tarball of the app for /addons/local, without the
-      image: line so the Supervisor builds it on the device. Works anywhere
-      Python 3 does, including macOS. Prints the sha256 and the path.
-  repo_tool.py check-release
-      Fail if the app's runtime files (everything under atvloadly/ except its
-      documentation, changelog and images) changed since the latest vX.Y.Z tag
-      without a higher version, if the version is lower than that tag, or if
-      the changelog does not start with the version. Needs the git tags.
-  repo_tool.py image-state REF
-      Print the digest REF points at, or "missing" if the registry says it
-      does not exist. Any other failure (login, rate limit, network) exits 1,
-      so it is never mistaken for a missing tag.
-  repo_tool.py release-images --image IMAGE-WITH-{arch} --version X.Y.Z --scans DIR [--commit SHA]
-      Check that each architecture's scan summary, full report and SBOM in DIR
-      are complete and of the exact digest its version tag points at, and that
-      the image carries this version's label; print the release notes section
-      listing the digests and the commit each image says it was built from.
-  repo_tool.py upstream-branch --tag vX.Y.Z --digest sha256:<64 hex>
-  repo_tool.py upstream-plan --tag vX.Y.Z --digest sha256:<64 hex> [--branch-pin TAG@DIGEST] [--prs JSON]
-      The update branch for an upstream image, and what the daily upstream
-      check should do with it (create, open-pr, ensure-ci, skip or none),
-      as action=, branch= and message= lines.
-  repo_tool.py ci-plan --head SHA [--runs JSON]
-      Whether CI on an update branch's head commit needs starting (dispatch),
-      is running, passed (ok) or failed, as action= and message= lines.
-
-Edits are line-based so comments and formatting are kept. Every command
-validates its input and fails without writing anything if a file does not
-look as expected; each file is replaced atomically.
+repo_tool.py current-upstream [--ref GIT_REF]
+repo_tool.py bump-upstream --tag vX.Y.Z --digest sha256:<64 hex> [--date YYYY-MM-DD] [--notes-url URL]
+repo_tool.py bump-version (patch|minor|major|X.Y.Z)
+repo_tool.py version
+repo_tool.py set-repository --owner OWNER --repo REPO
+repo_tool.py changelog-section VERSION
+repo_tool.py package-local [OUTPUT-DIR]
+repo_tool.py check-release
+repo_tool.py expects-attestation VERSION
+repo_tool.py image-state REF
+repo_tool.py release-images --image IMAGE-WITH-{arch} --version X.Y.Z --scans DIR [--commit SHA]
+repo_tool.py upstream-branch --tag vX.Y.Z --digest sha256:<64 hex>
+repo_tool.py upstream-plan --tag vX.Y.Z --digest sha256:<64 hex> [--branch-pin TAG@DIGEST] [--prs JSON]
+repo_tool.py ci-plan --head SHA [--runs JSON]
 """
 import argparse
 import datetime
 import gzip
 import hashlib
-import html
 import io
 import os
 import pathlib
@@ -82,17 +45,14 @@ TAG_RE = re.compile(r'^v\d+\.\d+\.\d+$')
 DIGEST_RE = re.compile(r'^sha256:[0-9a-f]{64}$')
 VERSION_LINE_RE = re.compile(r'^version: "(\d+)\.(\d+)\.(\d+)"$', re.M)
 SLUG = 'atvloadly'
-# Shown to users straight from the repository, so they change without a release.
+# These change without a release.
 RELEASE_EXEMPT = {'DOCS.md', 'README.md', 'CHANGELOG.md', 'icon.png', 'logo.png', 'brand-source.png'}
-DOCS_MARKDOWN_RE = re.compile(r'(<textarea id="markdown"[^>]*>)(.*?)(</textarea>)', re.S)
 PACKAGE_MTIME = 1767225600  # 2026-01-01T00:00:00Z, so packages are reproducible
 RELEASE_TAG_RE = re.compile(r'^v(\d+)\.(\d+)\.(\d+)$')
 CHANGELOG_TOP_RE = re.compile(r'^## (\d+)\.(\d+)\.(\d+) ', re.M)
 
-# How `docker buildx imagetools inspect` reports a tag or repository that does
-# not exist. Anything else that fails (authentication, rate limits, network)
-# is an error, never "missing": a version tag must not be taken for absent and
-# then overwritten.
+# Any other failure (login, rate limit, network) must not pass for a missing tag,
+# which would then be overwritten.
 IMAGE_NOT_FOUND_RE = re.compile(r'\bnot found\b|manifest unknown|MANIFEST_UNKNOWN|name unknown|NAME_UNKNOWN', re.I)
 IMAGE_DIGEST_RE = re.compile(r'^Digest:\s+(sha256:[0-9a-f]{64})\s*$', re.M)
 ARCHES = ('amd64', 'aarch64')
@@ -107,7 +67,7 @@ def read(path):
 
 
 def write(path, text):
-    """Replace path with text atomically, keeping its mode."""
+    """Atomically, keeping its mode."""
     path = pathlib.Path(path)
     mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.')
@@ -123,8 +83,7 @@ def write(path, text):
 
 
 def current_upstream(root=ROOT, ref=None):
-    """The pinned upstream (tag, digest), from the Dockerfile in the working
-    tree or, given a git ref, as of that ref."""
+    """From the working tree or, given a git ref, as of that ref."""
     if ref:
         text = git(root, 'show', f'{ref}:atvloadly/Dockerfile')
     else:
@@ -135,9 +94,7 @@ def current_upstream(root=ROOT, ref=None):
     return matches[0]
 
 
-# The first version whose images were built by build.yml and attested. Every
-# image of this version or later must have a build provenance attestation that
-# verifies; earlier ones were built before attestations existed and have none.
+# The first version whose images have a build provenance attestation.
 FIRST_ATTESTED = (0, 7, 1)
 
 
@@ -202,7 +159,6 @@ def bump_upstream(tag, digest, date=None, notes_url=None, root=ROOT):
     if not changelog.startswith('# Changelog\n\n'):
         raise ToolError('CHANGELOG.md must start with "# Changelog" and a blank line')
 
-    # Work out every file's new text before writing any of them.
     new = next_version(app_version(root), 'patch')
     version = '%d.%d.%d' % new
     config_path = root / 'atvloadly' / 'config.yaml'
@@ -210,12 +166,9 @@ def bump_upstream(tag, digest, date=None, notes_url=None, root=ROOT):
     date = date or datetime.date.today().isoformat()
     notes_url = notes_url or f'https://github.com/bitxeno/atvloadly/releases/tag/{tag}'
     entry = (
-        f'## {version} — {date}\n\n'
+        f'## {version} ({date})\n\n'
         f'- Upstream atvloadly {tag} ([release notes]({notes_url})), pinned by digest `{digest[:19]}…`. '
-        f'Previously {old_tag}.\n'
-        '- Proposed automatically by the upstream workflow. Before publishing, CI builds both architectures, '
-        'runs the app behind a simulated Supervisor and loads the web UI through the Ingress proxy. '
-        'Check Apple TV pairing and an install after updating.\n\n'
+        f'Previously {old_tag}.\n\n'
     )
     write(config_path, config)
     write(dockerfile, text)
@@ -224,17 +177,14 @@ def bump_upstream(tag, digest, date=None, notes_url=None, root=ROOT):
 
 
 def repo_slug_hash(url):
-    """Home Assistant's repository hash: sha1 of the lowercased URL, 8 hex chars."""
     return hashlib.sha1(url.lower().encode(), usedforsecurity=False).hexdigest()[:8]
 
 
 def blueprint_url(repository_url):
-    """The blueprint's GitHub page, which Home Assistant imports from."""
     return f'{repository_url}/blob/main/{BLUEPRINT}'
 
 
 def blueprint_import_link(repository_url):
-    """My Home Assistant link that opens the blueprint import dialog."""
     return ('https://my.home-assistant.io/redirect/blueprint_import/?'
             + urllib.parse.urlencode({'blueprint_url': blueprint_url(repository_url)}))
 
@@ -302,29 +252,11 @@ def set_repository(owner, repo, root=ROOT):
     write(readme_path, readme)
     if blueprint is not None:
         write(blueprint_path, blueprint)
-    if (root / 'docs' / 'index.html').exists():
-        sync_docs(root)
     return url, image, slug
 
 
-def sync_docs(root=ROOT, check=False):
-    """Copy README.md into docs/index.html. Returns True if it changed."""
-    page_path = root / 'docs' / 'index.html'
-    page = read(page_path)
-    m = DOCS_MARKDOWN_RE.search(page)
-    if not m:
-        raise ToolError(f'{page_path}: no <textarea id="markdown"> found')
-    copy = html.escape(read(root / 'README.md'), quote=False)
-    if m.group(2) == copy:
-        return False
-    if check:
-        raise ToolError('docs/index.html has an out-of-date copy of README.md; run: python3 scripts/repo_tool.py sync-docs')
-    write(page_path, page[:m.start(2)] + copy + page[m.end(2):])
-    return True
-
-
 def package_local(out_dir, root=ROOT):
-    """Write the /addons/local tarball. Returns (path, sha256)."""
+    """Returns (path, sha256)."""
     version = '%d.%d.%d' % app_version(root)
     app = root / 'atvloadly'
     config, n = re.subn(r'^image: .*\n', '', read(app / 'config.yaml'), flags=re.M)
@@ -341,7 +273,7 @@ def package_local(out_dir, root=ROOT):
         return info
 
     buf = io.BytesIO()
-    # No file name and a zero time in the gzip header, so the bytes only depend on the content.
+    # No file name or time, so the same files give the same bytes.
     with gzip.GzipFile(filename='', mode='wb', fileobj=buf, mtime=0, compresslevel=9) as gz:
         with tarfile.open(fileobj=gz, mode='w', format=tarfile.PAX_FORMAT) as tar:
             tar.addfile(entry('atvloadly', isdir=True))
@@ -382,12 +314,11 @@ def git(root, *args):
 
 
 def check_release(root=ROOT):
-    """Check the version against the latest release tag. Returns a summary."""
     version = app_version(root)
     shown = '%d.%d.%d' % version
     top = CHANGELOG_TOP_RE.search(read(root / 'atvloadly' / 'CHANGELOG.md'))
     if not top or tuple(int(x) for x in top.groups()) != version:
-        raise ToolError(f'CHANGELOG.md must start with a "## {shown} — <date>" entry')
+        raise ToolError(f'CHANGELOG.md must start with a "## {shown} (<date>)" entry')
     tags = [tuple(int(x) for x in m.groups())
             for m in map(RELEASE_TAG_RE.match, git(root, 'tag', '--list', 'v*').split()) if m]
     if not tags:
@@ -408,10 +339,7 @@ def check_release(root=ROOT):
 
 
 def image_state(ref, run=subprocess.run):
-    """The digest a registry reference points at, or None if it does not exist.
-
-    Raises ToolError for any other failure, so a registry or login problem is
-    never mistaken for a missing tag."""
+    """The digest a reference points at, or None if it does not exist."""
     proc = run(['docker', 'buildx', 'imagetools', 'inspect', ref], capture_output=True, text=True)
     if proc.returncode == 0:
         m = IMAGE_DIGEST_RE.search(proc.stdout)
@@ -425,7 +353,6 @@ def image_state(ref, run=subprocess.run):
 
 
 def image_labels(ref, run=subprocess.run):
-    """The labels of a single-platform image, from its config."""
     import json
     proc = run(['docker', 'buildx', 'imagetools', 'inspect', '--format', '{{json .Image}}', ref],
                capture_output=True, text=True)
@@ -441,14 +368,9 @@ def image_labels(ref, run=subprocess.run):
 
 
 def release_images(image_template, version, scan_dir, commit='', run=subprocess.run):
-    """Check the evidence a release attaches against what it publishes, and
+    """Check the scans are complete and of the digests the version tags point at, and
     return the release notes section listing the images.
-
-    For each architecture: the version tag must exist and carry this version's
-    label; the scan summary (scan-<arch>.json from trivy_report.py) must be
-    complete and of exactly the digest the tag points at; and the full report
-    (vulnerabilities-<arch>.json) and SBOM (sbom-<arch>.cdx.json) must be
-    there and name that digest too."""
+    """
     import json
     scan_dir = pathlib.Path(scan_dir)
 
@@ -493,24 +415,15 @@ def release_images(image_template, version, scan_dir, commit='', run=subprocess.
 
 
 def upstream_branch(tag, digest):
-    """The update branch for one upstream image: a new digest for the same
-    tag (upstream re-publishing it) gets a branch, and a pull request, of its own."""
+    """Named with the digest, so a tag upstream publishes again gets its own."""
     return f'upstream/atvloadly-{tag}-{digest[7:19]}'
 
 
 def plan_upstream_update(tag, digest, current_tag, current_digest, branch_pin, prs):
-    """What the daily upstream check should do, as (action, message).
-
-    branch_pin is the 'tag@digest' the update branch pins, or None when the
-    branch does not exist; prs are the pull requests (dicts with number,
-    state, url) whose head is that branch. Actions:
-      none     already pinned, or nothing more to do
-      skip     deliberately not proposed (a downgrade, or a closed PR)
-      create   push the branch, open the pull request and start CI
-      open-pr  the branch exists but has no pull request (an earlier run
-               stopped after pushing): open it and start CI
-      ensure-ci  a pull request is open: start CI if it has never run
-    Raises ToolError when the branch holds something unexpected."""
+    """What the daily upstream check should do, as (action, message): none, skip,
+    create, open-pr or ensure-ci. branch_pin is the 'tag@digest' the branch pins, or
+    None if there's no branch.
+    """
     for name, value, pattern in (('tag', tag, TAG_RE), ('current tag', current_tag, TAG_RE),
                                  ('digest', digest, DIGEST_RE), ('current digest', current_digest, DIGEST_RE)):
         if not pattern.match(value or ''):
@@ -524,8 +437,7 @@ def plan_upstream_update(tag, digest, current_tag, current_digest, branch_pin, p
     if key(tag) < key(current_tag):
         return 'skip', f'{tag} is older than the pinned {current_tag}; not proposing a downgrade'
     branch = upstream_branch(tag, digest)
-    # Whatever the pull requests say, a branch that exists must pin exactly
-    # this image: anything else on it needs a person to look.
+    # Anything else on the branch needs a person to look.
     if branch_pin is not None and branch_pin != f'{tag}@{digest}':
         raise ToolError(f'{branch} exists but pins {branch_pin}, not {tag}@{digest}; check it by hand')
     open_prs = [p for p in prs if str(p.get('state', '')).upper() == 'OPEN']
@@ -543,14 +455,9 @@ def plan_upstream_update(tag, digest, current_tag, current_digest, branch_pin, p
 
 
 def plan_ci(head, runs):
-    """What to do about CI on an update branch whose head commit is `head`,
-    given its CI runs (dicts with headSha, status, conclusion, url, newest
-    first, from gh run list). Returns (action, message):
-      dispatch  no CI run for this commit: start one
-      running   the run for this commit has not finished
-      ok        it passed
-      failed    it failed or was cancelled: left for a person to look at and
-                re-run; never retried or merged automatically"""
+    """Whether CI needs starting on an update branch, as (action, message): dispatch,
+    running, ok or failed.
+    """
     if not re.fullmatch(r'[0-9a-f]{40}', head or ''):
         raise ToolError(f'invalid head commit: {head!r}')
     mine = [r for r in runs if isinstance(r, dict) and r.get('headSha') == head]
@@ -584,8 +491,6 @@ def main(argv=None):
     c = sub.add_parser('changelog-section')
     c.add_argument('version')
     sub.add_parser('check-release')
-    d = sub.add_parser('sync-docs')
-    d.add_argument('--check', action='store_true')
     k = sub.add_parser('package-local')
     k.add_argument('out_dir', nargs='?', default=str(ROOT / 'dist'))
     ea = sub.add_parser('expects-attestation', help='print yes if images of VERSION must be attested, no if not')
@@ -629,9 +534,6 @@ def main(argv=None):
             sys.stdout.write(changelog_section(args.version))
         elif args.cmd == 'check-release':
             print(check_release())
-        elif args.cmd == 'sync-docs':
-            changed = sync_docs(check=args.check)
-            print('docs/index.html updated' if changed else 'docs/index.html already matches README.md')
         elif args.cmd == 'package-local':
             path, digest = package_local(args.out_dir)
             print(f'{digest}  {path}')

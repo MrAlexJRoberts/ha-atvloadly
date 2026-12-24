@@ -5,7 +5,6 @@ blueprint:
     notification) to your phones and tablets through the Home Assistant
     Companion App.
 
-
     After saving the automation, open the Apple TV App Manager web UI, go to
     Settings, Notifications, and set: type Webhook, URL
     `http://127.0.0.1:8123/api/webhook/<your webhook ID>`, method POST,
@@ -13,7 +12,6 @@ blueprint:
     `{"title":"{{title}}","message":"{{message}}"}`. Save, then send a test
     notification. Importing this blueprint doesn't change atvloadly's settings
     for you.
-
 
     Needs Home Assistant 2026.5 or later, which gives each Companion App device
     a notify entity. The webhook only accepts POST requests from your local
@@ -74,9 +72,8 @@ triggers:
 variables:
   recipients: !input recipients
   chosen_devices: !input devices
-  # Title and message are built together as one dict. On their own, a
-  # message like "None" or "1.50" would be turned into a value by Home
-  # Assistant's template engine instead of staying text.
+  # Built as one dict: on its own, a message like "None" or "1.50" would become a
+  # value instead of staying text.
   notification: >-
     {%- set body = trigger.json if trigger.json is defined and trigger.json is mapping else {} -%}
     {%- set ns = namespace(title='', message='') -%}

@@ -1,44 +1,17 @@
 #!/usr/bin/env python3
 """Summarise the dependency scans of the pinned upstream atvloadly source.
 
-  upstream_source.py summary --tag vX.Y.Z [--commit SHA] [--image REF@DIGEST]
-                             [--image-config upstream-image.json]
-                             [--npm npm-audit.json] [--npm-prod npm-audit-prod.json]
-                             [--govulncheck govulncheck.json] [--tools tools.json]
-                             [--errors FILE] --markdown OUT.md --counts OUT.json
-  upstream_source.py release-notes COUNTS.json
+upstream_source.py summary --tag vX.Y.Z [--commit SHA] [--image REF@DIGEST]
+                           [--image-config upstream-image.json]
+                           [--npm npm-audit.json] [--npm-prod npm-audit-prod.json]
+                           [--govulncheck govulncheck.json] [--tools tools.json]
+                           [--errors FILE] --markdown OUT.md --counts OUT.json
+upstream_source.py release-notes COUNTS.json
 
-The image scan (Trivy) sees the OS packages and the Go binary in the image,
-but not the web frontend's npm packages, which are bundled into JavaScript.
-This covers that, from upstream's own source at the pinned tag:
-
-  npm audit --package-lock-only on web/static/package-lock.json, once for
-  everything and once without development dependencies (--omit=dev). Counts
-  are npm's vulnerable-package entries in the lockfile, not unique
-  advisories, and an entry is not proof that the bundled code includes or
-  exposes the vulnerable code.
-
-  govulncheck on the Go source. Each advisory is classed by the deepest
-  level govulncheck found: called (its static analysis found a call path to
-  a vulnerable function), imported (a vulnerable package is imported but no
-  such path was found) or required (only the module is in the build list).
-  Standard library advisories are left out: they depend on the Go toolchain
-  govulncheck runs with, and the image scan covers the binary that ships.
-
-Each part counts only if its output is complete: an npm audit report whose
-vulnerability map agrees with its own totals and that read the lockfile's
-dependencies, and a govulncheck stream with its config (symbol level) and the
-SBOM of the modules it scanned. Anything else is a scan problem, shown as
-such, never as zero findings.
-
-Source and image are pinned separately. For each platform of the pinned image
-the report says whether its org.opencontainers.image.revision label names the
-scanned commit (in full, or at least 12 characters of it). A label is the
-builder's claim, not a verified attestation, so even a match does not prove
-the image was built from this source.
-
-Findings here are upstream's: they are reported, never a reason to fail a
-release. Only the Python standard library is used.
+Covers what the image scan can't see: the npm packages bundled into the web UI,
+and which Go advisories are in code that is called. Standard library advisories
+are left out, because they depend on the Go version govulncheck runs with. The
+revision label compared with the scanned commit is only the builder's claim.
 """
 import argparse
 import datetime
@@ -55,8 +28,7 @@ MIN_ABBREV = 12
 
 
 def npm_summary(path):
-    """npm audit's counts and vulnerable packages, or raise ValueError if the
-    report is not a complete npm audit (report version 2) result."""
+    """Raises ValueError if the report is not complete."""
     with open(path, encoding='utf-8') as f:
         data = json.load(f)
     name = os.path.basename(path)
@@ -92,7 +64,6 @@ def npm_summary(path):
 
 
 def json_stream(text):
-    """The JSON values in govulncheck's -format json output, in order."""
     decoder, pos, values = json.JSONDecoder(), 0, []
     while True:
         while pos < len(text) and text[pos].isspace():
@@ -104,8 +75,7 @@ def json_stream(text):
 
 
 def govulncheck_summary(path):
-    """(advisories outside the standard library with their level, scan info),
-    or raise ValueError if the stream is not a complete symbol-level scan."""
+    """Raises ValueError if the stream is not a complete symbol-level scan."""
     with open(path, encoding='utf-8') as f:
         messages = json_stream(f.read())
     name = os.path.basename(path)
@@ -150,8 +120,7 @@ def govulncheck_summary(path):
 
 
 def image_labels(config):
-    """{platform: revision label or ''} for the pinned image's platforms,
-    from `docker buildx imagetools inspect --format '{{json .Image}}'`."""
+    """{platform: revision label or ''}"""
     if isinstance(config, dict) and 'config' in config and 'architecture' in config:
         config = {f"{config.get('os', 'linux')}/{config['architecture']}": config}
     if not isinstance(config, dict):
@@ -166,7 +135,6 @@ def image_labels(config):
 
 
 def provenance(commit, labels):
-    """Per platform: what its revision label claims about the scanned commit."""
     if not commit:
         return {p: 'source not fetched' for p in PLATFORMS}
     out = {}
@@ -188,7 +156,7 @@ def provenance(commit, labels):
 
 
 def lock_versions(path):
-    """{package name: sorted versions} from an npm lockfile (version 2 or 3)."""
+    """{package name: sorted versions}"""
     with open(path, encoding='utf-8') as f:
         lock = json.load(f)
     packages = lock.get('packages') if isinstance(lock, dict) else None
@@ -237,7 +205,6 @@ def summary(args):
                 out['npm_prod_packages'] = packages
         except (OSError, ValueError) as err:
             errors.append(f'npm audit output unusable: {err}')
-    # The installed versions, so an assessment can say which one it covers.
     if args.lockfile:
         try:
             versions = lock_versions(args.lockfile)

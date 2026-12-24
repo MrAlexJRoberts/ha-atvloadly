@@ -1,32 +1,9 @@
 name: Publish
 
-# Releases the version in atvloadly/config.yaml when app files change on main.
-# It only runs from main: started by hand from any other branch, it stops
-# before doing anything.
-#
-# Each architecture's image is built once (build.yml) and pushed as a
-# candidate, <image>:sha-<commit>, a tag Home Assistant never offers, with a
-# signed build provenance attestation for that digest. The integration test
-# and the vulnerability scan (image.yml, read-only) run on that exact digest.
-# Only when both architectures have passed, and each candidate's attestation
-# checks out as made by this repository's build.yml for this commit on main,
-# is it promoted: the version tag is pointed at the same manifest, without
-# rebuilding, so what Home Assistant installs is exactly what was tested.
-# Then the GitHub release is created, with the SBOMs and scan reports
-# attached. Promotion and the release run in the release environment, which
-# can be limited to main in the repository settings (see SETUP.md).
-#
-# Published version tags are never moved or overwritten, and check-release
-# stops a runtime change from reusing a version. Whether a tag exists is read
-# with repo_tool.py image-state, which fails on any registry error rather
-# than taking it for a missing tag. When a version is fully released (both
-# tags and the GitHub release), nothing runs. Run it by hand to finish a
-# release that failed part-way: an architecture whose version tag already
-# exists is not rebuilt; its published digest is tested and scanned instead,
-# so the release's reports and SBOMs are of exactly the images Home Assistant
-# installs, which the release job checks before creating the release. An image
-# built by an earlier run is never attested again here: its provenance is
-# whatever that run recorded.
+# Builds each image once as <image>:sha-<commit>, tests that digest, and points
+# the version tag at it once both architectures pass. Version tags are never
+# moved. Run it by hand to finish a release that failed part-way: images already
+# tagged are tested again, not rebuilt.
 
 on:
   push:
@@ -96,7 +73,7 @@ jobs:
           published=0
           for arch in amd64 aarch64; do
             ref="${image//\{arch\}/$arch}:$version"
-            # Exits 1 on a registry or login error, which stops the run.
+            # Fails on a registry or login error.
             state="$(python3 -I scripts/repo_tool.py image-state "$ref")"
             if [[ "$state" == missing ]]; then
               echo "published_$arch=" >> "$GITHUB_OUTPUT"
@@ -106,7 +83,6 @@ jobs:
               published=$((published + 1))
             fi
           done
-          # The release, likewise: missing is fine, any other error is not.
           released=false
           if out="$(gh release view "v$version" --json tagName 2>&1)"; then
             released=true
@@ -171,9 +147,6 @@ jobs:
       platform: linux/arm64
       image: ${{ needs.prepare.outputs.image }}
 
-  # Each image job tests and scans the candidate just built, or the published
-  # image when that architecture's version tag already exists (its build is
-  # then skipped).
   amd64:
     name: Image (amd64)
     needs: [prepare, unit, build-amd64]
@@ -215,8 +188,7 @@ jobs:
   promote:
     name: Promote the tested images
     needs: [prepare, amd64, aarch64]
-    # always(), because a skipped build would make the default condition
-    # false; both image jobs must still have passed.
+    # always(), because a skipped build would make the default condition false.
     if: >-
       always() && needs.prepare.outputs.done != 'true'
       && needs.amd64.result == 'success' && needs.aarch64.result == 'success'
@@ -252,13 +224,10 @@ jobs:
           set -euo pipefail
           field() { awk -v k="$1:" '$1 == k { print $2; exit }'; }
           declare -A target
-          # From 0.7.1 every image must have provenance that verifies, the
-          # ones an earlier run already tagged included. Earlier versions were
-          # built before attestations and have none: said, not checked.
+          # Images before 0.7.1 have no attestation.
           attested="$(python3 -I scripts/repo_tool.py expects-attestation "$VERSION")"
           [[ "$attested" == yes || "$attested" == no ]] || { echo "::error::cannot tell whether $VERSION is attested"; exit 1; }
-          # Check both candidates before tagging either, so a problem with one
-          # architecture cannot leave the other published on its own.
+          # Both before tagging either, so one can't be published without the other.
           for arch in amd64 aarch64; do
             image="${IMAGE_TEMPLATE//\{arch\}/$arch}"
             var="DIGEST_${arch^^}"
@@ -273,15 +242,12 @@ jobs:
             want="${arch/aarch64/arm64}"
             got="$(docker buildx imagetools inspect "$image@$digest" --format '{{json .Image}}' | jq -r .architecture)"
             [[ "$got" == "$want" ]] || { echo "::error::$image@$digest is for $got, not $want"; exit 1; }
-            # Exits 1 on a registry or login error: never take that for a
-            # missing tag and overwrite a published one.
+            # Fails on a registry error, which mustn't pass for a missing tag.
             current="$(python3 -I scripts/repo_tool.py image-state "$image:$VERSION")"
             if [[ "$current" != missing ]]; then
               [[ "$current" == "$digest" ]] || { echo "::error::$image:$VERSION is $current, but this run tested $digest"; exit 1; }
               if [[ "$attested" == yes ]]; then
-                # Built by an earlier run, maybe from an earlier commit of this
-                # version: its own revision label says which, and the
-                # attestation must say the same. It is never attested again.
+                # Built by an earlier run, maybe from an earlier commit of this version.
                 rev="$(docker buildx imagetools inspect "$image@$digest" --format '{{json .Image}}' \
                   | jq -r '.config.Labels["org.opencontainers.image.revision"] // ""')"
                 [[ "$rev" =~ ^[0-9a-f]{40}$ ]] \
@@ -297,9 +263,6 @@ jobs:
               fi
               continue
             fi
-            # A candidate built by this run must carry the provenance this
-            # run's build.yml attested: signed for this repository's build.yml,
-            # from this commit on main, on a GitHub-hosted runner.
             built="BUILT_${arch^^}"
             [[ "${!built}" == true ]] || { echo "::error::$image:$VERSION is missing but $arch was not built by this run"; exit 1; }
             gh attestation verify "oci://$image@$digest" --repo "$GITHUB_REPOSITORY" \
@@ -313,10 +276,8 @@ jobs:
           for arch in "${!target[@]}"; do
             image="${IMAGE_TEMPLATE//\{arch\}/$arch}"
             digest="${target[$arch]}"
-            # Look again right before writing the tag.
             current="$(python3 -I scripts/repo_tool.py image-state "$image:$VERSION")"
             [[ "$current" == missing ]] || { echo "::error::$image:$VERSION appeared during this run ($current); not overwriting it"; exit 1; }
-            # A carbon copy of the tested manifest: same bytes, same digest.
             docker buildx imagetools create --prefer-index=false --tag "$image:$VERSION" "$image@$digest"
             promoted="$(docker buildx imagetools inspect "$image:$VERSION" | field Digest)"
             [[ "$promoted" == "$digest" ]] || { echo "::error::$image:$VERSION is $promoted, expected the tested $digest"; exit 1; }
@@ -326,8 +287,7 @@ jobs:
   release:
     name: Release
     needs: [prepare, promote, upstream-source]
-    # The upstream source report is report only: a failed report job must not
-    # hold the release back, and its absence is said in the notes.
+    # The upstream source report can fail without holding up the release.
     if: always() && needs.promote.result == 'success'
     runs-on: ubuntu-latest
     environment: release
@@ -374,11 +334,7 @@ jobs:
             echo "Release $tag already exists."
             exit 0
           fi
-          # release-images fails unless each architecture's scan is of the
-          # digest its version tag points at, and lists those digests.
-          # Whether each published image has build provenance from this
-          # repository's build.yml. An image built before attestations were
-          # added (0.7.0 and earlier) has none, and the notes say so.
+          # Fails unless each scan is of the digest its version tag points at.
           provenance=('### Build provenance' '')
           attested="$(python3 -I scripts/repo_tool.py expects-attestation "$VERSION")"
           for arch in amd64 aarch64; do
@@ -388,7 +344,6 @@ jobs:
                  --source-ref refs/heads/main --deny-self-hosted-runners > /dev/null 2>&1; then
               provenance+=("- $arch: attested by \`build.yml\` in this repository.")
             elif [[ "$attested" == yes ]]; then
-              # Promote verified it moments ago; failing now means something changed.
               echo "::error::the build provenance of $image:$VERSION does not verify; not creating the release"
               exit 1
             else
@@ -409,8 +364,6 @@ jobs:
             echo
             python3 -I scripts/upstream_source.py release-notes upstream-source/upstream-source.json
           } > notes.md
-          # The image reports and SBOMs are required (release-images has checked
-          # them). The upstream source reports are attached when they exist.
           assets=()
           for arch in amd64 aarch64; do
             assets+=("scan/vulnerabilities-$arch.json" "scan/sbom-$arch.cdx.json")
