@@ -134,6 +134,42 @@ class TestUpstreamSource(unittest.TestCase):
         self.assertNotIn('Web frontend', md)
         self.assertNotIn('Go modules', md)
 
+    SCANNED = {'github.com/bitxeno/atvloadly': '', 'github.com/valyala/fasthttp': 'v1.55.0', 'example.com/unused': 'v1.0.0'}
+
+    def notes_for(self, shipped, scanned=SCANNED, name='usr/bin/atvloadly'):
+        """The release notes' line on an image whose binary has these modules, one level deep each."""
+        chain = list(shipped)
+        refs = {m: f'pkg:golang/{m}@{v}' for m, v in shipped.items()}
+        sbom = {'components': [{'bom-ref': 'app', 'type': 'application', 'name': name}]
+                + [{'bom-ref': refs[m], 'type': 'library', 'name': m, 'version': v, 'purl': refs[m]} for m, v in shipped.items()]
+                + [{'bom-ref': 'deb', 'type': 'library', 'name': 'curl', 'version': '1', 'purl': 'pkg:deb/ubuntu/curl@1'}],
+                'dependencies': [{'ref': a, 'dependsOn': [b]} for a, b in
+                                 zip(['app'] + [refs[m] for m in chain], [refs[m] for m in chain])]
+                + [{'ref': 'image', 'dependsOn': ['app', 'deb']}]}
+        path = self.tmp / 'sbom-amd64.cdx.json'
+        path.write_text(json.dumps(sbom))
+        line, note = upstream_source.module_notes({'tag': 'v0.9.3', 'go_scan': {'module_versions': scanned}}, [str(path)])
+        self.assertIn('not provenance', note)
+        return line
+
+    def test_shipped_modules_are_compared_with_the_scanned_ones(self):
+        good = {'github.com/bitxeno/atvloadly': 'v0.9.3+dirty', 'github.com/valyala/fasthttp': 'v1.55.0', 'stdlib': 'v1.27.5'}
+        self.assertEqual(self.notes_for(good), '- Go modules in the amd64 binary: the same versions as in the scanned '
+                                               'source (2 modules, built with Go 1.27.5).')
+        for change, want in (({'github.com/valyala/fasthttp': 'v1.54.0'}, 'fasthttp v1.54.0 (scanned: v1.55.0)'),
+                             ({'example.com/extra': 'v2.0.0'}, "example.com/extra v2.0.0 (scanned: not there)"),
+                             ({'github.com/bitxeno/atvloadly': 'v0.9.2'}, 'it is v0.9.2, not v0.9.3')):
+            line = self.notes_for({**good, **change})
+            self.assertIn('differ from the scanned source', line)
+            self.assertIn(want, line)
+
+    def test_modules_that_cannot_be_compared_are_not_called_the_same(self):
+        good = {'github.com/bitxeno/atvloadly': 'v0.9.3', 'github.com/valyala/fasthttp': 'v1.55.0'}
+        for line in (self.notes_for(good, scanned=None), self.notes_for(good, name='usr/bin/other'),
+                     self.notes_for({'github.com/valyala/fasthttp': 'v1.55.0'}),
+                     upstream_source.module_notes({'go_scan': {'module_versions': self.SCANNED}}, ['/none/sbom-amd64.cdx.json'])[0]):
+            self.assertIn('could not be compared', line)
+
     def test_provenance_per_platform(self):
         p = upstream_source.provenance(COMMIT, upstream_source.image_labels(image_index()))
         self.assertEqual(set(p.values()), {'label claims cc587dbe87fb, the scanned commit'})
