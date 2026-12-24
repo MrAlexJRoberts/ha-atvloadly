@@ -318,7 +318,7 @@ class TestRegistryAndRelease(unittest.TestCase):
         self.assertEqual(self.plan(*self.PINNED)[0], 'none')
         self.assertEqual(self.plan(*new)[0], 'create')
         self.assertEqual(self.plan(*new, branch_pin=pin)[0], 'open-pr')
-        self.assertEqual(self.plan(*new, branch_pin=pin, prs=[{'number': 7, 'state': 'OPEN'}])[0], 'ensure-ci')
+        self.assertEqual(self.plan(*new, branch_pin=pin, prs=[{'number': 7, 'state': 'OPEN'}])[0], 'none')
         action, message = self.plan(*new, branch_pin=pin, prs=[{'number': 7, 'state': 'CLOSED'}])
         self.assertEqual(action, 'skip')
         self.assertIn('#7', message)
@@ -336,22 +336,6 @@ class TestRegistryAndRelease(unittest.TestCase):
             self.plan('v0.9.4', self.D1, branch_pin='unreadable', prs=[{'number': 7, 'state': 'CLOSED'}])
         with self.assertRaises(repo_tool.ToolError):
             self.plan('v0.9.4', self.D1, branch_pin=None, prs=pr)  # open PR, branch gone
-
-    def test_ci_plan(self):
-        head, older = 'a' * 40, 'b' * 40
-        runs = lambda *r: [dict(zip(('headSha', 'status', 'conclusion', 'url'), x)) for x in r]
-        self.assertEqual(repo_tool.plan_ci(head, [])[0], 'dispatch')
-        self.assertEqual(repo_tool.plan_ci(head, runs((older, 'completed', 'success', 'u')))[0], 'dispatch')
-        self.assertEqual(repo_tool.plan_ci(head, runs((head, 'in_progress', '', 'u')))[0], 'running')
-        self.assertEqual(repo_tool.plan_ci(head, runs((head, 'completed', 'success', 'u')))[0], 'ok')
-        for conclusion in ('failure', 'cancelled', 'timed_out'):
-            action, message = repo_tool.plan_ci(head, runs((head, 'completed', conclusion, 'https://x/run/1')))
-            self.assertEqual(action, 'failed', conclusion)
-            self.assertIn('https://x/run/1', message)
-        self.assertEqual(repo_tool.plan_ci(head, runs((head, 'completed', 'success', 'u'),
-                                                      (head, 'completed', 'failure', 'u')))[0], 'ok')
-        with self.assertRaises(repo_tool.ToolError):
-            repo_tool.plan_ci('', [])
 
     def test_upstream_plan_same_tag_new_digest(self):
         self.assertEqual(self.plan('v0.9.3', self.D2)[0], 'create')

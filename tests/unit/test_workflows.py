@@ -97,7 +97,6 @@ class TestWorkflowSecurity(unittest.TestCase):
         'packages': {'build.yml:build', 'publish.yml:build-amd64', 'publish.yml:build-aarch64', 'publish.yml:promote'},
         'contents': {'publish.yml:release', 'upstream.yml:propose'},
         'pull-requests': {'upstream.yml:propose'},
-        'actions': {'upstream.yml:propose'},  # starts CI on the pull request it opens
         'issues': {'security-scan.yml:issues'},
         'security-events': {'codeql.yml:analyze'},
     }

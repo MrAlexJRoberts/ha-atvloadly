@@ -14,7 +14,6 @@ repo_tool.py image-state REF
 repo_tool.py release-images --image IMAGE-WITH-{arch} --version X.Y.Z --scans DIR [--commit SHA]
 repo_tool.py upstream-branch --tag vX.Y.Z --digest sha256:<64 hex>
 repo_tool.py upstream-plan --tag vX.Y.Z --digest sha256:<64 hex> [--branch-pin TAG@DIGEST] [--prs JSON]
-repo_tool.py ci-plan --head SHA [--runs JSON]
 """
 import argparse
 import datetime
@@ -421,7 +420,7 @@ def upstream_branch(tag, digest):
 
 def plan_upstream_update(tag, digest, current_tag, current_digest, branch_pin, prs):
     """What the daily upstream check should do, as (action, message): none, skip,
-    create, open-pr or ensure-ci. branch_pin is the 'tag@digest' the branch pins, or
+    create or open-pr. branch_pin is the 'tag@digest' the branch pins, or
     None if there's no branch.
     """
     for name, value, pattern in (('tag', tag, TAG_RE), ('current tag', current_tag, TAG_RE),
@@ -444,7 +443,7 @@ def plan_upstream_update(tag, digest, current_tag, current_digest, branch_pin, p
     if open_prs:
         if branch_pin is None:
             raise ToolError(f'pull request #{open_prs[0]["number"]} is open but {branch} is gone; check it by hand')
-        return 'ensure-ci', f'pull request #{open_prs[0]["number"]} is open for {branch}'
+        return 'none', f'pull request #{open_prs[0]["number"]} is open for {branch}'
     if prs:
         p = prs[0]
         return 'skip', (f'pull request #{p["number"]} for {branch} was {str(p.get("state", "")).lower()}; '
@@ -452,24 +451,6 @@ def plan_upstream_update(tag, digest, current_tag, current_digest, branch_pin, p
     if branch_pin is None:
         return 'create', f'proposing {tag} ({digest}) on {branch}'
     return 'open-pr', f'{branch} exists without a pull request; opening it'
-
-
-def plan_ci(head, runs):
-    """Whether CI needs starting on an update branch, as (action, message): dispatch,
-    running, ok or failed.
-    """
-    if not re.fullmatch(r'[0-9a-f]{40}', head or ''):
-        raise ToolError(f'invalid head commit: {head!r}')
-    mine = [r for r in runs if isinstance(r, dict) and r.get('headSha') == head]
-    if not mine:
-        return 'dispatch', f'CI has not run on {head[:12]}; starting it'
-    run = mine[0]
-    if run.get('status') != 'completed':
-        return 'running', f"CI on {head[:12]} is {run.get('status')}"
-    if run.get('conclusion') == 'success':
-        return 'ok', f'CI passed on {head[:12]}'
-    return 'failed', (f"CI on {head[:12]} ended {run.get('conclusion')}: {run.get('url', '')}. Look at it, then "
-                      're-run it from the pull request or push a fix to the branch')
 
 
 def main(argv=None):
@@ -507,9 +488,6 @@ def main(argv=None):
     u.add_argument('--digest', required=True)
     u.add_argument('--branch-pin', default='')
     u.add_argument('--prs', default='[]', help='JSON list from gh pr list --json number,state,url')
-    cp = sub.add_parser('ci-plan')
-    cp.add_argument('--head', required=True)
-    cp.add_argument('--runs', default='[]', help='JSON list from gh run list --json headSha,status,conclusion,url')
     ub = sub.add_parser('upstream-branch')
     ub.add_argument('--tag', required=True)
     ub.add_argument('--digest', required=True)
@@ -541,15 +519,6 @@ def main(argv=None):
             print(image_state(args.ref) or 'missing')
         elif args.cmd == 'release-images':
             sys.stdout.write(release_images(args.image, args.version, args.scans, args.commit))
-        elif args.cmd == 'ci-plan':
-            import json
-            try:
-                runs = json.loads(args.runs)
-            except ValueError as err:
-                raise ToolError(f'--runs is not JSON: {err}')
-            action, message = plan_ci(args.head, runs if isinstance(runs, list) else [])
-            print(f'action={action}')
-            print(f'message={message}')
         elif args.cmd == 'upstream-branch':
             print(upstream_branch(args.tag, args.digest))
         elif args.cmd == 'upstream-plan':

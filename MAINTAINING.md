@@ -26,6 +26,8 @@ Home Assistant can offer the update a few minutes before the images are ready. I
 
 A daily workflow opens a pull request for each new atvloadly release. Closing it stops that image from being proposed again, unless its branch is deleted too.
 
+GitHub holds the pull request's checks until you approve them there. If there's nothing to approve, close it and reopen it yourself. CI started by hand doesn't count towards the required checks.
+
 If CI fails on one:
 
 - `check-upstream-entrypoint.sh`: upstream changed how its container starts. `run-haos.sh` runs the entrypoint unchanged and depends on it taking its config from `CONFIG_FILE`. `usbmuxd-service.sh` has to match upstream's init script.
