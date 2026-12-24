@@ -42,6 +42,7 @@ options:
   avahi_startup_wait_seconds: 3
   mcp_enabled: false
   mcp_token: ""
+  require_apparmor: false
 schema:
   network_interface: str
   service_port: port
@@ -53,3 +54,4 @@ schema:
   avahi_startup_wait_seconds: int(1,15)
   mcp_enabled: bool
   mcp_token: password?
+  require_apparmor: bool

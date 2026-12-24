@@ -38,6 +38,7 @@ At startup and every 5 minutes, the app also checks that atvloadly still has its
 | `avahi_startup_wait_seconds` | `3` | Maximum wait for Avahi's socket, from 1 to 15 seconds. |
 | `mcp_enabled` | off | Serves atvloadly's MCP endpoint (tools that install and refresh apps) at `http://127.0.0.1:<service_port>/mcp` on this machine's loopback. Only `/mcp` is reachable there; to use a custom icon with `install_app`, upload it in the web UI first. Never reachable through Ingress. Needs `mcp_token`: without a valid token MCP stays off, the port stays closed and the log says why. |
 | `mcp_token` | empty | Token MCP clients must send as `Authorization: Bearer <token>`. At least 16 characters with no spaces, for example from `openssl rand -hex 24`. If empty, an `mcp.token` already set in atvloadly's own config is used. |
+| `require_apparmor` | off | Refuses to start unless this app's own AppArmor profile is enforced. When off, the app starts without the profile and logs a warning. With **Watchdog** on, the Supervisor tries a refused start a few more times. |
 
 Changed defaults only apply if you have never saved this app's configuration; otherwise your saved values are kept.
 
@@ -103,7 +104,8 @@ Set atvloadly up the same way as for the blueprint. If you switch to the bluepri
 ## Log messages
 
 - `READY`: startup completed.
-- `AppArmor: this app's own profile is enforced`: normal. A `WARNING` here means Home Assistant didn't load the profile; the app still works, with less to contain it.
+- `AppArmor: this app's own profile is enforced`: normal. A `WARNING` here means Home Assistant didn't load the profile; the app still works, with less to contain it. Turn on `require_apparmor` to have it refuse to start instead.
+- `ERROR: require_apparmor is on, but`: the profile isn't enforced. Check that the host supports AppArmor, or turn the option off.
 - `atvloadly asked for usbmuxd to be restarted`: an install couldn't reach the Apple TV and is being tried again. This is normal occasionally.
 - `HTTP check: atvloadly reports apps with expired signatures`: refresh them in the web UI.
 - `Health check failed (1/3)` or `HTTP check failed (1/3)`: a service isn't answering. The app stops after three in a row.

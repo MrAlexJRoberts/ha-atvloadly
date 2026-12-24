@@ -511,6 +511,28 @@ else
 fi
 check "no derived entrypoint is built or run" bash -c "! grep -rq 'entrypoint-haos-secure' '$ADDON'"
 
+echo "== What the AppArmor profile means for the start"
+awk '/^REQUIRE_APPARMOR=/{f=1; next} f{print} f && /^fi$/{exit}' "$ADDON/run-haos.sh" > "$WORK/confined-self.sh"
+awk '/^confinement="\$\(confinement_of "\$UPSTREAM_PID"\)"$/{f=1} f{print} f && /^fi$/{exit}' "$ADDON/run-haos.sh" > "$WORK/confined-server.sh"
+confined() {  # confined self|server <require_apparmor> <profile it runs under> <what the log says>
+  local out
+  out="$(bash -c 'set -Eeuo pipefail; log() { echo "$*"; }; fail() { echo "STOP $*"; exit 1; }
+    REQUIRE_APPARMOR="$1" profile="$2" UPSTREAM_PID=1; confinement_of() { echo "$profile"; }
+    source "$0"; echo STARTED' "$WORK/confined-$1.sh" "$2" "$3")"
+  grep -qF -- "$4" <<<"$out"
+}
+for wrong in '' 'docker-default (enforce)' 'd37c76ea_atvloadly (complain)' 'd37c76ea_atvloadly//nginx (enforce)' 'x_atvloadly2 (enforce)'; do
+  check "require_apparmor: the start script refuses '${wrong:-no profile}'" confined self true "$wrong" "STOP require_apparmor is on, but this app's own"
+  check "without it, '${wrong:-no profile}' is no reason to stop" confined self false "$wrong" STARTED
+done
+check "require_apparmor: the start script accepts its own profile" confined self true 'd37c76ea_atvloadly (enforce)' STARTED
+for wrong in '' 'docker-default (enforce)' 'd37c76ea_atvloadly (enforce)' 'd37c76ea_atvloadly//entrypoint//server (complain)'; do
+  check "require_apparmor: atvloadly under '${wrong:-no profile}' stops the app" confined server true "$wrong" 'STOP require_apparmor is on, but atvloadly runs'
+  check "without it, that is a warning" confined server false "$wrong" WARNING
+done
+check "atvloadly under its own profile is logged as enforced" \
+  confined server true 'd37c76ea_atvloadly//entrypoint//server (enforce)' "this app's own profile is enforced"
+
 echo "== Avahi configuration edit"
 awk '/^grep -qx .\\\[server\\\]. "\$AVAHI_CONF"/{f=1;next} /^log "Avahi: interface/{f=0} f' "$ADDON/run-haos.sh" > "$WORK/avahi-block.sh"
 check "Avahi block extracted from run-haos.sh" grep -q 'disable-publishing' "$WORK/avahi-block.sh"

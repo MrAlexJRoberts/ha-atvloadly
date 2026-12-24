@@ -206,6 +206,14 @@ refuses_to_start() {
     tail -20 <<<"$text"
   fi
 }
+# Docker's own profile, or none if this machine has no AppArmor.
+mkdir -p "$WORK/strict"
+printf '{"require_apparmor": true}' > "$WORK/strict/options.json"
+START_DATA="$WORK/strict" refuses_to_start "require_apparmor without the app's profile" \
+  "require_apparmor is on, but this app's own AppArmor profile isn't enforced" 'Setting the owners and permissions of /data' \
+  --security-opt seccomp=unconfined "${ON_BRIDGE[@]}"
+[[ "$(ls -A "$WORK/strict")" == options.json ]] && pass "require_apparmor: /data was left alone" || fail "require_apparmor: /data was changed"
+
 refuses_to_start "no hassio bridge" 'No IPv4 address on the hassio bridge' 'Starting Ingress proxy' \
   "${SUPERVISOR_OPTS[@]}" --network "$NET" --ip 172.30.32.11
 
@@ -398,11 +406,12 @@ import json, sys
 path = "/data/options.json"
 with open(path) as f:
     options = json.load(f)
-options.update(mcp_enabled=True, mcp_token=sys.argv[1])
+options.update(mcp_enabled=True, mcp_token=sys.argv[1], require_apparmor=bool(sys.argv[2]))
 with open(path, "w") as f:
     json.dump(options, f, indent=2)
-' "$MCP_TOKEN"
+' "$MCP_TOKEN" "${APPARMOR_PROFILE:-}"
 start_app
+[[ -z "${APPARMOR_PROFILE:-}" ]] || pass "require_apparmor: the app starts under its own profile"
 docker exec -e TOKEN="$MCP_TOKEN" "$APP" python3 -I -c '
 import os, yaml
 cfg = yaml.safe_load(open("/run/atvloadly-secure-config.yaml"))

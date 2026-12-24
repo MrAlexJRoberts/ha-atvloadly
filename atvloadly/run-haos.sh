@@ -88,6 +88,15 @@ log "Starting version ${ATV_HAOS_VERSION:-dev}"
 get_str() { jq -er --arg k "$1" --arg d "$2" 'if has($k) then .[$k] | select(type=="string") else $d end' /data/options.json; }
 get_bool() { jq -er --arg k "$1" --argjson d "$2" 'if has($k) then .[$k] | select(type=="boolean") | tostring else $d | tostring end' /data/options.json; }
 get_int() { jq -er --arg k "$1" --argjson d "$2" 'if has($k) then .[$k] | select(type=="number" and floor==.) else $d end' /data/options.json; }
+confinement_of() { cat "/proc/$1/attr/current" 2>/dev/null | tr -d '\0\n' || true; }
+# Before anything changes /data or starts. The other services get their profiles from
+# the same file.
+REQUIRE_APPARMOR="$(get_bool require_apparmor false)"
+if [[ "$REQUIRE_APPARMOR" == true ]]; then
+  confinement="$(confinement_of $$)"
+  [[ "$confinement" =~ ^[a-z0-9_]+_atvloadly' (enforce)'$ ]] \
+    || fail "require_apparmor is on, but this app's own AppArmor profile isn't enforced (it runs as '${confinement:-unconfined}')"
+fi
 USE_IPV4="$(get_bool avahi_ipv4 true)"
 USE_IPV6="$(get_bool avahi_ipv6 true)"
 [[ "$USE_IPV4" == true || "$USE_IPV6" == true ]] || fail 'Both discovery families disabled'
@@ -375,13 +384,18 @@ isolation_check() {
 reason="$(isolation_check)" \
   || fail "atvloadly is not isolated as expected: ${reason:-no detail}"
 log 'atvloadly isolation verified: Unix socket only (root:www-data 0660), no TCP listener, its own user, no capabilities'
-# Only a warning: the users and capabilities hold without it.
-confinement="$(cat "/proc/$UPSTREAM_PID/attr/current" 2>/dev/null | tr -d '\0' || true)"
-case "$confinement" in
-  *_atvloadly//entrypoint//server' (enforce)') log "AppArmor: this app's own profile is enforced ($confinement)" ;;
-  '') log "WARNING: AppArmor isn't available on this host, so this app's profile isn't applied" ;;
-  *) log "WARNING: atvloadly runs under AppArmor '$confinement', not this app's own enforced profile. The app works, with less to contain it." ;;
-esac
+# Only a warning unless require_apparmor is on: the users and capabilities hold
+# without it.
+confinement="$(confinement_of "$UPSTREAM_PID")"
+if [[ "$confinement" == *_atvloadly//entrypoint//server' (enforce)' ]]; then
+  log "AppArmor: this app's own profile is enforced ($confinement)"
+elif [[ "$REQUIRE_APPARMOR" == true ]]; then
+  fail "require_apparmor is on, but atvloadly runs under AppArmor '${confinement:-unconfined}'"
+elif [[ -z "$confinement" ]]; then
+  log "WARNING: AppArmor isn't available on this host, so this app's profile isn't applied"
+else
+  log "WARNING: atvloadly runs under AppArmor '$confinement', not this app's own enforced profile. The app works, with less to contain it."
+fi
 reason="$(/usr/local/bin/atv-healthcheck --sockets-only 2>&1)" || fail "Health check failed at startup: ${reason:-no detail}"
 log 'READY: upstream API, protected proxy and discovery sockets healthy'
 
