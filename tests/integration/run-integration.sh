@@ -44,11 +44,11 @@ cleanup() {
     log "App log (last 200 lines)"
     docker logs --tail 200 "$APP" 2>&1 || true
   fi
-  docker rm -f "$APP" "$APP-nobridge" "$APP-neighbour" "$APP-supervisor" >/dev/null 2>&1 || true
+  docker rm -f "$APP" "$APP-refused" "$APP-neighbour" "$APP-supervisor" >/dev/null 2>&1 || true
   rm -f "$SV_CONF"
   docker network rm "$NET" >/dev/null 2>&1 || true
-  # The app has taken ownership of /data.
-  docker run --rm -v "$DATA:/data" --entrypoint chown "$IMAGE" -R "$(id -u):$(id -g)" /data >/dev/null 2>&1 || true
+  # The app has taken ownership of its data folders.
+  docker run --rm -v "$DATA:/data" -v "$WORK:/work" --entrypoint chown "$IMAGE" -R "$(id -u):$(id -g)" /data /work >/dev/null 2>&1 || true
   rm -rf "$DATA" "$WORK" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -97,6 +97,37 @@ start_app() {
     sleep 2
   done
   if [[ "$ready" == true ]]; then pass "app reached READY"; else fail "app did not reach READY within 240 s"; exit 1; fi
+}
+
+# stops_the_app <case> <its error> <seconds> <shell command in the app>
+stops_the_app() {
+  local start elapsed state
+  start=$(date +%s)
+  docker exec "$APP" sh -c "$4"
+  for _ in $(seq 1 "$3"); do
+    [[ "$(docker inspect --format '{{.State.Running}}' "$APP")" == false ]] && break
+    sleep 1
+  done
+  elapsed=$(( $(date +%s) - start ))
+  state="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$APP")"
+  if [[ "$state" == "false "[1-9]* ]] && app_log_has "ERROR: $2"; then
+    pass "$1 stopped the app within ${elapsed}s, and the log says so (running/exit: $state)"
+  else
+    fail "$1 (running/exit: $state, ${elapsed}s)"
+  fi
+  docker rm -f "$APP" >/dev/null
+}
+
+# start_checking <interval>=<seconds>...: with the start script checking more often
+start_checking() {
+  local args=(-e 's/^  sleep 15 &$/  sleep 1 \&/') interval
+  for interval in "$@"; do args+=(-e "s/^${interval%=*}=[0-9]*\$/$interval/"); done
+  docker rm -f "$APP" >/dev/null 2>&1 || true
+  docker run --rm --entrypoint sed "$IMAGE" "${args[@]}" /run-haos.sh > "$WORK/fast.sh"
+  chmod 0755 "$WORK/fast.sh"
+  [[ "$(docker run --rm -v "$WORK/fast.sh:/fast.sh:ro" --entrypoint diff "$IMAGE" /run-haos.sh /fast.sh | grep -c '^>')" == $(($# + 1)) ]] \
+    || fail "the start script's intervals are not where this test expects them"
+  start_app -v "$WORK/fast.sh:/run-haos.sh:ro"
 }
 
 stop_app() {
@@ -154,22 +185,29 @@ confinement_check() {
 kernel_log() { "${HOST_ROOT[@]}" dmesg; }
 [[ -z "$CONFINE" || -z "${APPARMOR_PROFILE:-}" ]] || kernel_log > "$WORK/kernel-before"
 
-log "Start without the hassio bridge"
-docker run -d --name "$APP-nobridge" --network "$NET" --ip 172.30.32.11 -v "$DATA:/data" "${SUPERVISOR_OPTS[@]}" "$IMAGE" >/dev/null
-for _ in $(seq 1 60); do
-  [[ "$(docker inspect --format '{{.State.Running}}' "$APP-nobridge")" == false ]] && break
-  sleep 1
-done
-nobridge_log="$(docker logs "$APP-nobridge" 2>&1)"
-nobridge_code="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$APP-nobridge")"
-docker rm -f "$APP-nobridge" >/dev/null
-if [[ "$nobridge_code" == "false "[1-9]* ]] && grep -q 'No IPv4 address on the hassio bridge' <<<"$nobridge_log" \
-   && ! grep -q 'Starting Ingress proxy' <<<"$nobridge_log"; then
-  pass "without a hassio bridge the app refuses to start (running/exit: $nobridge_code)"
-else
-  fail "without a hassio bridge (running/exit: $nobridge_code)"
-  printf '%s\n' "$nobridge_log" | tail -20
-fi
+log "What the app refuses to start with"
+ON_BRIDGE=(--network "name=$NET,ip=172.30.32.11,driver-opt=com.docker.network.endpoint.ifname=hassio")
+# refuses_to_start <case> <its error> <what it must not have got to> [docker run args...]
+refuses_to_start() {
+  local what="$1" error="$2" too_far="$3" text state
+  shift 3
+  docker run -d --name "$APP-refused" -v "${START_DATA:-$DATA}:/data" "$@" "$IMAGE" >/dev/null
+  for _ in $(seq 1 120); do
+    [[ "$(docker inspect --format '{{.State.Running}}' "$APP-refused")" == false ]] && break
+    sleep 1
+  done
+  text="$(docker logs "$APP-refused" 2>&1)"
+  state="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$APP-refused")"
+  docker rm -f "$APP-refused" >/dev/null
+  if [[ "$state" == "false "[1-9]* ]] && grep -qF -- "ERROR: $error" <<<"$text" && ! grep -qF -- "$too_far" <<<"$text"; then
+    pass "$what (running/exit: $state)"
+  else
+    fail "$what (running/exit: $state)"
+    tail -20 <<<"$text"
+  fi
+}
+refuses_to_start "no hassio bridge" 'No IPv4 address on the hassio bridge' 'Starting Ingress proxy' \
+  "${SUPERVISOR_OPTS[@]}" --network "$NET" --ip 172.30.32.11
 
 log "Saved config and environment that try to open a port"
 docker run --rm -v "$DATA:/data" --entrypoint python3 "$IMAGE" -I -c '
@@ -428,19 +466,7 @@ docker rm -f "$APP" >/dev/null
 start_app
 
 log "A service that dies stops the app"
-start=$(date +%s)
-docker exec "$APP" sh -c 'kill "$(cat /run/avahi-daemon/pid)"'
-for _ in $(seq 1 40); do
-  [[ "$(docker inspect --format '{{.State.Running}}' "$APP")" == false ]] && break
-  sleep 1
-done
-elapsed=$(( $(date +%s) - start ))
-code="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$APP")"
-if [[ "$code" == "false "[1-9]* ]] && app_log_has 'ERROR: Avahi exited unexpectedly'; then
-  pass "killing Avahi stopped the app within ${elapsed}s and named it (running/exit: $code)"
-else
-  fail "after killing Avahi (running/exit: $code, ${elapsed}s)"
-fi
+stops_the_app "a killed Avahi" 'Avahi exited unexpectedly' 40 'pkill -x avahi-daemon'
 
 if [[ -n "${PREVIOUS_IMAGE:-}" ]]; then
   log "Update from the previous release ($PREVIOUS_IMAGE)"
