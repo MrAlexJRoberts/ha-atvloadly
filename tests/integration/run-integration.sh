@@ -217,6 +217,36 @@ START_DATA="$WORK/strict" refuses_to_start "require_apparmor without the app's p
 refuses_to_start "no hassio bridge" 'No IPv4 address on the hassio bridge' 'Starting Ingress proxy' \
   "${SUPERVISOR_OPTS[@]}" --network "$NET" --ip 172.30.32.11
 
+mkdir -p "$WORK/linked"
+printf '{}' > "$WORK/linked/options.json"
+ln -s /etc "$WORK/linked/PlumeImpactor"
+START_DATA="$WORK/linked" refuses_to_start "a symlink where the account sessions belong" \
+  'The data folder could not be locked down' 'Starting private D-Bus' "${SUPERVISOR_OPTS[@]}" "${ON_BRIDGE[@]}"
+
+docker run -d --name "$APP-neighbour" "${ON_BRIDGE[@]}" --entrypoint python3 "$IMAGE" -I -c '
+import socket, time
+s = socket.create_server(("0.0.0.0", 18099))
+time.sleep(300)' >/dev/null
+refuses_to_start "another app on the Ingress port" 'Port 18099 on 172.30.32.11 is already in use' 'Starting Ingress proxy' \
+  "${SUPERVISOR_OPTS[@]}" --network "container:$APP-neighbour"
+docker rm -f "$APP-neighbour" >/dev/null
+
+# Ready, but without having opened the socket.
+printf '#!/bin/sh\nwhile :; do :; done\n' > "$WORK/entrypoint.sh"
+printf 'print("vX")\n' > "$WORK/ready.py"
+chmod 0755 "$WORK/entrypoint.sh"
+refuses_to_start "a backend socket it can't take over" 'Cannot take over the backend socket' 'READY:' \
+  "${SUPERVISOR_OPTS[@]}" "${ON_BRIDGE[@]}" -v "$WORK/entrypoint.sh:/entrypoint.sh:ro" \
+  -v "$WORK/ready.py:/usr/local/share/atvloadly/http-health.py:ro"
+
+for code in 3 1; do
+  printf 'import sys\nprint("made up", file=sys.stderr)\nsys.exit(%s)\n' "$code" > "$WORK/check-$code.py"
+done
+refuses_to_start "atvloadly not isolated" 'atvloadly is not isolated as expected: made up' 'READY:' \
+  "${SUPERVISOR_OPTS[@]}" "${ON_BRIDGE[@]}" -v "$WORK/check-3.py:/usr/local/share/atvloadly/check-backend.py:ro"
+refuses_to_start "an isolation check that can't finish at startup" 'atvloadly is not isolated as expected: made up' 'READY:' \
+  "${SUPERVISOR_OPTS[@]}" "${ON_BRIDGE[@]}" -v "$WORK/check-1.py:/usr/local/share/atvloadly/check-backend.py:ro"
+
 log "Saved config and environment that try to open a port"
 docker run --rm -v "$DATA:/data" --entrypoint python3 "$IMAGE" -I -c '
 import yaml
@@ -472,6 +502,11 @@ else
   fail "forced stop: ${elapsed}s, exit $code"
 fi
 docker rm -f "$APP" >/dev/null
+start_app
+
+log "HTTP checks that fail while the app runs"
+start_checking HTTP_INTERVAL=2 HTTP_RETRY=1 HTTP_TIMEOUT=2
+stops_the_app "an atvloadly that stopped answering" 'atvloadly failed 3 HTTP checks in a row' 60 'pkill -STOP -x atvloadly'
 start_app
 
 log "A service that dies stops the app"
