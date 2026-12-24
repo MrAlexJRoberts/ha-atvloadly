@@ -4,6 +4,7 @@
 ingress_check.py --base http://172.30.32.10:18099 --ingress-path /api/hassio_ingress/CItoken
 ingress_check.py --base http://172.30.32.10:18099 --expect-denied
 ingress_check.py --base http://172.30.32.10:18099 --stress
+ingress_check.py --base http://172.30.32.10:18099 --upload MIB
 ingress_check.py --scan FILE --ingress-path /api/hassio_ingress/CItoken
 
 Run it from 172.30.32.2, except --expect-denied (any other address) and --scan
@@ -188,6 +189,26 @@ def stress(client, idle=200):
     return failures
 
 
+def upload(client, mib):
+    """Sends a file of zeros, which atvloadly takes and then refuses as not an IPA."""
+    boundary = 'atvcheck'
+    head = (f'--{boundary}\r\nContent-Disposition: form-data; name="files"; filename="large.ipa"\r\n'
+            'Content-Type: application/octet-stream\r\n\r\n').encode()
+    tail = f'\r\n--{boundary}--\r\n'.encode()
+    chunk = bytes(1 << 20)
+    conn = http.client.HTTPConnection(client.host, client.port, timeout=300)
+    conn.putrequest('POST', '/api/upload')
+    conn.putheader('X-Ingress-Path', client.ingress_path)
+    conn.putheader('Content-Type', f'multipart/form-data; boundary={boundary}')
+    conn.putheader('Content-Length', str(len(head) + mib * len(chunk) + len(tail)))
+    conn.endheaders(head)
+    for _ in range(mib):
+        conn.send(chunk)
+    conn.send(tail)
+    response = conn.getresponse()
+    return response.status, response.read().decode('utf-8', errors='replace')
+
+
 def check_app(client, skip_api=False, skip_ws=False):
     failures, notes = [], []
 
@@ -265,6 +286,7 @@ def main():
     parser.add_argument('--skip-api', action='store_true')
     parser.add_argument('--skip-ws', action='store_true')
     parser.add_argument('--stress', action='store_true')
+    parser.add_argument('--upload', type=int, metavar='MIB')
     args = parser.parse_args()
 
     if args.scan:
@@ -296,6 +318,11 @@ def main():
         if not failures:
             print('PASS requests, a WebSocket upgrade and forged forwarding headers from a non-Supervisor address were denied (403)')
         return 1 if failures else 0
+
+    if args.upload:
+        status, body = upload(client, args.upload)
+        print(f'{status} {body}')
+        return 0 if status == 200 and 'No file uploaded' not in body else 1
 
     if args.stress:
         failures = stress(client)

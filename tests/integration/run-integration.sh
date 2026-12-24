@@ -11,6 +11,8 @@
 #   REQUIRE_CONFINEMENT=1  fail instead of skipping when confinement_check.py
 #                          can't run (it needs root and a C compiler)
 #   PREVIOUS_IMAGE         also update from this release and go back to it
+#   PERFORMANCE            also measure this image, and PREVIOUS_IMAGE the same way,
+#                          and write a table and JSON files to this folder
 #   BROWSER_PYTHON         also load the web UI, with this Python's Playwright
 #                          (BROWSER_EXECUTABLE, BROWSER_SCREENSHOTS)
 set -euo pipefail
@@ -572,6 +574,43 @@ assert cfg["mcp"]["enabled"] is False, cfg.get("mcp")
   rm -rf "$UPGRADE_DATA" 2>/dev/null || true
 else
   echo "SKIP  update from the previous release (set PREVIOUS_IMAGE)"
+fi
+
+if [[ -n "${PERFORMANCE:-}" ]]; then
+  # Only the upload can fail. What's normal for the figures isn't known yet.
+  log "A 1 GiB upload, and performance"
+  mkdir -p "$PERFORMANCE"
+  measured=()
+  measure() {  # measure <name>: of the app that start_app started
+    local rc=0
+    sleep 15
+    python3 -I "$HERE/performance.py" measure --container "$APP" --out "$PERFORMANCE/$1.json" -- \
+      docker run --rm --network "$NET" --ip 172.30.32.2 -v "$HERE:/checks:ro" --entrypoint python3 "$IMAGE" -I \
+      /checks/ingress_check.py --base "http://$APP_IP:18099" --ingress-path "$INGRESS_PATH" --upload 1024 || rc=$?
+    case "$rc" in
+      0) pass "a 1 GiB upload gets through the Ingress proxy ($1)"; measured+=("$PERFORMANCE/$1.json") ;;
+      3) echo "SKIP  performance ($1): it could not be measured" ;;
+      *) fail "a 1 GiB upload ($1)" ;;
+    esac
+  }
+  for name in previous this; do
+    [[ "$name" == this || -n "${PREVIOUS_IMAGE:-}" ]] || continue
+    docker rm -f "$APP" >/dev/null 2>&1 || true
+    mkdir -p "$WORK/performance-$name"
+    printf '{}' > "$WORK/performance-$name/options.json"
+    if [[ "$name" == previous ]]; then
+      START_DATA="$WORK/performance-$name" START_IMAGE="$PREVIOUS_IMAGE" start_app
+    else
+      START_DATA="$WORK/performance-$name" start_app
+    fi
+    measure "$name"
+    left="$(docker run --rm -v "$WORK/performance-$name:/data" --entrypoint find "$IMAGE" /data/tmp -type f -size +1M)"
+    [[ -z "$left" ]] && pass "nothing of the upload is left behind ($name)" || fail "left behind after the upload: $left"
+  done
+  docker rm -f "$APP" >/dev/null 2>&1 || true
+  if (( ${#measured[@]} )); then
+    python3 -I "$HERE/performance.py" table "${measured[@]}" | tee "$PERFORMANCE/performance.md" || true
+  fi
 fi
 
 if [[ -n "$CONFINE" && -n "${APPARMOR_PROFILE:-}" ]]; then
