@@ -35,6 +35,10 @@ If CI fails on one:
 
 `tests/device-checklist.md` lists what needs a real Apple TV.
 
+## Coverage
+
+The unit test job's summary shows how much of the Python code the tests reach. It's only a report. The shell scripts aren't in it: the integration test covers them.
+
 ## Containment
 
 | Service | User | Can read under `/data` |

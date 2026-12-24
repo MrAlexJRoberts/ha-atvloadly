@@ -3,6 +3,7 @@
 # SC2015: ok() always succeeds, so "test && ok || bad" is a safe if/else.
 # shellcheck disable=SC2016,SC2015
 # Usage: sudo tests/unit/run-tests.sh   (needs nginx, curl, shellcheck, PyYAML)
+# COVERAGE_PYTHON, a Python with coverage.py, also records what the Python tests cover.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -80,7 +81,9 @@ assert set(cfg["arch"]) == {"amd64", "aarch64"}, cfg["arch"]
 PY_OPTS
 
 echo "== Python unit tests"
-check "repo_tool, render-runtime-config and checkers (unittest)" python3 -I -m unittest discover -s "$HERE"
+PY_TESTS=(python3 -I)
+[[ -z "${COVERAGE_PYTHON:-}" ]] || PY_TESTS=("$COVERAGE_PYTHON" -I -m coverage run "--rcfile=$HERE/coverage.ini")
+check "repo_tool, render-runtime-config and checkers (unittest)" "${PY_TESTS[@]}" -m unittest discover -s "$HERE"
 
 echo "== Integration test script"
 # CI runs that script as an ordinary user, who can't read /data once the app has

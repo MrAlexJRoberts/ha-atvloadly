@@ -9,6 +9,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      # Some tests run Python as other users, who can't get into the runner's home.
+      COVERAGE_DIR: /tmp/coverage
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,5 +39,28 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" -color
 
+      - name: Install coverage.py
+        env:
+          COVERAGE_VERSION: 7.18.0
+        run: |
+          python3 -m venv --system-site-packages "$COVERAGE_DIR"
+          "$COVERAGE_DIR/bin/pip" install --quiet "coverage==$COVERAGE_VERSION"
+          mkdir -m 1777 "$COVERAGE_DIR/data"
+
       - name: Unit tests
-        run: sudo REQUIRE_APPARMOR=1 bash tests/unit/run-tests.sh
+        run: |
+          sudo REQUIRE_APPARMOR=1 COVERAGE_PYTHON="$COVERAGE_DIR/bin/python" \
+            COVERAGE_FILE="$COVERAGE_DIR/data/coverage" bash tests/unit/run-tests.sh
+
+      # Only a report: nothing depends on the numbers.
+      - name: Coverage of the Python code
+        if: always()
+        continue-on-error: true
+        run: |
+          coverage() {
+            sudo COVERAGE_FILE="$COVERAGE_DIR/data/coverage" "$COVERAGE_DIR/bin/python" -I -m coverage \
+              "$1" --rcfile=tests/unit/coverage.ini "${@:2}"
+          }
+          coverage combine --quiet
+          coverage report --show-missing
+          coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY"
