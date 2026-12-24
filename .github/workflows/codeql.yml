@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   analyze:
-    name: Analyze (${{ matrix.language }})
+    name: Analyse (${{ matrix.language }})
     runs-on: ubuntu-latest
     permissions:
       contents: read

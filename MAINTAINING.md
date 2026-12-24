@@ -28,10 +28,10 @@ A daily workflow opens a pull request for each new atvloadly release. Closing it
 
 If CI fails on one:
 
-- **`check-upstream-entrypoint.sh`**: upstream changed how its container starts. `run-haos.sh` runs the entrypoint unchanged and depends on it taking its config from `CONFIG_FILE`. `usbmuxd-service.sh` has to match upstream's init script.
-- **"root-absolute URL"** or **"doubled"**: the web UI no longer keeps its URLs relative to the page, which it has to for Ingress. Rewriting them in the proxy would double the path on API calls.
-- **"the profile refused something the app did"**: the new version opens or runs something that isn't in `apparmor.txt`.
-- **"atvloadly is not isolated as expected"**: it has a different listener, user or socket permissions than it should.
+- `check-upstream-entrypoint.sh`: upstream changed how its container starts. `run-haos.sh` runs the entrypoint unchanged and depends on it taking its config from `CONFIG_FILE`. `usbmuxd-service.sh` has to match upstream's init script.
+- "root-absolute URL" or "doubled": the web UI no longer keeps its URLs relative to the page, which it has to for Ingress. Rewriting them in the proxy would double the path on API calls.
+- "the profile refused something the app did": the new version opens or runs something that isn't in `apparmor.txt`.
+- "atvloadly is not isolated as expected": it has a different listener, user or socket permissions than it should.
 
 `tests/device-checklist.md` lists what needs a real Apple TV.
 

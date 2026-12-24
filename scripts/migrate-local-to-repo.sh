@@ -445,7 +445,7 @@ def swap(dst, stamp, show):
     print(f'Done (migration time {stamp}). The old target data is kept in {show(old)}.')
     print('Start the repository app and check your devices and apps before removing the local app.')
     print(f'To roll back, stop the app and run: {script} --to {dst_slug} --rollback {stamp}')
-    print(f'Once you are happy: {script} --to {dst_slug} --remove-old {stamp}')
+    print(f'To delete the old target data afterwards, run: {script} --to {dst_slug} --remove-old {stamp}')
     print('Delete the archive in /share/atvloadly-migration/ once you no longer need it.')
     return 0
 

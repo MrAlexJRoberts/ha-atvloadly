@@ -167,7 +167,7 @@ def bump_upstream(tag, digest, date=None, notes_url=None, root=ROOT):
     notes_url = notes_url or f'https://github.com/bitxeno/atvloadly/releases/tag/{tag}'
     entry = (
         f'## {version} ({date})\n\n'
-        f'- Upstream atvloadly {tag} ([release notes]({notes_url})), pinned by digest `{digest[:19]}…`. '
+        f'- Upstream atvloadly {tag} ([release notes]({notes_url})), pinned by digest `{digest[:19]}`. '
         f'Previously {old_tag}.\n\n'
     )
     write(config_path, config)
@@ -222,8 +222,8 @@ def set_repository(owner, repo, root=ROOT):
         f'{start}\n'
         f'[![Add repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)]({add_repo})\n'
         f'[![Open the app in Home Assistant](https://my.home-assistant.io/badges/supervisor_app.svg)]({open_app})\n\n'
-        f"Or add `{url}` as a repository from the app store's menu (**Repositories**). "
-        f'Home Assistant gives the app the slug `{slug}`.\n'
+        f'To add it by hand, open **Settings > Apps > Install app**, select **Repositories** in the three-dot menu '
+        f'and enter `{url}`. The app has the slug `{slug}`.\n'
         f'{end}'
     )
     readme = readme[:readme.index(start)] + links + readme[readme.index(end) + len(end):]

@@ -32,7 +32,7 @@ gh api -X POST repos/OWNER/REPO/environments/release/deployment-branch-policies 
 
 ## 3. First publish, then make the images public
 
-Pushing to `main` starts CI and Publish. When Publish has finished, open **your profile → Packages** and set `atvloadly-haos-amd64` and `atvloadly-haos-aarch64` to public under **Package settings → Change visibility**. GitHub has no API for this.
+Pushing to `main` starts CI and Publish. When Publish has finished, open **Packages** on your profile and set `atvloadly-haos-amd64` and `atvloadly-haos-aarch64` to public under **Package settings > Change visibility**. GitHub has no API for this.
 
 ## 4. Protect main
 

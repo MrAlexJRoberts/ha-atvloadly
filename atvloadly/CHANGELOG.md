@@ -32,13 +32,13 @@ To go back to 0.7.1, uninstall the app before restoring its backup. See [Updatin
 
 ## 0.6.6 (2026-12-21)
 
-- Upstream atvloadly v0.9.3 ([release notes](https://github.com/bitxeno/atvloadly/releases/tag/v0.9.3)), pinned by digest `sha256:a701e91b9b36…`. Previously v0.9.2.
+- Upstream atvloadly v0.9.3 ([release notes](https://github.com/bitxeno/atvloadly/releases/tag/v0.9.3)), pinned by digest `sha256:a701e91b9b36`. Previously v0.9.2.
 - Fixes Apple ID logins failing with `Authentication SRP error 503`. If yours failed, log in again.
 - The web UI works under Ingress without the proxy rewriting its URLs.
 
 ## 0.6.5 (2026-12-19)
 
-- Upstream atvloadly v0.9.2 ([release notes](https://github.com/bitxeno/atvloadly/releases/tag/v0.9.2)), pinned by digest `sha256:086e395a79c4…`. Previously v0.9.1.
+- Upstream atvloadly v0.9.2 ([release notes](https://github.com/bitxeno/atvloadly/releases/tag/v0.9.2)), pinned by digest `sha256:086e395a79c4`. Previously v0.9.1.
 
 ## 0.6.4 (2026-12-17)
 
@@ -60,11 +60,11 @@ Turn on **Watchdog** on the app's Info tab after updating, so the Supervisor res
 
 ## 0.6.2 (2026-12-16)
 
-- Upstream atvloadly v0.9.1 ([release notes](https://github.com/bitxeno/atvloadly/releases/tag/v0.9.1)), pinned by digest `sha256:0e0ea13d3740…`. Previously v0.9.0.
+- Upstream atvloadly v0.9.1 ([release notes](https://github.com/bitxeno/atvloadly/releases/tag/v0.9.1)), pinned by digest `sha256:0e0ea13d3740`. Previously v0.9.0.
 
 ## 0.6.1 (2026-12-14)
 
-- Upstream atvloadly v0.9.0 ([release notes](https://github.com/bitxeno/atvloadly/releases/tag/v0.9.0)), pinned by digest `sha256:b85f8a9be2a1…`. Previously v0.8.9.
+- Upstream atvloadly v0.9.0 ([release notes](https://github.com/bitxeno/atvloadly/releases/tag/v0.9.0)), pinned by digest `sha256:b85f8a9be2a1`. Previously v0.8.9.
 
 ## 0.6.0 (2026-12-14)
 
