@@ -23,6 +23,8 @@ A free Apple Account signs apps for 7 days, and allows 3 sideloaded apps per dev
 
 If one of these exits, or stops answering three checks in a row, the app stops and the log names it. Turn on **Watchdog** to have the Supervisor restart it.
 
+At startup and every 5 minutes, the app also checks that atvloadly still has its own user, no capabilities, no TCP port, and a socket that only Nginx can open. If two checks in a row find a problem, the app stops. That's usually within 6 minutes of the problem, and 7 at most. A check that can't finish is tried again every minute and never stops the app, but until one finishes there's no limit on how long a problem takes to be found.
+
 ## Options
 
 | Option | Default | Notes |
@@ -107,6 +109,8 @@ Set atvloadly up the same way as for the blueprint. If you switch to the bluepri
 - `Health check failed (1/3)` or `HTTP check failed (1/3)`: a service isn't answering. The app stops after three in a row.
 - `ERROR: Avahi exited unexpectedly (status 1)` (or another service): that service stopped, so the app stopped. A status above 128 is usually 128 plus the signal that ended it, such as 137 for SIGKILL. The app can't tell who sent the signal: if you suspect the host ran out of memory, look for `oom-kill` in the host's log.
 - `ERROR: atvloadly is not isolated as expected`: atvloadly was reachable in a way it shouldn't be, so the app stopped.
+- `ERROR: atvloadly is no longer isolated`: the same, found while the app was running.
+- `Isolation check could not finish`: the check itself failed or ran out of time, which says nothing about atvloadly. It's tried again a minute later.
 - `ERROR: No IPv4 address on the hassio bridge after 30s`: restart the app. If it persists, check the host's network under **Settings > System > Network**.
 - `ERROR: Port <port> on <address> is already in use`: another app on the host network has that port. For 5533, choose another `service_port`.
 - `mcp_enabled is on but mcp_token is missing`: MCP stays off until there's a valid token.

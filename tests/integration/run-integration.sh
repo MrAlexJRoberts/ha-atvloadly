@@ -470,6 +470,13 @@ stops_the_app "a killed Avahi" 'Avahi exited unexpectedly (status ' 40 'pkill -x
 start_app
 stops_the_app "a killed atvloadly" 'atvloadly exited unexpectedly (status 137, as after SIGKILL)' 40 'pkill -KILL -x atvloadly'
 
+log "The repeated isolation check"
+start_checking ISOLATION_INTERVAL=2 ISOLATION_RETRY=2
+sleep 10
+! app_log_has 'Isolation check' && pass "repeated isolation checks find nothing on a healthy app" || fail "isolation check on a healthy app"
+# A socket mode the check doesn't allow, set the way only root could.
+stops_the_app "a backend socket open to others" 'atvloadly is no longer isolated: ' 30 "chmod 0666 $SOCK"
+
 if [[ -n "${PREVIOUS_IMAGE:-}" ]]; then
   log "Update from the previous release ($PREVIOUS_IMAGE)"
   docker rm -f "$APP" >/dev/null 2>&1 || true

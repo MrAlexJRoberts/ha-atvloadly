@@ -360,7 +360,19 @@ take_backend_socket() {
   chmod 0660 -- "$BACKEND_SOCKET"
 }
 take_backend_socket || fail "Cannot take over the backend socket $BACKEND_SOCKET"
-reason="$(python3 -I /usr/local/share/atvloadly/check-backend.py "$UPSTREAM_PID" "$BACKEND_SOCKET" 2>&1)" \
+ISOLATION_TIMEOUT=15
+# 0 if atvloadly is isolated, 3 if it isn't. Anything else means it couldn't tell.
+isolation_check() {
+  local rc=0
+  timeout -k 2 "$ISOLATION_TIMEOUT" python3 -I /usr/local/share/atvloadly/check-backend.py \
+    "$UPSTREAM_PID" "$BACKEND_SOCKET" 2>&1 || rc=$?
+  case "$rc" in
+    124) echo "no result within ${ISOLATION_TIMEOUT}s" ;;
+    137) echo 'killed before it finished' ;;
+  esac
+  return "$rc"
+}
+reason="$(isolation_check)" \
   || fail "atvloadly is not isolated as expected: ${reason:-no detail}"
 log 'atvloadly isolation verified: Unix socket only (root:www-data 0660), no TCP listener, its own user, no capabilities'
 # Only a warning: the users and capabilities hold without it.
@@ -391,11 +403,46 @@ usbmuxd_running() {
 }
 HTTP_NEXT=$SECONDS
 APP_STATE=''
+# atvloadly could still open a port after startup. It takes two checks that found a
+# problem to stop the app, and one that couldn't finish isn't one of them. That's
+# 7 minutes at most: the interval, then two passes of the loop below and two checks,
+# with everything in them running into its time limit.
+ISOLATION_INTERVAL=300
+ISOLATION_RETRY=60
+ISOLATION_NEXT=$(( SECONDS + ISOLATION_INTERVAL ))
+ISOLATION_PROBLEMS=0
+ISOLATION_UNFINISHED=0
+check_isolation() {
+  local rc=0 found
+  found="$(isolation_check)" || rc=$?
+  found="${found//$'\n'/; }"
+  case "$rc" in
+    0)
+      (( ISOLATION_PROBLEMS + ISOLATION_UNFINISHED == 0 )) || log 'Isolation check passing again'
+      ISOLATION_PROBLEMS=0 ISOLATION_UNFINISHED=0
+      ISOLATION_NEXT=$(( SECONDS + ISOLATION_INTERVAL ))
+      ;;
+    3)
+      ISOLATION_PROBLEMS=$(( ISOLATION_PROBLEMS + 1 ))
+      (( ISOLATION_PROBLEMS < 2 )) || fail "atvloadly is no longer isolated: $found"
+      log "Isolation check found a problem, checking again: $found"
+      ISOLATION_NEXT=$SECONDS
+      ;;
+    *)
+      ISOLATION_UNFINISHED=$(( ISOLATION_UNFINISHED + 1 ))
+      case "$ISOLATION_UNFINISHED" in
+        1) log "Isolation check could not finish, trying again in ${ISOLATION_RETRY}s: $found" ;;
+        3) log "WARNING: the isolation check could not finish 3 times in a row. The app keeps running unchecked until it can: $found" ;;
+      esac
+      ISOLATION_NEXT=$(( SECONDS + ISOLATION_RETRY ))
+      ;;
+  esac
+}
 # http_state <seconds until the next check> <state: detail>
 # Writes "<now> <overdue after> <state: detail>". 15 s is one pass of the loop
 # below and 30 s is margin.
 http_state() {
-  local due=$(( EPOCHSECONDS + $1 + 15 + HTTP_TIMEOUT + 30 ))
+  local due=$(( EPOCHSECONDS + $1 + 15 + ISOLATION_TIMEOUT + HTTP_TIMEOUT + 30 ))
   printf '%s %s %s\n' "$EPOCHSECONDS" "$due" "$2" > /run/atvloadly-http-health.new \
     && mv -f /run/atvloadly-http-health.new /run/atvloadly-http-health
 }
@@ -418,6 +465,8 @@ while :; do
     log "Health check failed ($HEALTH_FAILURES/3): ${reason:-no detail}"
     (( HEALTH_FAILURES < 3 )) || fail "Health check failed 3 times in a row: ${reason:-no detail}"
   fi
+
+  (( SECONDS < ISOLATION_NEXT )) || check_isolation
 
   (( SECONDS >= HTTP_NEXT )) || continue
   if usbmuxd_running; then

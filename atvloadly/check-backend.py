@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Check, at startup, that atvloadly is isolated the way the wrapper intends.
+"""Check that atvloadly is isolated the way the wrapper intends.
 
 Usage: check-backend.py <server pid> <socket path>
 
-Prints each problem on stderr and exits 1, or exits 0 silently. Runs as root, but
-without CAP_SYS_PTRACE, so what only the server's own user can read in /proc is
-read as that user.
+Exits 0 if it is, and 3 if it isn't. Exits 1 if part of it couldn't be checked and
+the rest was fine, as Python itself does when it fails. Prints what it found on
+stderr. Runs as root, but without CAP_SYS_PTRACE, so what only the server's own user
+can read in /proc is read as that user.
 """
 import grp
 import json
@@ -21,6 +22,12 @@ GROUPS = ('atvloadly', 'usbmux', 'atvbus')
 CAP_SETS = ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')
 RUNTIME_CONFIG = '/run/atvloadly-secure-config.yaml'
 TCP_LISTEN = '0A'
+NOT_ISOLATED = 3
+UNKNOWN = 1
+
+
+class Unchecked(str):
+    """Something that couldn't be checked, so not a problem in itself."""
 
 
 def read(path):
@@ -35,7 +42,7 @@ def process_problems(pid, sock_path):
         args = read(f'/proc/{pid}/cmdline').split(b'\0')[:-1]
         env = dict(item.split(b'=', 1) for item in read(f'/proc/{pid}/environ').split(b'\0') if b'=' in item)
     except OSError as err:
-        return [f'cannot inspect process {pid}: {err.strerror or err}']
+        return [Unchecked(f'cannot inspect process {pid}: {err.strerror or err}')]
     if exe != SERVER:
         problems.append(f'process {pid} is {exe}, not {SERVER}')
     config = [args[i + 1] for i, a in enumerate(args[:-1]) if a in (b'-c', b'--config')]
@@ -56,7 +63,7 @@ def privilege_problems(pid, status_path=None):
     try:
         text = read(status_path or f'/proc/{pid}/status').decode()
     except OSError as err:
-        return [f'cannot read the status of process {pid}: {err.strerror or err}']
+        return [Unchecked(f'cannot read the status of process {pid}: {err.strerror or err}')]
     fields = dict(line.split(':', 1) for line in text.splitlines() if ':' in line)
     account = pwd.getpwnam(ACCOUNT)
     problems = []
@@ -89,9 +96,9 @@ def as_account(user, check, *args):
             try:
                 found = check(*args)
             except OSError as err:
-                found = [f'cannot check process {args[0]}: {err.strerror or err}']
+                found = [Unchecked(f'cannot check process {args[0]}: {err.strerror or err}')]
             with os.fdopen(send, 'w', encoding='utf-8') as f:
-                json.dump(found, f)
+                json.dump([[isinstance(p, Unchecked), p] for p in found], f)
             os._exit(0)
         except BaseException:
             os._exit(1)
@@ -100,8 +107,8 @@ def as_account(user, check, *args):
         text = f.read()
     _, status = os.waitpid(pid, 0)
     if os.waitstatus_to_exitcode(status) != 0:
-        return [f'the check as {user} failed']
-    return json.loads(text)
+        return [Unchecked(f'the check as {user} failed')]
+    return [Unchecked(p) if unchecked else p for unchecked, p in json.loads(text)]
 
 
 def socket_problems(sock_path):
@@ -112,7 +119,7 @@ def socket_problems(sock_path):
         try:
             st = os.lstat(path)
         except OSError as err:
-            problems.append(f'{path}: {err.strerror or err}')
+            problems.append(Unchecked(f'{path}: {err.strerror or err}'))
             continue
         if not kind(st.st_mode):
             problems.append(f'{path} is not a {"directory" if kind is stat.S_ISDIR else "socket"}')
@@ -154,7 +161,7 @@ def access_problems(sock_path):
             if connects_as(account, sock_path):
                 problems.append(f'{account} can connect to {sock_path}')
     except (KeyError, OSError) as err:
-        problems.append(str(err))
+        problems.append(Unchecked(err))
     return problems
 
 
@@ -185,7 +192,7 @@ def listener_problems(pid):
     try:
         return [f'atvloadly is listening on TCP ({addr})' for addr in listening_tcp(pid)]
     except OSError as err:
-        return [f'cannot list the sockets of process {pid}: {err.strerror or err}']
+        return [Unchecked(f'cannot list the sockets of process {pid}: {err.strerror or err}')]
 
 
 def main(argv=None):
@@ -199,7 +206,9 @@ def main(argv=None):
     problems += as_account(ACCOUNT, listener_problems, pid)
     for problem in problems:
         print(problem, file=sys.stderr)
-    return 1 if problems else 0
+    if any(not isinstance(p, Unchecked) for p in problems):
+        return NOT_ISOLATED
+    return UNKNOWN if problems else 0
 
 
 if __name__ == '__main__':

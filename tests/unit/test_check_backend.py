@@ -84,7 +84,7 @@ class TestCheckBackend(unittest.TestCase):
 
     def assertOnly(self, pid, pattern):
         code, problems = self.problems(pid)
-        self.assertEqual(code, 1)
+        self.assertEqual(code, check_backend.NOT_ISOLATED)
         self.assertEqual(len(problems), 1, problems)
         self.assertRegex(problems[0], pattern)
 
@@ -96,13 +96,13 @@ class TestCheckBackend(unittest.TestCase):
 
     def test_listen_addr_and_mcp_environment_are_reported(self):
         code, problems = self.problems(self.server(env_extra={'LISTEN_ADDR': '0.0.0.0', 'MCP_TOKEN': 'x'}))
-        self.assertEqual(code, 1)
+        self.assertEqual(code, check_backend.NOT_ISOLATED)
         self.assertTrue(any('LISTEN_ADDR is 0.0.0.0' in p for p in problems), problems)
         self.assertTrue(any('MCP_TOKEN' in p for p in problems), problems)
 
     def test_command_line_is_checked(self):
         code, problems = self.problems(self.server(args=['server', '-c', '/data/config.yaml', '--listen-addr', 'x']))
-        self.assertEqual(code, 1)
+        self.assertEqual(code, check_backend.NOT_ISOLATED)
         self.assertTrue(any("['/data/config.yaml']" in p for p in problems), problems)
         self.assertTrue(any('--listen-addr' in p for p in problems), problems)
 
@@ -115,7 +115,7 @@ class TestCheckBackend(unittest.TestCase):
     def test_a_server_running_as_root_is_reported(self):
         pid = self.server(user='root', caps='-all,+dac_override')
         code, problems = self.problems(pid)
-        self.assertEqual(code, 1)
+        self.assertEqual(code, check_backend.NOT_ISOLATED)
         self.assertTrue(any(re.match(r'server Uid is 0 0 0 0, not \d+', p) for p in problems), problems)
         self.assertTrue(any(re.match(r'server Gid is 0 0 0 0, not \d+', p) for p in problems), problems)
 
@@ -127,14 +127,14 @@ class TestCheckBackend(unittest.TestCase):
 
     def test_a_socket_left_with_its_own_user_is_reported(self):
         code, problems = self.problems(self.server(take=False))
-        self.assertEqual(code, 1)
+        self.assertEqual(code, check_backend.NOT_ISOLATED)
         self.assertTrue(any(f'{self.ACCOUNT} can connect to' in p for p in problems), problems)
         self.assertEqual(sum('(root:www-data)' in p for p in problems), 2, problems)
 
     def test_socket_mode_and_access(self):
         pid = self.server(mode=0o666)
         code, problems = self.problems(pid)
-        self.assertEqual(code, 1)
+        self.assertEqual(code, check_backend.NOT_ISOLATED)
         self.assertTrue(any('666' in p for p in problems), problems)
         self.assertFalse(any('can connect to' in p for p in problems), problems)
         os.chmod(self.dir, 0o2755)
@@ -145,18 +145,49 @@ class TestCheckBackend(unittest.TestCase):
     def test_www_data_without_access_is_reported(self):
         pid = self.server(mode=0o600)
         code, problems = self.problems(pid)
-        self.assertEqual(code, 1)
+        self.assertEqual(code, check_backend.NOT_ISOLATED)
         self.assertTrue(any('www-data (Nginx) cannot connect' in p for p in problems), problems)
 
     def test_missing_socket_is_reported(self):
         pid = self.server()
         os.unlink(self.sock)
         code, problems = self.problems(pid)
-        self.assertEqual(code, 1)
+        self.assertEqual(code, check_backend.UNKNOWN)
         self.assertTrue(any('No such file' in p for p in problems), problems)
 
     def test_a_process_that_is_gone_is_reported(self):
         self.server()
         code, problems = self.problems(2 ** 22 - 1)
-        self.assertEqual(code, 1)
+        self.assertEqual(code, check_backend.UNKNOWN)
         self.assertTrue(any('cannot inspect process' in p for p in problems), problems)
+
+    def test_a_check_that_crashes_is_unknown(self):
+        def crash():
+            raise RuntimeError
+        self.assertEqual(check_backend.as_account(self.ACCOUNT, crash), [f'the check as {self.ACCOUNT} failed'])
+        pid = self.server()
+        with mock.patch.object(check_backend, 'listener_problems', crash):
+            code, problems = self.problems(pid)
+        self.assertEqual((code, problems), (check_backend.UNKNOWN, [f'the check as {self.ACCOUNT} failed']))
+
+    def test_a_problem_counts_even_if_something_else_is_unknown(self):
+        def crash():
+            raise RuntimeError
+        pid = self.server(caps='-all,+net_raw')
+        with mock.patch.object(check_backend, 'listener_problems', crash):
+            code, problems = self.problems(pid)
+        self.assertEqual((code, len(problems)), (check_backend.NOT_ISOLATED, 2), problems)
+
+    def test_a_server_too_busy_to_answer_is_unknown(self):
+        pid = self.server()
+        with mock.patch.object(check_backend, 'connects_as', side_effect=OSError('connection test timed out')):
+            code, problems = self.problems(pid)
+        self.assertEqual((code, problems), (check_backend.UNKNOWN, ['connection test timed out']))
+
+    def test_a_crash_of_the_whole_script_is_unknown(self):
+        import subprocess
+        # This machine has no atvloadly account.
+        proc = subprocess.run([sys.executable, '-I', str(ROOT / 'atvloadly' / 'check-backend.py'), '1', self.sock],
+                              capture_output=True, text=True)
+        self.assertIn('KeyError', proc.stderr)
+        self.assertEqual(proc.returncode, check_backend.UNKNOWN)

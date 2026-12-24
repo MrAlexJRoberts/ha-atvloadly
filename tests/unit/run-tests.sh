@@ -533,6 +533,52 @@ for publish in false true; do
   fi
 done
 
+echo "== The isolation check while the app runs"
+awk '/^ISOLATION_TIMEOUT=/{f=1} f{print} f && /^\}/{exit}' "$ADDON/run-haos.sh" > "$WORK/isolation.sh"
+awk '/^ISOLATION_INTERVAL=/{f=1} f{print} f && /^\}/{exit}' "$ADDON/run-haos.sh" >> "$WORK/isolation.sh"
+sed -i -e 's/^ISOLATION_TIMEOUT=.*/ISOLATION_TIMEOUT=1/' -e "s#/usr/local/share/atvloadly/check-backend.py#$WORK/fake-check.py#" "$WORK/isolation.sh"
+# Each check takes the next answer: ok, bad, crash, hang or killed.
+cat > "$WORK/fake-check.py" <<'PY'
+import os, sys, time
+with open(os.environ['ANSWERS'], 'r+') as f:
+    answer, _, rest = f.read().partition(' ')
+    f.seek(0); f.truncate(); f.write(rest)
+if answer == 'bad':
+    print('listening on TCP', file=sys.stderr); sys.exit(3)
+if answer == 'crash':
+    raise RuntimeError('cannot look')
+if answer == 'hang':
+    time.sleep(30)
+if answer == 'killed':
+    os.kill(os.getpid(), 9)
+PY
+isolation_log() {  # isolation_log <answers>
+  printf '%s ' "$1" > "$WORK/answers"
+  ANSWERS="$WORK/answers" bash -c 'set -Eeuo pipefail
+    log() { echo "$*"; }; fail() { echo "STOP $*"; exit 1; }
+    UPSTREAM_PID=1 BACKEND_SOCKET=/sock; source "$0"
+    for _ in $1; do check_isolation; echo "next in $((ISOLATION_NEXT - SECONDS))"; done; echo RUNNING' "$WORK/isolation.sh" "$1" 2>&1
+}
+isolation() {  # isolation <answers> <what the log has>...
+  local want out
+  out="$(isolation_log "$1")" || true; shift
+  for want in "$@"; do grep -qF -- "$want" <<<"$out" || return 1; done
+}
+isolation_quiet() { [[ "$(isolation_log 'ok ok ok')" == $'next in 300\nnext in 300\nnext in 300\nRUNNING' ]]; }
+isolation_logged_twice() { [[ "$(isolation_log 'crash crash crash crash crash' | grep -c 'could not finish')" == 2 ]]; }
+check "isolation: checked every 300 s, with nothing in the log while it holds" isolation_quiet
+check "isolation: one problem is checked again on the next pass, and doesn't stop the app" \
+  isolation 'bad' 'checking again: listening on TCP' 'next in 0' RUNNING
+check "isolation: a second one does" isolation 'bad bad' 'STOP atvloadly is no longer isolated: listening on TCP'
+check "isolation: a problem that is gone the next time doesn't" isolation 'bad ok bad ok' 'Isolation check passing again' RUNNING
+check "isolation: a check that crashes doesn't stop the app, however often" \
+  isolation 'crash crash crash crash' 'trying again in 60s' 'cannot look' 'next in 60' RUNNING
+check "isolation: one that hangs is cut off, and doesn't either" isolation 'hang hang' 'no result within 1s' 'next in 60' RUNNING
+check "isolation: a killed check isn't reported as a slow one" isolation 'killed' 'killed before it finished' 'next in 60' RUNNING
+check "isolation: that is logged the first and third time only" isolation_logged_twice
+check "isolation: an unfinished check between two problems doesn't hide them" \
+  isolation 'bad crash bad' 'STOP atvloadly is no longer isolated'
+
 echo "== Interface and address detection"
 awk '/^default_route_iface\(\) \{/{f=1} f{print} f && /^\}/{exit}' "$ADDON/run-haos.sh" > "$WORK/route.sh"
 # shellcheck source=/dev/null
