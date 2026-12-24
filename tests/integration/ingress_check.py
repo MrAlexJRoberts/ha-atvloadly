@@ -59,19 +59,19 @@ def find_problems(text, ingress_path, name):
             # The client still resolves it against "./", so the path would double.
             if axios_url:
                 problems.append(f'{name}: axios URL {m.group(2)!r} already carries the Ingress path; '
-                                f'with baseURL "./" it is requested with the path doubled: …{context(m.start())}…')
+                                f'with baseURL "./" it is requested with the path doubled: {context(m.start())}')
             continue
         if axios_url and m.group(2).startswith('/api/'):
             continue
-        problems.append(f'{name}: root-absolute URL {m.group(2)!r}: …{context(m.start())}…')
+        problems.append(f'{name}: root-absolute URL {m.group(2)!r}: {context(m.start())}')
     for m in LOCATION_HOST.finditer(text):
         window = text[m.end():m.end() + 80]
         if '/ws/' in window and ingress_path not in window:
-            problems.append(f'{name}: WebSocket URL built from location.host without the Ingress path: …{context(m.start())}…')
+            problems.append(f'{name}: WebSocket URL built from location.host without the Ingress path: {context(m.start())}')
     for m in PRELOAD_BASE.finditer(text):
-        problems.append(f'{name}: Vite preload base "/" not rewritten: …{context(m.start())}…')
+        problems.append(f'{name}: Vite preload base "/" not rewritten: {context(m.start())}')
     for m in ROOT_LINK.finditer(text):
-        problems.append(f'{name}: link to the server root: …{context(m.start())}…')
+        problems.append(f'{name}: link to the server root: {context(m.start())}')
     return problems
 
 

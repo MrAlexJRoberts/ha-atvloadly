@@ -350,9 +350,7 @@ jobs:
               provenance+=("- $arch: built before images were attested, so there is no attestation.")
             fi
           done
-          provenance+=('' 'To check an image yourself, with the GitHub CLI:' '' '```' \
-            "gh attestation verify oci://${IMAGE_TEMPLATE//\{arch\}/amd64}:$VERSION --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/build.yml" \
-            '```')
+          provenance+=('' "See [Verifying an image](https://github.com/$GITHUB_REPOSITORY/blob/main/SECURITY.md#verifying-an-image).")
           {
             python3 -I scripts/repo_tool.py changelog-section "$VERSION"
             echo

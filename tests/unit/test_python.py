@@ -1694,9 +1694,9 @@ class TestTrivyReport(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as out:
             trivy_report.main(['release-notes', str(good), str(self.tmp / 'failed.json')])
         notes = out.getvalue()
-        self.assertIn('- **amd64**: added by this app: 1 critical, 0 high, 2 in all; inherited from upstream: '
+        self.assertIn('- amd64: added by this app: 1 critical, 0 high, 2 in all; inherited from upstream: '
                       '0 critical, 1 high, 3 in all (2 with a fix available).', notes)
-        self.assertIn('- **aarch64**: scan incomplete, no counts given (DB download timed out)', notes)
+        self.assertIn('- aarch64: scan incomplete, no counts given (DB download timed out)', notes)
 
 
 NPM_AUDIT = {
@@ -2801,8 +2801,8 @@ class TestSecurityMonitor(unittest.TestCase):
         controls = [{'path': p, 'sha256': security_monitor.file_fingerprint(self.release_tree, p)}
                     for p in security_monitor.ACCESS_CONTROLS]
         cases = {
-            'digest': ({}, {'digest': 'f' * 64}, 'assessed for upstream image sha256:eeeeeeeeeeee…, the release pins '
-                                                  'sha256:ffffffffffff…'),
+            'digest': ({}, {'digest': 'f' * 64}, 'assessed for upstream image sha256:eeeeeeeeeeee, the release pins '
+                                                  'sha256:ffffffffffff'),
             'control changed': ({'wrapper_controls': controls}, {'proxy': 'allow all;\n'},
                                 'relies on atvloadly/ingress-nginx.conf.template, which in the release differs from the one assessed'),
             'control gone': ({'wrapper_controls': [{'path': 'atvloadly/gone.conf', 'sha256': 'a' * 64}]}, {},

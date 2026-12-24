@@ -258,7 +258,7 @@ def summary(args):
                   f"not called, {len(by_level['required'])} required only.")
         if go:
             md += ['', '| Advisory | Module | Version | Fixed in | Level |', '|---|---|---|---|---|']
-            md += [f"| {e['id']} | {e['module']} | {e['version']} | {e['fixed'] or '—'} | {e['level']} |" for e in go]
+            md += [f"| {e['id']} | {e['module']} | {e['version']} | {e['fixed'] or 'none yet'} | {e['level']} |" for e in go]
         md.append('')
     md.append("These are upstream's dependencies: reported here, fixed upstream, and not a reason to block a release.")
     with open(args.markdown, 'w', encoding='utf-8') as f:
@@ -302,7 +302,7 @@ def release_notes(path):
                      + (f" ({', '.join(called)})" if called else '')
                      + f", {sum(e['level'] == 'imported' for e in go)} imported but not called, "
                      f"{sum(e['level'] == 'required' for e in go)} required only. Standard library: see the image scan.")
-    lines.append('- The raw reports are attached. These are reported to upstream and do not block a release.')
+    lines.append("- The raw reports are attached. Findings in upstream's dependencies do not block a release.")
     print('\n'.join(lines))
     return 0
 

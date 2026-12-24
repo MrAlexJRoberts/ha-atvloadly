@@ -380,7 +380,7 @@ def release_images(image_template, version, scan_dir, commit='', run=subprocess.
         except (OSError, ValueError) as err:
             raise ToolError(f'no usable {what} ({name}): {err}')
 
-    lines = ['### Images', '', 'Each version tag points at exactly the image that was tested and scanned:', '']
+    lines = ['### Images', '', 'Each version tag points at the image that was tested and scanned:', '']
     for arch in ARCHES:
         image = image_template.replace('{arch}', arch)
         digest = image_state(f'{image}:{version}', run)

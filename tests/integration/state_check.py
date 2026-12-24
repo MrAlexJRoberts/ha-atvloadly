@@ -174,7 +174,7 @@ def permissions(args):
     for f in failures[:40]:
         print(f'FAIL  {f}')
     if len(failures) > 40:
-        print(f'FAIL  …and {len(failures) - 40} more')
+        print(f'FAIL  and {len(failures) - 40} more')
     if not failures:
         print(f"PASS  {checked} entries under /data belong to the right user and are closed to the others; so are the "
               "runtime secrets and each service's socket")
