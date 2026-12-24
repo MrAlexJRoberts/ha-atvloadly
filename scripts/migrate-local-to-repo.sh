@@ -1,43 +1,16 @@
 #!/usr/bin/env bash
-# Move the data of a local install (local_atvloadly) to the repository install
-# of the app, so pairing records, Apple account sessions, signing identities
-# and installed-app records carry over.
+# Copies the data of a local install (local_atvloadly) to the repository install.
+# Run it on the Home Assistant host with both apps stopped, from the Advanced SSH
+# & Web Terminal app with Protection mode off.
 #
-# Run it on the Home Assistant host from the Advanced SSH & Web Terminal app
-# with Protection mode off (it needs Docker). Stop both apps first.
-#
-# Usage:
 #   migrate-local-to-repo.sh --to <slug> [--from local_atvloadly] [--apply]
 #   migrate-local-to-repo.sh --to <slug> --rollback <time>
 #   migrate-local-to-repo.sh --to <slug> --remove-old <time>
 #
-# Without --apply it only checks and prints what it would do. With --apply it:
-#   - archives the source data to /share/atvloadly-migration/ (folder 0700,
-#     archive 0600: it holds Apple account sessions and signing keys);
-#   - copies the source data into a new staging folder next to the target and
-#     checks the copy (every file's SHA-256, and SQLite's quick_check on the
-#     database);
-#   - checks again that both apps are still stopped;
-#   - keeps the target's own options.json (its configuration);
-#   - swaps the staging folder in, keeping the old target folder as
-#     <slug>.pre-migration-<time> for rollback.
-# The source is never changed. The target's other files are replaced, not
-# merged, so no stale database or WAL file from the target survives. Folders
-# atvloadly rebuilds on every start are not copied.
-#
-# One run at a time: a single helper process holds a lock on the Supervisor's
-# app data from its first check to the end of the swap (or of a rollback or
-# removal), and any other run is refused meanwhile. The lock only excludes
-# other runs of this script. It cannot stop the Supervisor itself starting
-# an app, for example for a scheduled backup, so keep both apps stopped until
-# the script has finished; it checks once more just before the swap.
-#
-# --rollback <time> puts the pre-migration folder of that run back (the
-# migrated data is kept as <slug>.migrated-<time>), including after a run
-# that stopped halfway through the swap and left no target folder.
-# --remove-old <time> deletes the folders that run kept once you no longer
-# need them, and refuses while the target folder is missing. <time> is the
-# YYYYMMDD-HHMMSS the migration printed.
+# Without --apply it only checks. The source is never changed, and the target's
+# old folder is kept as <slug>.pre-migration-<time> until --remove-old. An archive
+# with the Apple account sessions and signing keys is left in
+# /share/atvloadly-migration.
 set -euo pipefail
 
 FROM=local_atvloadly
@@ -51,7 +24,7 @@ while [[ $# -gt 0 ]]; do
     --to) TO="${2:?--to needs a slug}"; shift 2 ;;
     --apply) APPLY=true; shift ;;
     --rollback|--remove-old) ACTION="${1#--}"; STAMP="${2:?$1 needs the time the migration printed}"; shift 2 ;;
-    -h|--help) sed -n '2,35p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,13s/^# \{0,1\}//p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -63,11 +36,8 @@ slug_re='^[a-z0-9_]+$'
 [[ "$STAMP" =~ ^[0-9]{8}-[0-9]{6}$ ]] || { echo "the time must look like 20261217-101500" >&2; exit 2; }
 command -v docker >/dev/null || { echo "docker not found: run this from the SSH app with Protection mode off" >&2; exit 1; }
 
-# Capture the list first: with pipefail, "docker ps | grep -q" can fail on
-# SIGPIPE even when the name matched, which would hide a running app. The
-# callers use this in a condition, where set -e does not apply, so a failed
-# docker ps must be checked here: an empty list from a failed command would
-# otherwise read as "both apps stopped".
+# A failed docker ps has to be caught here: an empty list would read as "both apps
+# stopped", and set -e doesn't apply in a condition.
 apps_stopped() {
   local running slug name
   if ! running="$(docker ps --format '{{.Names}}')"; then
@@ -85,14 +55,11 @@ apps_stopped() {
 }
 apps_stopped || exit 1
 
-# The Supervisor's own image is always present and has Python.
+# The Supervisor's image is always there and has Python.
 HELPER="$(docker inspect hassio_supervisor --format '{{.Config.Image}}')"
 
-# The helper's code goes on its command line, so its standard input is free
-# for the one question it asks during --apply (see below).
+# On the command line, because the helper needs its standard input.
 HELPER_CODE="$(cat <<'IN_HELPER'
-"""Migration helper. Runs as root in the Supervisor image, with the
-Supervisor's data folder at SV_ROOT (default /sv)."""
 import fcntl
 import hashlib
 import os
@@ -102,18 +69,16 @@ import sys
 import tarfile
 import tempfile
 
-# The folders the app's backup_exclude leaves out: atvloadly's entrypoint
-# rebuilds them on every start, or they only hold work in progress.
+# What the app's backup_exclude leaves out.
 REBUILT = {'tmp', 'PlumeImpactor/lib', 'PlumeImpactor/backups/.staging', 'DeveloperDiskImages'}
 SQLITE_HEADER = b'SQLite format 3\x00'
 
 
 class Refused(Exception):
-    """The migration cannot go ahead; nothing has been changed."""
+    """Nothing has been changed."""
 
 
 def real_dir(path, what):
-    """Fail unless path is a directory itself, not a symlink to one."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -124,16 +89,14 @@ def real_dir(path, what):
 
 
 def escapes(rel, target):
-    """True if a relative symlink at rel would point outside the data."""
     resolved = os.path.normpath(os.path.join(os.path.dirname(rel), target))
     return resolved == '..' or resolved.startswith('../')
 
 
 def scan(src):
-    """List what to copy, without following links.
-
-    Returns (entries, skipped, problems). entries are (rel, kind, lstat,
-    link target) in copy order, parents first."""
+    """Returns (entries, skipped, problems). entries are (rel, kind, lstat, link target),
+    parents first.
+    """
     entries, skipped, problems = [], [], []
 
     def walk(rel):
@@ -166,8 +129,7 @@ def scan(src):
 
 
 def copy_file(s, d):
-    """Copy one regular file; never follows a link at either end. Returns the
-    SHA-256 of what was read."""
+    """Never follows a link at either end. Returns the SHA-256 of what was read."""
     digest = hashlib.sha256()
     fi = os.open(s, os.O_RDONLY | os.O_NOFOLLOW)
     try:
@@ -196,7 +158,7 @@ def sha256_of(path):
 
 
 def copy_tree(src, staging, entries):
-    """Copy the entries; returns each file's SHA-256 as read from the source."""
+    """{path: SHA-256 as read from the source}"""
     digests = {}
     for rel, kind, st, target in entries:
         d = os.path.join(staging, rel)
@@ -209,8 +171,8 @@ def copy_tree(src, staging, entries):
         os.chown(d, st.st_uid, st.st_gid, follow_symlinks=False)
         if kind == 'file':
             os.chmod(d, stat.S_IMODE(st.st_mode))
-    # Directory modes and all times last, deepest first, so writing into a
-    # directory does not change its time and read-only modes do not get in the way.
+    # Modes and times last, deepest first, so writing into a directory doesn't change
+    # its time.
     for rel, kind, st, _ in reversed(entries):
         d = os.path.join(staging, rel)
         if kind == 'dir':
@@ -220,9 +182,7 @@ def copy_tree(src, staging, entries):
 
 
 def check_database(staging):
-    """SQLite's quick_check on a throwaway copy of app.db and its WAL, so
-    the WAL is applied as atvloadly would apply it while the staged files stay
-    exactly as copied. Skipped, with a note, if Python has no sqlite3."""
+    """On a throwaway copy, because applying the WAL changes the file."""
     db = os.path.join(staging, 'app.db')
     if not os.path.lexists(db) or os.path.getsize(db) == 0:
         return
@@ -264,7 +224,6 @@ def verify(staging, entries, digests):
 
 
 def archive(src, src_slug, out, stamp):
-    """Archive the source, readable by root only."""
     os.makedirs(out, mode=0o700, exist_ok=True)
     if not stat.S_ISDIR(os.lstat(out).st_mode):
         raise Refused(f'{out} is not a plain directory')
@@ -285,8 +244,7 @@ def archive(src, src_slug, out, stamp):
 
 
 def lock(base):
-    """Hold an exclusive lock on the app data folder for this run. The lock
-    goes with the process, so a killed run never leaves it held."""
+    """The lock goes with the process, so a killed run never leaves it held."""
     fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -300,9 +258,7 @@ def rollback(dst, stamp, show):
     old, moved = f'{dst}.pre-migration-{stamp}', f'{dst}.migrated-{stamp}'
     base, slug = os.path.dirname(dst), os.path.basename(dst)
     if not os.path.lexists(dst):
-        # A run stopped between the two renames of its swap (or of a
-        # rollback): the target folder is gone, so there is nothing to set
-        # aside. Put that run's pre-migration folder back as it is.
+        # A run was stopped between the swap's two renames.
         if not os.path.lexists(old):
             others = sorted(n for n in os.listdir(base) if n.startswith(f'{slug}.pre-migration-'))
             hint = f'; found {", ".join(others)}: use its time' if others else ''
@@ -351,8 +307,7 @@ def remove_old(dst, stamp, show):
 
 
 def stdin_answer():
-    """The script's answer to READY-TO-SWAP: one line on standard input.
-    End of input (the script stopped) counts as no."""
+    """End of input means the script stopped, and counts as no."""
     return sys.stdin.readline().strip()
 
 
@@ -371,8 +326,7 @@ def main(env=os.environ, answer=stdin_answer):
         return '/mnt/data/supervisor' + path[len(root):] if path.startswith(root) else path
 
     src, dst = os.path.join(base, src_slug), os.path.join(base, dst_slug)
-    # Held until this process ends: from the first check to the end of the
-    # swap, so no other run can touch these folders in between.
+    # Until this process ends, so no other run can touch these folders.
     held = lock(base)
     try:
         if action == 'rollback':
@@ -396,15 +350,12 @@ def main(env=os.environ, answer=stdin_answer):
 
 
 def prepare(src, dst, src_slug, dst_slug, root, base, stamp, apply, show):
-    """Check, and with --apply archive and copy into the staging folder.
-    Returns the staging folder, or None after a dry run."""
+    """Returns the staging folder, or None after a dry run."""
     staging = f'{dst}.migrating-{stamp}'
     old = f'{dst}.pre-migration-{stamp}'
     out = os.path.join(root, 'share', 'atvloadly-migration')
 
-    # Leftovers of an interrupted run are this script's own staging folders.
-    # A run that is still going holds the lock, which this one now has, so
-    # any staging folder here belongs to a run that has stopped.
+    # This run has the lock, so any staging folder here is a stopped one's.
     for name in sorted(os.listdir(base)):
         if name.startswith(f'{dst_slug}.migrating-'):
             print(f'Removing the staging folder of an interrupted run: {name}')
@@ -431,8 +382,7 @@ def prepare(src, dst, src_slug, dst_slug, root, base, stamp, apply, show):
         print(f'Not copied:     {s}')
     if problems:
         raise Refused('the source holds entries that cannot be copied safely:\n  ' + '\n  '.join(problems))
-    # The copy goes next to the target and the archive into /share; often the
-    # same filesystem. The archive is compressed, but allow for its full size.
+    # Often the same filesystem. Allow for the archive at its full size.
     share = os.path.join(root, 'share')
     need = {}
     for where in (base, share):
@@ -461,8 +411,7 @@ def prepare(src, dst, src_slug, dst_slug, root, base, stamp, apply, show):
 
 
 def swap(dst, stamp, show):
-    """Swap the checked copy of this run in, keeping the target's options.json
-    and the old target folder for rollback. Called with the lock held."""
+    """Called with the lock held."""
     staging, old = f'{dst}.migrating-{stamp}', f'{dst}.pre-migration-{stamp}'
     real_dir(staging, 'checked copy of that run')
     dst_st = real_dir(dst, 'target data')
@@ -509,7 +458,7 @@ if __name__ == '__main__':
 IN_HELPER
 )"
 
-helper() {  # helper: runs the helper with this run's settings
+helper() {
   docker run --rm -i \
     -v /mnt/data/supervisor:/sv \
     -e FROM="$FROM" -e TO="$TO" -e APPLY="$APPLY" -e ACTION="$ACTION" -e STAMP="$STAMP" \
@@ -521,11 +470,8 @@ if [[ "$ACTION" != migrate || "$APPLY" != true ]]; then
   exit
 fi
 
-# --apply: the helper archives and copies, prints READY-TO-SWAP and waits,
-# still holding its lock. The copy can take a while, so check here that
-# neither app was started meanwhile, then answer SWAP or ABORT. If this
-# script stops before answering, the helper reads end of input, aborts and
-# removes its copy, and nothing in the target changes.
+# The copy can take a while, so once it's done, check neither app was started
+# before answering SWAP. The helper aborts if this script dies.
 PIPES="$(mktemp -d)"
 trap 'rm -rf "$PIPES"' EXIT
 mkfifo "$PIPES/answer" "$PIPES/output"

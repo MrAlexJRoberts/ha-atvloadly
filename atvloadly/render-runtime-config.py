@@ -2,25 +2,10 @@
 """Render atvloadly's runtime config from the persisted one.
 
 Usage: ATV_MCP_TOKEN=<token> render-runtime-config.py <persisted config.yaml> <runtime config>
-           --listen-socket <path> --mcp-enabled true|false
+         --listen-socket <path> --mcp-enabled true|false
 
-The persisted /data/config.yaml is never modified. The runtime copy:
-  - sets server.listen_addr to unix:<path>, so atvloadly serves only on a Unix
-    socket in a container-private directory, which the wrapper's Nginx reaches
-    and no other process on the host network can (atvloadly v0.9.3+);
-  - enables MCP only when the app option asks for it and a token is set (the
-    mcp_token option, or mcp.token already in the persisted config), so the
-    endpoint is never open without one. The Ingress proxy blocks /mcp anyway.
-The token comes from the ATV_MCP_TOKEN environment variable rather than the
-command line, which other processes can read. The effective MCP state is
-printed on stdout as mcp=on or mcp=off, so the caller only opens the MCP
-listener when atvloadly will actually serve MCP.
-
-The runtime copy is written to a new 0600 file in the same directory and
-renamed into place, so an existing file's mode or a symlink at the destination
-never carries over, and readers never see a half-written file. Duplicate keys
-are rejected, as upstream's YAML parser does. Errors name the line and column,
-never the content. The result is read back and checked.
+Sets the listen address to the socket, turns MCP on only with a token, and prints
+mcp=on or mcp=off. Errors never include the config's content.
 """
 import argparse
 import os
@@ -31,15 +16,13 @@ import tempfile
 
 import yaml
 
-# Long enough not to be guessed; no whitespace, since it is sent in a header.
+# No whitespace, since it is sent in a header.
 TOKEN_RE = re.compile(r'\S{16,}')
-# An absolute path of safe characters, short enough for sockaddr_un (108 bytes
-# including the terminating NUL).
+# Short enough for sockaddr_un, which is 108 bytes with the NUL.
 SOCKET_RE = re.compile(r'/[A-Za-z0-9._/-]{1,105}')
 
 
 class UniqueKeyLoader(yaml.SafeLoader):
-    """SafeLoader that rejects a key defined twice in one mapping."""
 
     def construct_mapping(self, node, deep=False):
         seen = set()
@@ -57,7 +40,6 @@ class UniqueKeyLoader(yaml.SafeLoader):
 
 
 def describe(err):
-    """A YAML error as problem and position only: never the offending text."""
     if isinstance(err, yaml.MarkedYAMLError):
         mark = err.problem_mark or err.context_mark
         what = err.problem or err.context or 'invalid YAML'
@@ -68,7 +50,6 @@ def describe(err):
 
 
 def write_private(dest, cfg):
-    """Write cfg to dest as a new 0600 file, atomically."""
     directory = os.path.dirname(os.path.abspath(dest))
     fd, tmp = tempfile.mkstemp(dir=directory, prefix='.runtime-config-')
     try:
@@ -132,7 +113,6 @@ def main(argv=None):
 
     try:
         with open(args.source, encoding='utf-8') as f:
-            # UniqueKeyLoader is a SafeLoader: no Python objects are built.
             cfg = render(yaml.load(f, Loader=UniqueKeyLoader), requested,  # nosec B506
                          os.environ.get('ATV_MCP_TOKEN', ''), args.listen_socket)
     except yaml.YAMLError as err:

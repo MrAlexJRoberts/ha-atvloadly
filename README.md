@@ -7,7 +7,7 @@
 **Sideload apps on Apple TV and iPhone from Home Assistant.**<br>
 [atvloadly](https://github.com/bitxeno/atvloadly) can refresh your apps automatically before their signatures expire.
 
-**[Open the interactive setup guide →](https://mralexjroberts.github.io/ha-atvloadly/)**
+[Setup guide](https://mralexjroberts.github.io/ha-atvloadly/)
 
 [Install](#install-in-home-assistant) &nbsp;·&nbsp; [Pair a device](#pair-a-device) &nbsp;·&nbsp; [Configure notifications](#configure-notifications) &nbsp;·&nbsp; [Troubleshooting](#troubleshooting) &nbsp;·&nbsp; [Documentation](atvloadly/DOCS.md) &nbsp;·&nbsp; [Changelog](atvloadly/CHANGELOG.md)
 
@@ -131,22 +131,7 @@ To report a vulnerability privately, see the [security policy](SECURITY.md).
 
 ## Project and licence
 
-<details>
-<summary><strong>Repository guide for contributors</strong></summary>
-
-Read the [maintenance guide](MAINTAINING.md) for local test commands and the release process.
-
-| Directory | What's inside |
-| --- | --- |
-| [`atvloadly/`](atvloadly/) | Home Assistant configuration, Nginx Ingress gateway, private Avahi discovery and watchdog |
-| [`tests/unit/`](tests/unit/) | Offline tests for configuration, startup scripts and the Ingress proxy |
-| [`tests/integration/`](tests/integration/) | Tests that load the web UI through Ingress with a simulated Supervisor |
-| [`blueprints/`](blueprints/) | The notifications blueprint for Home Assistant |
-| [`tests/blueprint/`](tests/blueprint/) | Tests of the blueprint in a real Home Assistant, and of the setup guide's notification tools |
-| [`scripts/`](scripts/) | Versioning, upstream image pinning, packaging, data migration, scan reports and the daily security check |
-| [`.github/workflows/`](.github/workflows/) | CI, security lint, vulnerability scans, attested image publishing, and daily upstream and security checks |
-
-</details>
+For local test commands and the release process, see the [maintenance guide](MAINTAINING.md).
 
 This unofficial Home Assistant app has no affiliation with Apple or the author of [atvloadly](https://github.com/bitxeno/atvloadly).
 

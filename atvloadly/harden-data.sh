@@ -1,17 +1,13 @@
 #!/usr/bin/env bash
-# Restrict the app's secrets under the data folder to root, at every start.
+# Usage: harden-data.sh [data-folder]
 #
-# Usage: harden-data.sh [data-folder]   (default /data; the unit tests pass
-#                                        a scratch folder)
+# Sets who owns what under /data, before any service starts:
+#   root       options.json, config.yaml, machine-id
+#   usbmux     lockdown (atvloadly is in its group)
+#   atvloadly  everything else
 #
-# Only the known upstream credentials, SQLite files, signing keys, Apple
-# account sessions and pairing records are touched. IPA and app storage are
-# not walked, and files owned by other service accounts are left alone.
-#
-# chown and chmod, run as root, follow symlinks. So no sensitive path, and no
-# folder between the data folder and it, may be a symlink: a link anywhere on
-# the way would send them to another file. Every path is checked before
-# anything below it is changed, and a link stops the app.
+# It runs as root on files the services can change, so it stops at a symlink on
+# the way to anything sensitive instead of following it.
 set -euo pipefail
 
 ROOT="${1:-/data}"
@@ -21,8 +17,6 @@ fail() { log "ERROR: $*" >&2; exit 1; }
 [[ ! -L "$ROOT" ]] || fail 'Persistent data directory must not be a symlink'
 [[ -d "$ROOT" ]] || fail "Persistent data directory is not a folder: $ROOT"
 
-# Each folder from just below $ROOT down to the path's parent must be a real
-# folder, if it exists.
 check_parents() {
   local rel="${1#"$ROOT"/}" dir="$ROOT" part
   local -a parts
@@ -36,52 +30,61 @@ check_parents() {
     [[ -d "$dir" ]] || fail "Not a folder, above a sensitive path: $dir"
   done
 }
-harden_file() {
+harden_file() {  # harden_file <path> <owner:group> <mode>
   local path="$1"
   check_parents "$path"
   [[ ! -L "$path" ]] || fail "Sensitive file must not be a symlink: $path"
-  [[ ! -e "$path" ]] || { [[ -f "$path" ]] || fail "Sensitive path is not regular: $path"; chown root:root "$path"; chmod 0600 "$path"; }
+  [[ ! -e "$path" ]] || { [[ -f "$path" ]] || fail "Sensitive path is not regular: $path"; chown "$2" "$path"; chmod "$3" "$path"; }
 }
-harden_dir() {
+harden_dir() {  # harden_dir <path> <owner:group> <mode>
   local dir="$1"
   check_parents "$dir"
   [[ ! -L "$dir" ]] || fail "Sensitive directory must not be a symlink: $dir"
-  [[ ! -e "$dir" ]] || { [[ -d "$dir" ]] || fail "Sensitive path is not directory: $dir"; chown root:root "$dir"; chmod 0700 "$dir"; }
+  [[ ! -e "$dir" ]] || { [[ -d "$dir" ]] || fail "Sensitive path is not directory: $dir"; chown "$2" "$dir"; chmod "$3" "$dir"; }
 }
+ATV=atvloadly:atvloadly
+MUX=usbmux:usbmux
 
-chown root:root "$ROOT"
-chmod 0700 "$ROOT"
-# The PlumeImpactor folder first: it holds plumesign's Apple account sessions
-# and the pairing records, so it must be checked before anything in it. It is
-# closed, but not walked: it also holds the signing libraries.
-harden_dir "$ROOT/PlumeImpactor"
-for sensitive in app.db app.db-wal app.db-shm settings.json config.yaml machine-id PlumeImpactor/accounts.json; do
-  harden_file "$ROOT/$sensitive"
+chown root:atvloadly "$ROOT"
+chmod 1771 "$ROOT"
+# First, as it holds the account sessions and pairing records.
+harden_dir "$ROOT/PlumeImpactor" "$ATV" 0700
+for sensitive in app.db app.db-wal app.db-shm settings.json PlumeImpactor/accounts.json; do
+  harden_file "$ROOT/$sensitive" "$ATV" 0600
 done
-# atvloadly's signing keys.
 for keydir in keys signing certs certificates; do
   keydir="$ROOT/$keydir"
-  harden_dir "$keydir"
+  harden_dir "$keydir" "$ATV" 0700
   if [[ -d "$keydir" ]]; then
-    # Symlinked key paths are not accepted, including nested entries.
     if find "$keydir" -mindepth 1 -type l -print -quit | grep -q .; then
       fail "Symlink present in protected signing directory: $keydir"
     fi
-    # Deliberately only top-level files; never follow links or change user IPAs.
-    while IFS= read -r -d '' keyfile; do harden_file "$keyfile"; done \
+    while IFS= read -r -d '' keyfile; do harden_file "$keyfile" "$ATV" 0600; done \
       < <(find "$keydir" -maxdepth 1 -type f -print0)
   fi
 done
-# The device pairing records: the same, except that a link inside is left
-# alone and logged rather than stopping the app, since these folders aren't
-# ours. find doesn't follow links, so only regular files are changed.
-for recorddir in PlumeImpactor/pairing_files lockdown; do
-  recorddir="$ROOT/$recorddir"
-  harden_dir "$recorddir"
-  [[ -d "$recorddir" ]] || continue
-  if find "$recorddir" -mindepth 1 -type l -print -quit | grep -q .; then
-    log "Leaving the symlink(s) in $recorddir alone; only regular files are restricted"
+# A link inside one of these is logged and left alone.
+harden_records() {  # harden_records <folder> <owner:group> <folder mode> <file mode>
+  local dir="$ROOT/$1" recordfile
+  harden_dir "$dir" "$2" "$3"
+  [[ -d "$dir" ]] || return 0
+  if find "$dir" -mindepth 1 -type l -print -quit | grep -q .; then
+    log "Leaving the symlink(s) in $dir alone; only regular files are restricted"
   fi
-  while IFS= read -r -d '' recordfile; do harden_file "$recordfile"; done \
-    < <(find "$recorddir" -maxdepth 1 -type f -print0)
+  while IFS= read -r -d '' recordfile; do harden_file "$recordfile" "$2" "$4"; done \
+    < <(find "$dir" -maxdepth 1 -type f -print0)
+}
+harden_records PlumeImpactor/pairing_files "$ATV" 0700 0600
+[[ -e "$ROOT/lockdown" || -L "$ROOT/lockdown" ]] || mkdir -m 0770 "$ROOT/lockdown"
+harden_records lockdown "$MUX" 0770 0640
+
+# Files are still root's after a restore, or an update from before 0.7.2.
+find -P "$ROOT" -xdev -mindepth 1 \
+  \( -path "$ROOT/lockdown" -o -path "$ROOT/options.json" -o -path "$ROOT/config.yaml" -o -path "$ROOT/machine-id" \) -prune -o \
+  \( ! -user atvloadly -o ! -group atvloadly \) -exec chown -h "$ATV" {} +
+find -P "$ROOT" -xdev -mindepth 1 -maxdepth 1 ! -type l ! -path "$ROOT/lockdown" -perm /077 -exec chmod go-rwx {} +
+
+# Last, because the pass above follows a hard link to one of these.
+for private in options.json config.yaml machine-id; do
+  harden_file "$ROOT/$private" root:root 0600
 done

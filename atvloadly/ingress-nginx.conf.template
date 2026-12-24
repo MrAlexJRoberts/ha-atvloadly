@@ -1,13 +1,7 @@
-# Rendered at app startup: {{BACKEND_SOCKET}} is atvloadly's Unix socket, in a
-# container-private directory that only root and this Nginx's www-data workers
-# can enter, and {{INGRESS_LISTEN}} is the Ingress listen address (normally the
-# hassio bridge gateway, 172.30.32.1:18099, so TCP/18099 is not reachable from
-# the LAN). Only the Supervisor Ingress proxy (172.30.32.2) is admitted.
-# atvloadly has no TCP listener, so nothing else on the host network reaches it.
-user www-data;
+# No "user" line: run-haos.sh starts Nginx as www-data already.
 worker_processes 1;
-pid /run/nginx-atvloadly.pid;
-error_log /dev/stderr warn;
+pid /run/nginx-atvloadly/nginx.pid;
+error_log stderr warn;
 events { worker_connections 512; }
 http {
     access_log off;
@@ -15,6 +9,10 @@ http {
     client_max_body_size 4g;
     proxy_temp_path /run/nginx-atvloadly/proxy_temp;
     client_body_temp_path /run/nginx-atvloadly/client_temp;
+    # Not used, but Nginx creates them at startup wherever they point.
+    fastcgi_temp_path /run/nginx-atvloadly/fastcgi_temp;
+    uwsgi_temp_path /run/nginx-atvloadly/uwsgi_temp;
+    scgi_temp_path /run/nginx-atvloadly/scgi_temp;
     map $http_upgrade $atv_connection_upgrade {
         default upgrade;
         '' close;
@@ -22,28 +20,15 @@ http {
     upstream atvloadly_backend {
         server unix:{{BACKEND_SOCKET}};
     }
-    # The MCP-only listener when MCP is on (mcp-nginx.conf.template); an
-    # empty file otherwise.
     include /run/atvloadly-nginx-mcp.conf;
     server {
         listen {{INGRESS_LISTEN}};
-        # Home Assistant Ingress Supervisor proxy only.
         allow 172.30.32.2;
         deny all;
-        # Nginx decodes the path once to match locations, but passes the
-        # original on, so if anything behind it decoded a path a second time,
-        # a double-encoded path ("%256d" is "%6d", which is "m") would be
-        # matched as one route here and read as another there. No route of
-        # atvloadly's needs an encoded percent sign in its path, so refuse
-        # them all. This is general hardening: it isn't a fix for fasthttp's
-        # GO-2026-4950, which is about file paths atvloadly chooses itself
-        # (see .github/inherited-assessments.json).
+        # Locations are matched on the path decoded once, but the original is passed on,
+        # so a double-encoded path could be one route here and another behind.
         if ($request_uri ~ "^[^?]*%25") { return 400; }
-        # Upstream always serves MCP on /mcp and /mcp/* (Fiber routing is
-        # case-insensitive). Deny it even for authenticated Ingress sessions.
-        # Nginx decodes and normalises the URI before location matching, so
-        # encoded, //, ../ and mixed-case variants are covered; double
-        # encoding is refused above.
+        # Upstream always serves MCP here and ignores case.
         location ~* ^/mcp(?:/|$) { return 404; }
         location / {
             proxy_pass http://atvloadly_backend;
@@ -60,20 +45,10 @@ http {
             proxy_send_timeout 3600s;
             proxy_request_buffering off;
             proxy_buffering off;
-            # atvloadly v0.9.3 and later build every URL relative to the page
-            # (bitxeno/atvloadly#336), so nothing in its HTML, JavaScript or CSS
-            # needs rewriting to stay inside the Ingress path. Do not add URL
-            # rewrites back: the API client resolves "/api/..." against "./",
-            # and prefixing it here would double the Ingress path.
-            #
-            # The only response change is the fluid HAOS layout, added to the
-            # HTML document (sub_filter applies to text/html only). No fixed
-            # device-column width, viewport-specific split or max-width cap; the
-            # flex row wraps using the available panel width. Upstream's mobile
-            # hide rule is kept and the rules are scoped to the Home page.
+            # Fluid layout for the Home page. Don't add URL rewrites: atvloadly's URLs are
+            # relative already, and prefixing them would double the Ingress path.
             sub_filter '</head>' '<style id="haos-atv-fluid-layout">.app-container .main-container{box-sizing:border-box!important;width:100%!important;max-width:none!important;min-width:0!important;margin-inline:0!important;padding-inline:clamp(1rem,2%,2.5rem)!important}.app-container .main-container .home-page>div[class~="xl:flex"]{display:flex!important;flex-flow:row wrap!important;align-items:flex-start!important;gap:clamp(1rem,2%,2.5rem)!important}.app-container .main-container .home-page>div[class~="xl:flex"]>.home-device-col{box-sizing:border-box!important;flex:1 1 20ch!important;max-width:100%!important;min-width:0!important;margin-bottom:0!important}.app-container .main-container .home-page>div[class~="xl:flex"]>div:not(.home-device-col){box-sizing:border-box!important;flex:5 1 55ch!important;min-width:min(100%,52ch)!important;max-width:100%!important}</style></head>';
             sub_filter_once on;
-            # Never give the backend a TCP listener as a workaround.
         }
     }
 }

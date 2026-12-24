@@ -3,19 +3,12 @@
 
 Usage: check-backend.py <server pid> <socket path>
 
-Run as root, once the server answers. Checks that:
-  - the process is /usr/bin/atvloadly (upstream's entrypoint exec'd it), run
-    with -c /run/atvloadly-secure-config.yaml and no --listen-addr, with
-    LISTEN_ADDR naming the socket and no MCP_ENABLED or MCP_TOKEN;
-  - the socket is a socket owned by root, group www-data, mode 0660, in a
-    directory owned by root:www-data with mode 2750;
-  - www-data can connect to it and an unrelated account (nobody) cannot;
-  - the process holds no listening TCP socket, IPv4 or IPv6.
-Prints every problem found on stderr, one per line, and exits 1; exits 0
-silently when all hold. Only the Python standard library is used; nothing is
-sent over the socket.
+Prints each problem on stderr and exits 1, or exits 0 silently. Runs as root, but
+without CAP_SYS_PTRACE, so what only the server's own user can read in /proc is
+read as that user.
 """
 import grp
+import json
 import os
 import pwd
 import socket
@@ -23,8 +16,11 @@ import stat
 import sys
 
 SERVER = '/usr/bin/atvloadly'
+ACCOUNT = 'atvloadly'
+GROUPS = ('atvloadly', 'usbmux', 'atvbus')
+CAP_SETS = ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')
 RUNTIME_CONFIG = '/run/atvloadly-secure-config.yaml'
-TCP_LISTEN = '0A'  # TCP_LISTEN in /proc/net/tcp's st column
+TCP_LISTEN = '0A'
 
 
 def read(path):
@@ -56,6 +52,58 @@ def process_problems(pid, sock_path):
     return problems
 
 
+def privilege_problems(pid, status_path=None):
+    try:
+        text = read(status_path or f'/proc/{pid}/status').decode()
+    except OSError as err:
+        return [f'cannot read the status of process {pid}: {err.strerror or err}']
+    fields = dict(line.split(':', 1) for line in text.splitlines() if ':' in line)
+    account = pwd.getpwnam(ACCOUNT)
+    problems = []
+    for name, want in (('Uid', account.pw_uid), ('Gid', account.pw_gid)):
+        # Real, effective, saved and filesystem.
+        if fields.get(name, '').split() != [str(want)] * 4:
+            problems.append(f'server {name} is {" ".join(fields.get(name, "missing").split())}, not {want} ({ACCOUNT})')
+    allowed = {str(grp.getgrnam(g).gr_gid) for g in GROUPS}
+    extra = sorted(set(fields.get('Groups', '').split()) - allowed)
+    if extra:
+        problems.append(f'server is also in group(s) {", ".join(extra)}')
+    held = [k for k in CAP_SETS if int(fields.get(k, '1').strip(), 16)]
+    if held:
+        problems.append(f'server has capabilities ({", ".join(held)})')
+    return problems
+
+
+def as_account(user, check, *args):
+    """check(*args), a list of problems, run in a child process as user."""
+    account = pwd.getpwnam(user)
+    receive, send = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(receive)
+            if os.geteuid() == 0:
+                os.setgroups([])
+                os.setgid(account.pw_gid)
+                os.setuid(account.pw_uid)
+            try:
+                found = check(*args)
+            except OSError as err:
+                found = [f'cannot check process {args[0]}: {err.strerror or err}']
+            with os.fdopen(send, 'w', encoding='utf-8') as f:
+                json.dump(found, f)
+            os._exit(0)
+        except BaseException:
+            os._exit(1)
+    os.close(send)
+    with os.fdopen(receive, encoding='utf-8') as f:
+        text = f.read()
+    _, status = os.waitpid(pid, 0)
+    if os.waitstatus_to_exitcode(status) != 0:
+        return [f'the check as {user} failed']
+    return json.loads(text)
+
+
 def socket_problems(sock_path):
     problems = []
     www = grp.getgrnam('www-data').gr_gid
@@ -75,7 +123,6 @@ def socket_problems(sock_path):
 
 
 def connects_as(user, sock_path):
-    """True if the account can connect to the socket, False if refused."""
     account = pwd.getpwnam(user)
     pid = os.fork()
     if pid == 0:
@@ -103,15 +150,15 @@ def access_problems(sock_path):
     try:
         if not connects_as('www-data', sock_path):
             problems.append(f'www-data (Nginx) cannot connect to {sock_path}')
-        if connects_as('nobody', sock_path):
-            problems.append(f'nobody can connect to {sock_path}')
+        for account in (ACCOUNT, 'nobody'):
+            if connects_as(account, sock_path):
+                problems.append(f'{account} can connect to {sock_path}')
     except (KeyError, OSError) as err:
         problems.append(str(err))
     return problems
 
 
 def listening_tcp(pid, net='/proc/net'):
-    """Local addresses of the TCP sockets in LISTEN state that pid holds."""
     listening = {}
     for name in ('tcp', 'tcp6'):
         try:
@@ -134,17 +181,22 @@ def listening_tcp(pid, net='/proc/net'):
     return found
 
 
+def listener_problems(pid):
+    try:
+        return [f'atvloadly is listening on TCP ({addr})' for addr in listening_tcp(pid)]
+    except OSError as err:
+        return [f'cannot list the sockets of process {pid}: {err.strerror or err}']
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) != 2 or not argv[0].isdigit() or not argv[1].startswith('/'):
         print(__doc__.splitlines()[2], file=sys.stderr)
         return 2
     pid, sock_path = int(argv[0]), argv[1]
-    problems = process_problems(pid, sock_path) + socket_problems(sock_path) + access_problems(sock_path)
-    try:
-        problems += [f'atvloadly is listening on TCP ({addr})' for addr in listening_tcp(pid)]
-    except OSError as err:
-        problems.append(f'cannot list the sockets of process {pid}: {err.strerror or err}')
+    problems = as_account(ACCOUNT, process_problems, pid, sock_path) + privilege_problems(pid)
+    problems += socket_problems(sock_path) + access_problems(sock_path)
+    problems += as_account(ACCOUNT, listener_problems, pid)
     for problem in problems:
         print(problem, file=sys.stderr)
     return 1 if problems else 0

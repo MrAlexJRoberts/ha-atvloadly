@@ -1,16 +1,5 @@
-# Rendered at app startup only when MCP is on (mcp_enabled with a valid token):
-# {{MCP_LISTEN}} is 127.0.0.1:<service_port>. Included in the http block of
-# ingress-nginx.conf.template, which defines atvloadly_backend.
-#
-# atvloadly itself listens only on its private Unix socket. This listener lets
-# MCP clients on the Home Assistant host reach the MCP endpoint, and nothing
-# else: every other path, including the whole web API, gets 404. atvloadly
-# still checks the bearer token on every MCP request.
-#
-# Only the exact path /mcp is passed on, and only when the request line itself
-# is /mcp or /mcp?..., because Nginx passes the original request URI to the
-# backend: an encoded, dotted or mixed-case path that Nginx would normalise to
-# /mcp could be routed differently by the backend.
+# Passes only a request line that is exactly /mcp or /mcp?..., since the backend
+# gets the original and could route an encoded or dotted path differently.
 server {
     listen {{MCP_LISTEN}};
     allow 127.0.0.1;

@@ -1,4 +1,3 @@
-# Sample in the shape of Ubuntu's stock avahi-daemon.conf (trimmed).
 [server]
 #host-name=foo
 #domain-name=local

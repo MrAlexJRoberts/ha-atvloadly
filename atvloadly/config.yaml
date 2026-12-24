@@ -1,18 +1,14 @@
 name: "Apple TV App Manager"
 slug: "atvloadly"
 description: "Sideload apps to Apple TV and keep them signed, with atvloadly behind Home Assistant's authenticated Ingress"
-version: "0.7.1"
+version: "0.7.2"
 url: "https://github.com/MrAlexJRoberts/ha-atvloadly"
 image: "ghcr.io/mralexjroberts/atvloadly-haos-{arch}"
 arch:
   - aarch64
   - amd64
 backup: cold
-# Rebuilt automatically, so left out of Home Assistant backups: atvloadly's
-# entrypoint copies lib/ and the developer disk images from the image on every
-# start, and tmp/ and the backup staging folder only hold work in progress.
-# Each pattern matches a folder at the top of the app's data folder (the slug
-# ends in _atvloadly); the Supervisor skips everything inside a matching folder.
+# Rebuilt on start, or only work in progress.
 backup_exclude:
   - "*_atvloadly/tmp"
   - "*_atvloadly/PlumeImpactor/lib"

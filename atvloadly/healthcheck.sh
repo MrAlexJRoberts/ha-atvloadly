@@ -1,24 +1,13 @@
 #!/usr/bin/env bash
-# Quiet, read-only periodic service liveness check.
-# Deliberately no HTTP request: a deliberate forbidden Nginx request emits an
-# ERROR on each Docker/watchdog cycle. It connects to each listener without
-# sending anything: D-Bus, Avahi, atvloadly's private Unix socket, the Ingress
-# proxy and, when MCP is on, the MCP listener.
-#
-# The start script makes the HTTP check itself, every few minutes, counts its
-# failures and stops the app after three in a row. This check does not count
-# them again. Unless --sockets-only is given (the start script's own
-# 15-second checks), it reads the record the start script keeps and fails
-# only when that record is missing, malformed or overdue, which means the
-# start script's supervision has stopped.
-# On failure it prints which component failed, on stderr, and exits 1.
+# Connects to each service without sending anything, because Nginx would log a
+# refused request every time. HTTP failures are counted by run-haos.sh; this only
+# fails if its record is missing or overdue.
 set -euo pipefail
 problem() { printf '%s\n' "$*" >&2; exit 1; }
 SOCKETS_ONLY=false
 [[ "${1:-}" != --sockets-only ]] || SOCKETS_ONLY=true
 BACKEND_SOCKET=/run/atvloadly-backend/atvloadly.sock
-# Use the values run-haos.sh actually applied at startup, not options.json,
-# which can be changed in the UI before the app is restarted.
+# Not from options.json, which can change before a restart.
 INGRESS_HOST="$(cat /run/atvloadly-ingress-host 2>/dev/null)" || problem 'runtime state missing (/run/atvloadly-ingress-host)'
 [[ "$INGRESS_HOST" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || problem "invalid Ingress address in runtime state: $INGRESS_HOST"
 MCP_PORT=''
@@ -31,7 +20,6 @@ fi
 [[ -f /run/atvloadly-secure-config.yaml ]] || problem 'runtime config missing (/run/atvloadly-secure-config.yaml)'
 if [[ "$SOCKETS_ONLY" == false ]]; then
   record="$(cat /run/atvloadly-http-health 2>/dev/null)" || problem 'atvloadly HTTP check record missing (/run/atvloadly-http-health)'
-  # <written, epoch s> <overdue after, epoch s> <state>: <detail>
   [[ "$record" =~ ^([0-9]+)\ ([0-9]+)\ (.*)$ ]] || problem "atvloadly HTTP check record malformed: $record"
   (( EPOCHSECONDS <= BASH_REMATCH[2] )) \
     || problem "atvloadly HTTP check record overdue by $(( EPOCHSECONDS - BASH_REMATCH[2] ))s (last: ${BASH_REMATCH[3]})"
@@ -42,8 +30,7 @@ import sys
 import time
 
 backend_socket, ingress_host, mcp_port = sys.argv[1], sys.argv[2], sys.argv[3]
-# One deadline for all of them, inside Docker's 8 s health check timeout
-# (Dockerfile HEALTHCHECK --timeout=8s), leaving time for Python to start.
+# For all of them together: Docker gives the check 8 s.
 DEADLINE = time.monotonic() + 6.0
 failed = []
 
@@ -61,8 +48,6 @@ def probe(name, family, address, shown):
         failed.append(f'{name} {shown}: {err.strerror or err or "timed out"}')
 
 
-# Unix sockets need a working listener, not just a directory entry. Connect
-# without sending anything: routine probes must not pollute logs.
 for name, path in (('D-Bus', '/run/dbus/system_bus_socket'), ('Avahi', '/run/avahi-daemon/socket'),
                    ('atvloadly backend', backend_socket)):
     probe(f'{name} socket', socket.AF_UNIX, path, path)

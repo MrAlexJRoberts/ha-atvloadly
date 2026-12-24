@@ -20,15 +20,15 @@
         },
         {
           "path": "atvloadly/Dockerfile",
-          "sha256": "32a7a9f247d9110da3bb38357e014d9e9a917cf30887922bb69d1d41116bd6ae"
+          "sha256": "95b7eb4270df83af71a8f36cf96ace1ca2483b01f2269a6b54c4f85bb0723ae6"
         },
         {
           "path": "atvloadly/run-haos.sh",
-          "sha256": "72586b9888964f67a51a767600a54d55899377955f20c179c6994cf203ab7238"
+          "sha256": "496ac24e153b0ec6f76fcb7de57a0c4f907dfc6ccfeb18be7a658544c3ddaa1c"
         },
         {
           "path": "atvloadly/ingress-nginx.conf.template",
-          "sha256": "11d4dc246c4d8bf44ad5d98f65a91bdb0adfa735bad8ecde6100336058b93b1e"
+          "sha256": "aec5f98411d0fab3f9fda3e0f35f1abfc1c68af799df9cbfd53a1c39c6822563"
         },
         {
           "path": "atvloadly/mcp-nginx.conf.template",
@@ -36,39 +36,48 @@
         },
         {
           "path": "atvloadly/render-runtime-config.py",
-          "sha256": "673bb996381d7056511a69f2b65f2b9f83bf23f1ca069a790bd0c0b3bc7cba8e"
+          "sha256": "794d848497f5d3f9348b2f122dbdc0543cc77ce08013a096d523c55431edb487"
         },
         {
           "path": "atvloadly/check-upstream-entrypoint.sh",
-          "sha256": "e48333d28925a441b15ae04c17a1fcf423c65d1af217a9c5a58d815052356b0f"
+          "sha256": "5853c3ac51d6e167f71b92c9afa1ead4944b7c37675f83876859659a58c41776"
         },
         {
           "path": "atvloadly/check-backend.py",
-          "sha256": "3fe33382e28fc42a136cf9d801039b1cfea767e5001bff7b29e51bb4828a4c1e"
+          "sha256": "7834ee254181021330fad86ee39616735f0d3578a51b3c14c817bf8e36f49582"
+        },
+        {
+          "path": "atvloadly/apparmor.txt",
+          "sha256": "0b66ea9ca4910990eab303d7eef527570ff611576353abde1ca96509cf4828b4"
+        },
+        {
+          "path": "atvloadly/harden-data.sh",
+          "sha256": "54963ddfbebc6bf7149ff2010e87c4b1595a1129ecc96670dec8d403f5a72bbc"
         }
       ],
       "present": "yes",
-      "present_evidence": "govulncheck v1.11.0 of atvloadly v0.9.3 (release v0.7.0, upstream-source-govulncheck.json) lists fasthttp v1.55.0 in the build list; Fiber v2, atvloadly's HTTP framework, is built on it.",
+      "present_evidence": "fasthttp v1.55.0 is in the build list of atvloadly v0.9.3 (govulncheck). Fiber v2, its HTTP framework, is built on it.",
       "reachable": "yes",
-      "reachable_evidence": "govulncheck puts it at level 'imported': no call path to the functions the advisory lists (RequestCtx.SendFile, RequestCtx.SendFileBytes, ServeFS, ServeFile, ServeFileBytes, ServeFileBytesUncompressed, ServeFileUncompressed). But atvloadly v0.9.3 calls Fiber's Ctx.SendFile (web/router.go lines 97, 112, 131 and 1056), and Fiber v2.52.14's SendFile does what ServeFile does: it sets the request URI to the file path and runs fasthttp's FS handler (ctx.go, SetRequestURI(file) then sendFileHandler). So the reinterpretation the advisory describes, a file path read as a URI with percent sequences decoded and ? and # taken as delimiters, does run here, through symbols govulncheck doesn't list. What it runs on is the server's own paths: an app icon resolved inside data/ipa, data/log/task_<id>.log, and a backup's stored file name after a base-name check. No request path is passed to it.",
-      "attacker_access": "The advisory's attack, a double-encoded request path getting past a guard that checked the decoded one, needs the request path to reach the file handler, which it doesn't in v0.9.3. What's left needs a stored file path containing %, ? or #, so control over a file name atvloadly saves, and then a request through Ingress (a signed-in Home Assistant user, who must be an administrator from Supervisor 2026.10.2 on) or the MCP listener with its token.",
-      "impact": "A stored path with such characters would be read as a different path, so atvloadly could serve another file than the one meant, or none, within what the process can read. atvloadly has no path-based authorisation of its own for this to bypass; the access checks are in this app's proxy, before atvloadly.",
+      "reachable_evidence": "govulncheck finds no call to the functions the advisory lists, but atvloadly calls Fiber's Ctx.SendFile (web/router.go lines 97, 112, 131 and 1056), which reads a file path as a URI the same way fasthttp.ServeFile does. It only gets paths the server chooses: an app icon in data/ipa, data/log/task_<id>.log, and a backup's stored file name.",
+      "attacker_access": "No request path reaches the file handler. It takes a stored file path containing %, ? or #, and then a request through Ingress or with the MCP token.",
+      "impact": "atvloadly could serve a different file than the one meant, out of those it can read: its database, settings, signing keys, Apple account sessions and pairing records. From 0.7.2 it can't read the app options, the saved config or the machine ID.",
       "compensating_controls": [
-        "Upstream's code, not a control this app adds or tests: every path atvloadly gives SendFile is chosen by the server (traced in v0.9.3's web/router.go), so the request path never reaches the flawed handling.",
-        "atvloadly listens only on a private Unix socket; only the Ingress proxy and, with MCP on, the MCP-only listener reach it.",
-        "The Ingress proxy admits only the Supervisor (172.30.32.2), which serves Ingress only to a signed-in Home Assistant user. config.yaml sets panel_admin, so a Supervisor from 2026.10.2 on also requires that user to be an administrator (home-assistant/supervisor#7308); an older one only hid the panel from other users.",
-        "The MCP-only listener passes only a request line of exactly /mcp, and atvloadly checks the MCP token on every request.",
-        "General hardening, not a mitigation of this advisory: from 0.7.1 the Ingress proxy refuses any path containing %25. The flaw here is in how atvloadly's own file paths are read, not request paths, so the rule doesn't reach it."
+        "atvloadly chooses every path it gives SendFile. That's upstream's code, not a control of this app.",
+        "atvloadly only listens on a private Unix socket, behind the Ingress proxy and the MCP listener.",
+        "Ingress needs a signed-in Home Assistant user, who has to be an administrator from Supervisor 2026.10.2 on (home-assistant/supervisor#7308).",
+        "The MCP listener only passes /mcp, and atvloadly checks the token.",
+        "Not a mitigation: the Ingress proxy refuses %25 in a request path, but the flaw is in how stored file paths are read.",
+        "Not a mitigation: the AppArmor profile limits which files atvloadly can open."
       ],
-      "upstream_fix": "Fixed in fasthttp v1.70.0. atvloadly v0.9.3 has v1.55.0, an indirect requirement through Fiber v2.52.14.",
+      "upstream_fix": "fasthttp v1.70.0 or later.",
       "upstream_refs": [],
-      "uncertainty": "Whether any stored path can contain %, ? or # (for example from the name of an uploaded IPA or its folder) hasn't been checked. govulncheck's analysis can miss calls made through interfaces or reflection, as it does here through Fiber. Whether upstream can raise fasthttp to v1.70.0 without raising Fiber hasn't been tried.",
+      "uncertainty": "Not checked: whether a stored path can contain %, ? or #, and whether fasthttp can be updated without updating Fiber.",
       "status": "affected",
       "evidence": [
-        "upstream-source-govulncheck.json of release 0.7.0: GO-2026-4950 at level imported, with the affected symbols listed in its OSV entry",
-        "gofiber/fiber v2.52.14 ctx.go, Ctx.SendFile: c.fasthttp.Request.SetRequestURI(file), then sendFileHandler, which is fasthttp.FS{...}.NewRequestHandler()",
-        "bitxeno/atvloadly v0.9.3 web/router.go: the four SendFile calls and how each path is built; static assets are served by Fiber's filesystem middleware over http.FS, not by SendFile",
-        "tests/integration/ingress_check.py checks that any %25 in the path is refused through Ingress (the general hardening above, not a test of this advisory)"
+        "upstream-source-govulncheck.json of release 0.7.0",
+        "gofiber/fiber v2.52.14 ctx.go, Ctx.SendFile",
+        "bitxeno/atvloadly v0.9.3 web/router.go",
+        "tests/integration/confinement_check.py, for what atvloadly can read"
       ],
       "reviewed": "2026-12-22",
       "review_by": "2027-03-22"
@@ -105,15 +114,15 @@
         },
         {
           "path": "atvloadly/Dockerfile",
-          "sha256": "32a7a9f247d9110da3bb38357e014d9e9a917cf30887922bb69d1d41116bd6ae"
+          "sha256": "95b7eb4270df83af71a8f36cf96ace1ca2483b01f2269a6b54c4f85bb0723ae6"
         },
         {
           "path": "atvloadly/run-haos.sh",
-          "sha256": "72586b9888964f67a51a767600a54d55899377955f20c179c6994cf203ab7238"
+          "sha256": "496ac24e153b0ec6f76fcb7de57a0c4f907dfc6ccfeb18be7a658544c3ddaa1c"
         },
         {
           "path": "atvloadly/ingress-nginx.conf.template",
-          "sha256": "11d4dc246c4d8bf44ad5d98f65a91bdb0adfa735bad8ecde6100336058b93b1e"
+          "sha256": "aec5f98411d0fab3f9fda3e0f35f1abfc1c68af799df9cbfd53a1c39c6822563"
         },
         {
           "path": "atvloadly/mcp-nginx.conf.template",
@@ -121,31 +130,30 @@
         },
         {
           "path": "atvloadly/render-runtime-config.py",
-          "sha256": "673bb996381d7056511a69f2b65f2b9f83bf23f1ca069a790bd0c0b3bc7cba8e"
+          "sha256": "794d848497f5d3f9348b2f122dbdc0543cc77ce08013a096d523c55431edb487"
         },
         {
           "path": "atvloadly/check-upstream-entrypoint.sh",
-          "sha256": "e48333d28925a441b15ae04c17a1fcf423c65d1af217a9c5a58d815052356b0f"
+          "sha256": "5853c3ac51d6e167f71b92c9afa1ead4944b7c37675f83876859659a58c41776"
         },
         {
           "path": "atvloadly/check-backend.py",
-          "sha256": "3fe33382e28fc42a136cf9d801039b1cfea767e5001bff7b29e51bb4828a4c1e"
+          "sha256": "7834ee254181021330fad86ee39616735f0d3578a51b3c14c817bf8e36f49582"
         }
       ],
       "present": "yes",
-      "present_evidence": "atvloadly v0.9.3's lockfile pins axios 1.6.0 as a direct production dependency, and the web UI built from that lockfile has axios in assets/api.*.js (its version string \"1.6.0\", AxiosError, its XMLHttpRequest adapter).",
+      "present_evidence": "atvloadly v0.9.3's lockfile has axios 1.6.0 as a direct dependency, and it's in the web UI built from that lockfile (assets/api.*.js).",
       "reachable": "unknown",
       "reachable_evidence": "",
-      "attacker_access": "The advisories fall in three groups. Server-side request forgery, proxy credential, redirect and stream size ones are in axios's Node.js HTTP adapter. Prototype pollution gadgets need a separate way to pollute Object.prototype in the page. The denial of service ones need attacker-controlled request data or cookie names in the signed-in user's own browser.",
-      "impact": "In the browser: at most tampered or failed API calls in the signed-in user's own session of atvloadly's web UI. No server-side effect: axios runs only in the browser here.",
+      "attacker_access": "The request forgery, proxy, redirect and stream size advisories are in axios's Node.js adapter. The prototype pollution ones need another way to pollute Object.prototype in the page. The denial of service ones need control over request data or cookie names in the user's own browser.",
+      "impact": "Tampered or failed API calls in the user's own session. axios only runs in the browser.",
       "compensating_controls": [
-        "The web UI is served only through Ingress, from the same origin as its API: atvloadly listens only on a private socket, and the MCP listener passes only /mcp.",
-        "The Ingress proxy admits only the Supervisor (172.30.32.2), which serves Ingress only to a signed-in Home Assistant user. config.yaml sets panel_admin, so a Supervisor from 2026.10.2 on also requires that user to be an administrator (home-assistant/supervisor#7308); an older one only hid the panel from other users.",
-        "atvloadly's server is Go; axios is used only by the browser bundle."
+        "The web UI is only served through Ingress, from the same origin as its API.",
+        "Ingress needs a signed-in Home Assistant user, who has to be an administrator from Supervisor 2026.10.2 on (home-assistant/supervisor#7308)."
       ],
-      "upstream_fix": "axios 1.20.0 or later fixes all of these. atvloadly's package.json allows ^1.6.0, so a lockfile update is enough.",
+      "upstream_fix": "axios 1.20.0 or later. atvloadly's package.json allows it, so updating the lockfile is enough.",
       "upstream_refs": [],
-      "uncertainty": "Checked against a build of v0.9.3's frontend from its own lockfile, not against the copy embedded in the shipped atvloadly binary. The bundle has no Node HTTP adapter code (no maxRedirects or Proxy-Authorization handling), which points to the Node-only advisories not applying, but each advisory wasn't traced through the bundled code, and no prototype pollution source in the page was ruled out.",
+      "uncertainty": "Checked against a local build of the v0.9.3 frontend, not the shipped binary. That build has no Node.js adapter code, but the advisories weren't traced one by one, and a prototype pollution source in the page wasn't ruled out.",
       "status": "affected",
       "evidence": [],
       "reviewed": "2026-12-22",
@@ -166,19 +174,19 @@
       "release": "0.7.1",
       "wrapper_controls": [],
       "present": "yes",
-      "present_evidence": "atvloadly v0.9.3's lockfile pins plist 5.0.0 as a direct production dependency, and the web UI built from that lockfile has its binary parser in assets/utils.*.js (its error messages, such as \"Invalid binary plist: bad magic\").",
+      "present_evidence": "atvloadly v0.9.3's lockfile has plist 5.0.0 as a direct dependency, and its binary parser is in the web UI built from that lockfile (assets/utils.*.js).",
       "reachable": "yes",
-      "reachable_evidence": "When someone picks an IPA on the install page, onFileChange in src/page/install/index.vue unzips it in the browser and passes each Payload/*.app/Info.plist to parseBundleIdFromPlist in src/utils/utils.js, which calls plist's parse. An Info.plist starting with bplist goes to parseBinary, and in 5.0.0 that resolves every reference again each time it is met, with no limit.",
-      "attacker_access": "They have to get the person using the web UI to pick an IPA they made. Picking it is enough; it doesn't have to be installed. Nothing on the network reaches this parser.",
-      "impact": "The browser tab of the person who picked the file hangs or runs out of memory, and closing it ends that. The advisory lists only an effect on availability. The parser doesn't run on the server: atvloadly is Go and reads property lists with a different library, howett.net/plist, which this advisory isn't about.",
+      "reachable_evidence": "Picking an IPA on the install page parses its Info.plist in the browser (onFileChange in src/page/install/index.vue, parseBundleIdFromPlist in src/utils/utils.js). In 5.0.0, parseBinary resolves a reference again every time it's met, with no limit.",
+      "attacker_access": "Someone has to pick an IPA the attacker made. It doesn't have to be installed.",
+      "impact": "The browser tab hangs or runs out of memory. The server isn't affected, as it reads property lists with howett.net/plist.",
       "compensating_controls": [],
-      "upstream_fix": "plist 5.0.1 or later. atvloadly's package.json allows ^5.0.0, so a lockfile update is enough.",
+      "upstream_fix": "plist 5.0.1 or later. atvloadly's package.json allows it, so updating the lockfile is enough.",
       "upstream_refs": [],
-      "uncertainty": "Read from the 5.0.0 source and a build of v0.9.3's frontend from its own lockfile; not tried with a crafted file in a browser. The check that the parser is in the shipped binary runs in CI and the daily scan, not here.",
+      "uncertainty": "Read from the source, not tried with a crafted file.",
       "status": "affected",
       "evidence": [
-        "npm audit of v0.9.3's lockfile on 2026-12-22: plist below 5.0.1, high",
-        "node_modules/plist/dist/parse-binary.js at 5.0.0: parseObject calls itself for every array and dictionary reference and keeps no results"
+        "npm audit of v0.9.3's lockfile on 2026-12-22",
+        "node_modules/plist/dist/parse-binary.js at 5.0.0, parseObject"
       ],
       "bundle_check": {
         "present": [
@@ -213,19 +221,19 @@
       "release": "0.7.0",
       "wrapper_controls": [],
       "present": "no",
-      "present_evidence": "In the lockfile as a dependency of the plist package (0.9.10), but not in the built web UI: utils.*.js has plist's browser build, which parses XML property lists with the browser's built-in DOMParser (new DOMParser().parseFromString(..., \"text/xml\")), and the bundle has none of xmldom's code (no ParseError, InvalidCharacterError or MIME_TYPE).",
+      "present_evidence": "In the lockfile as a dependency of plist, but not in the web UI: plist's browser build uses the browser's own DOMParser.",
       "reachable": "no",
-      "reachable_evidence": "Not in the bundle, so nothing can call it.",
+      "reachable_evidence": "Not in the web UI.",
       "attacker_access": "Not applicable while it isn't shipped.",
       "impact": "None while it isn't shipped.",
       "compensating_controls": [],
-      "upstream_fix": "@xmldom/xmldom 0.9.12 or later; a lockfile update in atvloadly would clear the report.",
+      "upstream_fix": "@xmldom/xmldom 0.9.12 or later.",
       "upstream_refs": [],
-      "uncertainty": "Checked against a build of v0.9.3's frontend from its own lockfile, not against the copy embedded in the shipped binary. plist's Node.js build does use xmldom, so a plist release whose browser build did too would ship it. The bundle strings were chosen from the package at this version and checked absent from a local build of the v0.9.3 frontend; the check of the shipped binary runs in CI and the daily scan, not here.",
+      "uncertainty": "Checked against a local build of the v0.9.3 frontend. CI and the daily scan look for the bundle_check strings in the shipped binary.",
       "status": "not-affected",
       "evidence": [
-        "grep of the web UI built from v0.9.3's lockfile: no xmldom code, and plists parsed with the browser's DOMParser in utils.*.js",
-        "security_monitor.py check-bundle searches the shipped atvloadly binary, which embeds the frontend, for strings only this package contains; CI and the daily scan run it on the released images"
+        "No xmldom code in a local build of the v0.9.3 frontend",
+        "security_monitor.py check-bundle on the released images"
       ],
       "bundle_check": {
         "absent": [
@@ -251,20 +259,19 @@
       "release": "0.7.0",
       "wrapper_controls": [],
       "present": "no",
-      "present_evidence": "In the lockfile because vue 3.3.4 depends on it for server-side rendering, which atvloadly doesn't use: the built web UI has no server renderer (no renderToString or ssrContext); its only ssrRender reference is Vue's runtime checking a component flag.",
+      "present_evidence": "In the lockfile as a dependency of vue, but not in the web UI (no renderToString or ssrContext).",
       "reachable": "no",
-      "reachable_evidence": "Not in the bundle, and the advisory is an XSS in server-side rendered output, which atvloadly doesn't produce.",
+      "reachable_evidence": "atvloadly doesn't use server-side rendering.",
       "attacker_access": "Not applicable: no server-side rendering.",
       "impact": "None while server-side rendering isn't used.",
       "compensating_controls": [],
       "upstream_fix": "vue and @vue/server-renderer 3.5.42 or later.",
       "upstream_refs": [],
-      "uncertainty": "Checked against a build of v0.9.3's frontend from its own lockfile, not against the copy embedded in the shipped binary. The bundle strings were chosen from the package at this version and checked absent from a local build of the v0.9.3 frontend; the check of the shipped binary runs in CI and the daily scan, not here.",
+      "uncertainty": "Checked against a local build of the v0.9.3 frontend. CI and the daily scan look for the bundle_check strings in the shipped binary.",
       "status": "not-affected",
       "evidence": [
-        "grep of the web UI built from v0.9.3's lockfile: no renderToString or ssrContext",
-        "security_monitor.py check-bundle searches the shipped atvloadly binary, which embeds the frontend, for strings only this package contains; CI and the daily scan run it on the released images",
-        "bundle_check strings are error messages from @vue/server-renderer 3.3.4's production builds (server-renderer.cjs.prod.js and esm-bundler.js), which a minifier keeps; neither is in a build of upstream's v0.9.3 frontend"
+        "No renderToString or ssrContext in a local build of the v0.9.3 frontend",
+        "security_monitor.py check-bundle on the released images"
       ],
       "bundle_check": {
         "absent": [
@@ -290,19 +297,19 @@
       "release": "0.7.0",
       "wrapper_controls": [],
       "present": "no",
-      "present_evidence": "nanoid 3.3.17 is in the lockfile (used by the CSS build tooling) but not in the built web UI: none of its code (its URL alphabet, customAlphabet) is in the bundle.",
+      "present_evidence": "In the lockfile for the CSS build tooling, but not in the web UI.",
       "reachable": "no",
-      "reachable_evidence": "Not in the bundle; at build time it runs only on upstream's own sources.",
+      "reachable_evidence": "Only runs during upstream's build, on its own sources.",
       "attacker_access": "Not applicable while it isn't shipped.",
       "impact": "None while it isn't shipped.",
       "compensating_controls": [],
       "upstream_fix": "nanoid 3.3.18 or later.",
       "upstream_refs": [],
-      "uncertainty": "Checked against a build of v0.9.3's frontend from its own lockfile, not against the copy embedded in the shipped binary. The bundle strings were chosen from the package at this version and checked absent from a local build of the v0.9.3 frontend; the check of the shipped binary runs in CI and the daily scan, not here.",
+      "uncertainty": "Checked against a local build of the v0.9.3 frontend. CI and the daily scan look for the bundle_check strings in the shipped binary.",
       "status": "not-affected",
       "evidence": [
-        "grep of the web UI built from v0.9.3's lockfile: no nanoid code",
-        "security_monitor.py check-bundle searches the shipped atvloadly binary, which embeds the frontend, for strings only this package contains; CI and the daily scan run it on the released images"
+        "No nanoid code in a local build of the v0.9.3 frontend",
+        "security_monitor.py check-bundle on the released images"
       ],
       "bundle_check": {
         "absent": [
@@ -327,19 +334,19 @@
       "release": "0.7.0",
       "wrapper_controls": [],
       "present": "no",
-      "present_evidence": "source-map-js 1.2.1 is in the lockfile for the Vue and CSS build tooling, not in the built web UI: no source map code (SourceMapConsumer) and no sourceMappingURL in the bundle.",
+      "present_evidence": "In the lockfile for the Vue and CSS build tooling, but not in the web UI.",
       "reachable": "no",
-      "reachable_evidence": "Not in the bundle; at build time it only reads source maps the build makes itself.",
+      "reachable_evidence": "Only runs during upstream's build, on source maps it makes itself.",
       "attacker_access": "Not applicable while it isn't shipped.",
       "impact": "None while it isn't shipped.",
       "compensating_controls": [],
       "upstream_fix": "source-map-js 1.2.2 or later.",
       "upstream_refs": [],
-      "uncertainty": "Checked against a build of v0.9.3's frontend from its own lockfile, not against the copy embedded in the shipped binary. The bundle strings were chosen from the package at this version and checked absent from a local build of the v0.9.3 frontend; the check of the shipped binary runs in CI and the daily scan, not here.",
+      "uncertainty": "Checked against a local build of the v0.9.3 frontend. CI and the daily scan look for the bundle_check strings in the shipped binary.",
       "status": "not-affected",
       "evidence": [
-        "grep of the web UI built from v0.9.3's lockfile: no SourceMapConsumer and no sourceMappingURL",
-        "security_monitor.py check-bundle searches the shipped atvloadly binary, which embeds the frontend, for strings only this package contains; CI and the daily scan run it on the released images"
+        "No SourceMapConsumer or sourceMappingURL in a local build of the v0.9.3 frontend",
+        "security_monitor.py check-bundle on the released images"
       ],
       "bundle_check": {
         "absent": [

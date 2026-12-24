@@ -1,58 +1,18 @@
 #!/usr/bin/env python3
-"""Summarise Trivy's vulnerability report of the app image.
+"""Summarise Trivy's report of the app image, and apply the release gate.
 
-  trivy_report.py summary --report vulnerabilities.json --sbom sbom.cdx.json
-                          --upstream-config upstream-image.json
-                          [--upstream-packages upstream-packages.tsv]
-                          --platform linux/amd64 --arch amd64 --image REF --upstream-tag vX.Y.Z
-                          [--errors FILE] --markdown OUT.md --counts OUT.json
-  trivy_report.py release-notes COUNTS.json [COUNTS.json ...]
-  trivy_report.py gate COUNTS.json [--exceptions FILE] [--today YYYY-MM-DD]
+trivy_report.py summary --report vulnerabilities.json --sbom sbom.cdx.json
+                        --upstream-config upstream-image.json
+                        [--upstream-packages upstream-packages.tsv]
+                        --platform linux/amd64 --arch amd64 --image REF --upstream-tag vX.Y.Z
+                        [--errors FILE] --markdown OUT.md --counts OUT.json
+trivy_report.py release-notes COUNTS.json [COUNTS.json ...]
+trivy_report.py gate COUNTS.json [--exceptions FILE] [--today YYYY-MM-DD]
 
-summary splits the findings by where the vulnerable package came from. Trivy
-records the image layer it found each package in; a layer that belongs to the
-pinned upstream image (its config, as printed by `docker buildx imagetools
-inspect <image> --format '{{json .Image}}'`) means the finding is inherited
-from upstream, and any other layer was added by this app's Dockerfile.
-
-The app's build also installs Ubuntu's updates for upstream's own packages,
-and Trivy puts an updated package in the layer that updated it. So when the
-image lists upstream's packages from before the update
-(--upstream-packages, name<TAB>version per line, written by
-upgrade-os-packages.sh), an OS package is inherited if upstream had it, under
-any version, and added by this app otherwise. Language packages (for example
-the Go modules in upstream's binary) are still placed by layer. Without the
-list (images from before this change), OS packages are placed by layer too.
-
-Each finding also says whether a fix for an OS package comes from Ubuntu's
-ordinary updates, which this app's next build picks up, or only from Ubuntu
-Pro (ESM), which it can't install.
-
-It writes a Markdown summary for the CI run and a counts file for the release
-notes and the daily scan (counts, the gated findings and every finding), and
-prints GitHub Actions annotations. summary itself never fails on findings.
-Scanner errors (passed in --errors, one per line) are reported as errors.
-
-A report only counts as a scan if it is complete: Trivy's schema version 2
-for a container image, of exactly the image given (--image) and its
-architecture, with the image's layers and an OS package result (which may
-have no vulnerabilities: that is a clean scan). The upstream image's layers
-must be known for the platform and be the first layers of the app image, and
-the SBOM must be CycloneDX for the same image. Anything less is an error, so
-missing or partial data is never shown as zero findings.
-
-release-notes prints the release-notes section for the counts files.
-
-gate is the release policy. It needs a complete counts file of this schema. It fails (exit 1) when this app's own layers add
-a critical or high finding that has a fix available, or when the scan
-itself had a problem, since a scan that did not run must not pass for a
-clean one. Findings whose origin is unknown count as the app's own. Findings
-inherited from upstream never fail it: they are reported, and fixed upstream.
-An exceptions file (JSON: a list of {"id", "package", "expires": "YYYY-MM-DD",
-"reason"}, optionally also "target" (the file a language package was found
-in) and "arch") lets a reviewed finding through until its expiry date. The
-id and package must match exactly, and target and arch when given.
-Only the Python standard library is used.
+A finding is inherited if upstream's image had the package, going by its package
+list or, without one, by image layer. The gate fails on a fixable critical or
+high finding this app adds, and on an incomplete scan. Incomplete data is never
+shown as zero findings.
 """
 import argparse
 import datetime
@@ -76,14 +36,12 @@ ORIGINS = {
     'unknown': 'Origin unknown (upstream layers not available)',
 }
 LIST_LIMIT = 50
-# How the gate names the origin of a finding it stops a release for.
 GATE_ORIGIN = {'app': "added by this app's layers",
                'upgrade': "brought in by this build's update of an upstream package",
                'unknown': 'whose origin is unknown, so it counts as this app\'s'}
 
 
 def upstream_layers(config, platform):
-    """The diff IDs of the upstream image's layers for platform, in order."""
     if not isinstance(config, dict):
         return []
     if 'rootfs' in config:
@@ -98,7 +56,6 @@ def upstream_layers(config, platform):
 
 
 def report_problems(report, image, arch):
-    """Why a Trivy report is not a complete scan of this image, or []."""
     if not isinstance(report, dict):
         return ['the Trivy report is not a JSON object']
     problems = []
@@ -135,7 +92,6 @@ def report_problems(report, image, arch):
 
 
 def sbom_problems(path, image):
-    """Why the SBOM is not a CycloneDX SBOM of this image, or []."""
     try:
         with open(path, encoding='utf-8') as f:
             bom = json.load(f)
@@ -153,8 +109,7 @@ def sbom_problems(path, image):
 
 
 def load_upstream_packages(path):
-    """upstream-packages.tsv as {name: version}, None if there's no such file,
-    or raise ValueError if it isn't a package list."""
+    """{name: version}, or None if there's no such file."""
     if not path or not os.path.exists(path):
         return None
     packages = {}
@@ -170,9 +125,7 @@ def load_upstream_packages(path):
 
 
 def fix_source(fixed):
-    """Where an OS package's fix comes from: '' (none), 'esm' (Ubuntu Pro only)
-    or 'ubuntu'. Trivy lists the fixed versions of each advisory, comma
-    separated; any one that isn't an ESM build will do."""
+    """'' (no fix), 'esm' (Ubuntu Pro only) or 'ubuntu'."""
     versions = [v.strip() for v in fixed.split(',') if v.strip()]
     if not versions:
         return ''
@@ -180,16 +133,14 @@ def fix_source(fixed):
 
 
 def findings(report, layers, upstream_packages=None, upstream_ids=None):
-    """One entry per vulnerability, package and version, with its origin.
-
-    With upstream_ids (the (vulnerability, package) pairs a scan of upstream's
-    own image found), a finding in an upstream package this build updated is
-    only inherited if upstream's version had it too; otherwise the update
-    brought it in, and it counts as this app's ('upgrade')."""
+    """One entry per vulnerability, package and version, with its origin. upstream_ids is
+    what a scan of upstream's own image found: a finding it doesn't have, in a
+    package this build updated, came from the update ('upgrade').
+    """
     found = {}
     for result in report.get('Results') or []:
         os_pkgs = result.get('Class') == 'os-pkgs'
-        # OS package targets name the image; language targets are file paths.
+        # OS package targets name the image, language targets a file.
         target = '' if os_pkgs else result.get('Target', '')
         for vuln in result.get('Vulnerabilities') or []:
             key = (vuln.get('VulnerabilityID'), vuln.get('PkgName'), vuln.get('InstalledVersion'), target)
@@ -227,8 +178,6 @@ def findings(report, layers, upstream_packages=None, upstream_ids=None):
 
 
 def upgraded_count(sbom_path, upstream_packages):
-    """How many of upstream's Ubuntu packages this build changed, from the
-    SBOM's deb components, or None if that can't be told."""
     if upstream_packages is None:
         return None
     try:
@@ -266,7 +215,6 @@ def table(rows):
 
 
 def upstream_finding_ids(path, image, arch):
-    """The (vulnerability, package) pairs in the scan of upstream's own image."""
     with open(path, encoding='utf-8') as f:
         report = json.load(f)
     problems = report_problems(report, image, arch)
@@ -277,9 +225,6 @@ def upstream_finding_ids(path, image, arch):
 
 
 def load_rows(path, columns):
-    """The three-column rows of one of the build's lists (kept-back.tsv:
-    name, installed, candidate; held-packages.tsv: name, version, why), or
-    None if the image has no such list."""
     if not path or not os.path.exists(path):
         return None
     with open(path, encoding='utf-8') as f:
@@ -357,10 +302,7 @@ def summary(args):
         counts = out['counts'] = count(found)
         out['findings'] = found
         out['upgraded_packages'] = upgraded_count(args.sbom, upstream_packages)
-        # What the release gate looks at: fixable critical/high findings that
-        # this app's layers add (or whose origin is unknown). A fix that's
-        # only in Ubuntu Pro isn't one this build can install, so it doesn't
-        # count; the daily scan tracks the finding like any other unfixed one.
+        # A fix that's only in Ubuntu Pro doesn't count: this build can't install it.
         out['gated'] = [f for f in found if f['origin'] in GATED_ORIGINS
                         and f['severity'] in GATED_SEVERITIES and f['fixed'] and f['fix_source'] != 'esm']
         version = (report.get('Trivy') or {}).get('Version', 'unknown')
@@ -423,7 +365,6 @@ def summary(args):
 
 
 def load_exceptions(path):
-    """The exceptions file as a list of dicts, checked for the needed fields."""
     if not path:
         return []
     with open(path, encoding='utf-8') as f:
@@ -444,7 +385,6 @@ def load_exceptions(path):
 
 
 def exception_for(finding, arch, exceptions):
-    """The exception that covers this finding exactly, or None."""
     for e in exceptions:
         if (e['id'] == finding['id'] and e['package'] == finding['pkg']
                 and e.get('target', finding['target']) == finding['target']
@@ -454,7 +394,6 @@ def exception_for(finding, arch, exceptions):
 
 
 def gate(path, exceptions_path=None, today=None):
-    """Exit status of the release gate for one counts file; prints why."""
     today = today or datetime.date.today()
     try:
         with open(path, encoding='utf-8') as f:

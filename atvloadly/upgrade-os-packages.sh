@@ -1,33 +1,9 @@
 #!/bin/sh
-# Install Ubuntu's updates for the packages the upstream image already has,
-# then this app's own packages, at build time.
-#
 # Usage: upgrade-os-packages.sh <state-dir> <own-builds-file> <package>...
 #
-# Upstream rebuilds its image only when it releases, so its Ubuntu packages
-# would otherwise keep every fix Ubuntu has published since. This lets a
-# release of this app pick those fixes up on its own.
-#
-# Upstream also installs its own builds of some libraries from .deb files
-# (usbmuxd2, libimobiledevice and the rest). Those are held, and the build
-# fails if any of them changes anyway. A package is taken to be one of them
-# if it is listed in <own-builds-file> (one name per line, # comments), so an
-# Ubuntu package that one day shares a name can't replace it, or if no apt
-# source offers a package of that name at all. Anything else is Ubuntu's and
-# is upgraded, including when the installed version has since been
-# superseded and is no longer in the archive.
-#
-# Writes to <state-dir>:
-#   upstream-packages.tsv  name<TAB>version of every package upstream's image
-#                          had, before any change: the vulnerability scan
-#                          uses it to tell inherited packages from added ones
-#   held-packages.tsv      name<TAB>version<TAB>why, for each package held as
-#                          one of upstream's own builds
-#   kept-back.tsv          name<TAB>installed<TAB>candidate, for each Ubuntu
-#                          package apt left older than its candidate version
-#
-# APT_LISTS (default /var/lib/apt/lists) is emptied at the end; the unit tests
-# point it elsewhere.
+# Upgrades upstream's Ubuntu packages, then installs this app's. Upstream's own
+# builds are held: the ones in <own-builds-file>, and any package no apt source has.
+# <state-dir> gets the lists the vulnerability scan reads.
 set -eu
 
 STATE="${1:?usage: upgrade-os-packages.sh <state-dir> <own-builds-file> <package>...}"
@@ -93,8 +69,7 @@ while IFS="$TAB" read -r pkg ver why; do
 done < "$HELD"
 [ "$status" = 0 ] || exit 1
 
-# What apt didn't bring up to date, for example because the update needs a
-# package it won't install on its own. Reported, not fixed here.
+# For example an update that needs a package it won't install by itself.
 : > "$KEPT"
 installed | while IFS="$TAB" read -r pkg ver; do
   cut -f1 "$HELD" | grep -qxF "$pkg" && continue

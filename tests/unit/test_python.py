@@ -20,7 +20,7 @@ import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-# Importing the scripts must not leave __pycache__ folders in the app directory.
+# Or __pycache__ folders end up in the app directory.
 sys.dont_write_bytecode = True
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -48,7 +48,6 @@ SOCKET = '/run/atvloadly-backend/atvloadly.sock'
 
 
 def load_migration_helper():
-    """The Python helper embedded in migrate-local-to-repo.sh, as a module."""
     import re
     import types
     text = (ROOT / 'scripts' / 'migrate-local-to-repo.sh').read_text(encoding='utf-8')
@@ -88,10 +87,9 @@ class TestRepoTool(RepoCopy):
         self.assertEqual(repo_tool.current_upstream(self.tmp), ('v9.9.9', NEW_DIGEST))
         self.assertIn(f'version: "{version}"', self.text('atvloadly/config.yaml'))
         changelog = self.text('atvloadly/CHANGELOG.md')
-        self.assertTrue(changelog.startswith(f'# Changelog\n\n## {version} — 2027-01-02\n'))
+        self.assertTrue(changelog.startswith(f'# Changelog\n\n## {version} (2027-01-02)\n'))
         self.assertIn(f'Upstream atvloadly v9.9.9', changelog)
         self.assertIn(f'Previously {old_tag}', changelog)
-        # The rest of the Dockerfile is untouched.
         self.assertEqual(self.text('atvloadly/Dockerfile').count('FROM '), 1)
 
     def test_bump_upstream_is_idempotent(self):
@@ -135,14 +133,12 @@ class TestRepoTool(RepoCopy):
         readme = self.text('README.md')
         self.assertIn(f'app={slug}&repository_url={url}', readme)
         self.assertEqual(readme.count('<!-- repo-links:start -->'), 1)
-        # The blueprint and its import link point at the new repository.
         blueprint_page = f'{url}/blob/main/{repo_tool.BLUEPRINT}'
         self.assertIn(urllib.parse.urlencode({'blueprint_url': blueprint_page}), readme)
         self.assertNotIn('MrAlexJRoberts', readme.split('<!-- blueprint-link:start -->')[1].split('<!-- blueprint-link:end -->')[0])
         blueprint = self.text(repo_tool.BLUEPRINT)
         self.assertIn(f'\n  source_url: {blueprint_page}\n', blueprint)
         self.assertIn('\n  author: Some-Owner\n', blueprint)
-        # Running it again gives the same result.
         repo_tool.set_repository('Some-Owner', 'my-repo', self.tmp)
         self.assertEqual(self.text('README.md'), readme)
         self.assertEqual(self.text(repo_tool.BLUEPRINT), blueprint)
@@ -166,7 +162,6 @@ class TestRepoTool(RepoCopy):
 
 
 class TestCheckRelease(RepoCopy):
-    """check-release against a throwaway git repository with release tags."""
 
     def git(self, *args):
         import subprocess
@@ -189,7 +184,7 @@ class TestCheckRelease(RepoCopy):
         new = repo_tool.set_version(repo_tool.next_version(repo_tool.app_version(self.tmp), 'patch'), self.tmp)
         changelog = self.tmp / 'atvloadly' / 'CHANGELOG.md'
         text = changelog.read_text(encoding='utf-8')
-        changelog.write_text(text.replace('# Changelog\n\n', f'# Changelog\n\n## {new} — 2026-12-17\n\n- x\n\n', 1),
+        changelog.write_text(text.replace('# Changelog\n\n', f'# Changelog\n\n## {new} (2026-12-17)\n\n- x\n\n', 1),
                              encoding='utf-8')
         return new
 
@@ -201,7 +196,6 @@ class TestCheckRelease(RepoCopy):
         new_digest = 'sha256:' + 'f' * 64
         repo_tool.bump_upstream('v9.9.9', new_digest, root=self.tmp)
         self.assertEqual(repo_tool.current_upstream(self.tmp), ('v9.9.9', new_digest))
-        # The daily scan of a release reads that release's pin, not the working tree's.
         self.assertEqual(repo_tool.current_upstream(self.tmp, ref=f'v{self.version}'), released)
         with self.assertRaises(repo_tool.ToolError):
             repo_tool.current_upstream(self.tmp, ref='v0.0.0-missing')
@@ -269,37 +263,12 @@ class TestPackageLocal(RepoCopy):
             repo_tool.package_local(self.tmp / 'out', self.tmp)
 
 
-class TestSyncDocs(RepoCopy):
-    def setUp(self):
-        super().setUp()
-        shutil.copytree(ROOT / 'docs', self.tmp / 'docs')
-
-    def test_in_sync(self):
-        self.assertFalse(repo_tool.sync_docs(self.tmp, check=True))
-
-    def test_out_of_date_copy_is_caught_and_fixed(self):
-        readme = self.tmp / 'README.md'
-        readme.write_text(readme.read_text(encoding='utf-8') + '\nNew <line> & more.\n', encoding='utf-8')
-        with self.assertRaisesRegex(repo_tool.ToolError, 'out-of-date copy'):
-            repo_tool.sync_docs(self.tmp, check=True)
-        self.assertTrue(repo_tool.sync_docs(self.tmp))
-        self.assertIn('New &lt;line&gt; &amp; more.', self.text('docs/index.html'))
-        self.assertFalse(repo_tool.sync_docs(self.tmp, check=True))
-
-    def test_set_repository_keeps_the_copy_in_sync(self):
-        repo_tool.set_repository('someone', 'fork', self.tmp)
-        self.assertFalse(repo_tool.sync_docs(self.tmp, check=True))
-
-
 class TestRegistryAndRelease(unittest.TestCase):
-    """repo_tool's registry lookup, release check and upstream update plan."""
     D1, D2 = 'sha256:' + '1' * 64, 'sha256:' + '2' * 64
     PINNED = ('v0.9.3', 'sha256:' + 'a' * 64)
 
     @staticmethod
     def docker(results, labels=None):
-        """A stand-in for subprocess.run: results maps a ref to (code, stdout, stderr) for a plain
-        inspect; labels maps a ref to the Labels its config inspect returns."""
         import subprocess
 
         def run(argv, capture_output, text):
@@ -328,14 +297,12 @@ class TestRegistryAndRelease(unittest.TestCase):
         self.assertEqual(repo_tool.image_state('img:1', run), self.D1)
         self.assertIsNone(repo_tool.image_state('img:missing', run))
         self.assertIsNone(repo_tool.image_state('img:unknown', run))
-        # Anything else must never read as "missing", or a published tag
-        # could be overwritten.
+        # "missing" would let a published tag be overwritten.
         for ref in ('img:denied', 'img:network', 'img:nodigest'):
             with self.assertRaises(repo_tool.ToolError, msg=ref):
                 repo_tool.image_state(ref, run)
 
     def evidence(self, digests, skip=(), report_of=None, sbom_of=None, complete=True):
-        """A scan folder as the release job downloads it."""
         d = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d)
         for arch, digest in digests.items():
@@ -365,21 +332,18 @@ class TestRegistryAndRelease(unittest.TestCase):
                                          self.release_run())
         self.assertIn(f'- amd64: `ghcr.io/o/app-amd64@{self.D1}`, built from commit cccccccccccc', notes)
         self.assertIn(f'- aarch64: `ghcr.io/o/app-aarch64@{self.D2}`', notes)
-        # A re-run that reuses an image built from an earlier commit says so.
         notes = repo_tool.release_images('ghcr.io/o/app-{arch}', '1.0.0',
                                          self.evidence({'amd64': self.D1, 'aarch64': self.D2}), 'd' * 40,
                                          self.release_run())
         self.assertIn('an earlier commit of this version', notes)
 
     def test_release_images_refuses_a_scan_of_another_build(self):
-        # HA-04: a re-run rebuilt amd64, but the version tag kept the old digest.
         with self.assertRaises(repo_tool.ToolError) as cm:
             repo_tool.release_images('ghcr.io/o/app-{arch}', '1.0.0', self.evidence({'amd64': self.D2, 'aarch64': self.D2}),
                                      run=self.release_run())
         self.assertIn('the amd64 scan is of', str(cm.exception))
 
     def test_release_images_checks_the_attached_evidence(self):
-        # R-04: the full reports and SBOMs must be there and of the same digest.
         both = {'amd64': self.D1, 'aarch64': self.D2}
         cases = {
             'missing report': self.evidence(both, skip={'vulnerabilities-aarch64.json'}),
@@ -412,7 +376,6 @@ class TestRegistryAndRelease(unittest.TestCase):
         pin = 'v0.9.4@' + self.D1
         self.assertEqual(self.plan(*self.PINNED)[0], 'none')
         self.assertEqual(self.plan(*new)[0], 'create')
-        # A pushed branch whose pull request was never opened (HA-09).
         self.assertEqual(self.plan(*new, branch_pin=pin)[0], 'open-pr')
         self.assertEqual(self.plan(*new, branch_pin=pin, prs=[{'number': 7, 'state': 'OPEN'}])[0], 'ensure-ci')
         action, message = self.plan(*new, branch_pin=pin, prs=[{'number': 7, 'state': 'CLOSED'}])
@@ -421,13 +384,10 @@ class TestRegistryAndRelease(unittest.TestCase):
         self.assertEqual(self.plan(*new, branch_pin=pin, prs=[{'number': 7, 'state': 'MERGED'}])[0], 'skip')
         with self.assertRaises(repo_tool.ToolError):
             self.plan(*new, branch_pin='unreadable')
-        # Never a downgrade.
         self.assertEqual(self.plan('v0.9.2', self.D1)[0], 'skip')
         self.assertEqual(self.plan('v0.10.0', self.D1)[0], 'create')
 
     def test_upstream_plan_checks_the_pin_before_the_pull_request(self):
-        # R-05: an open pull request used to be trusted before the branch pin
-        # was compared with the proposed image.
         pr = [{'number': 7, 'state': 'OPEN'}]
         with self.assertRaises(repo_tool.ToolError):
             self.plan('v0.9.4', self.D1, branch_pin='v0.9.4@' + self.D2, prs=pr)
@@ -440,7 +400,6 @@ class TestRegistryAndRelease(unittest.TestCase):
         head, older = 'a' * 40, 'b' * 40
         runs = lambda *r: [dict(zip(('headSha', 'status', 'conclusion', 'url'), x)) for x in r]
         self.assertEqual(repo_tool.plan_ci(head, [])[0], 'dispatch')
-        # A run on an older commit doesn't count for the current head.
         self.assertEqual(repo_tool.plan_ci(head, runs((older, 'completed', 'success', 'u')))[0], 'dispatch')
         self.assertEqual(repo_tool.plan_ci(head, runs((head, 'in_progress', '', 'u')))[0], 'running')
         self.assertEqual(repo_tool.plan_ci(head, runs((head, 'completed', 'success', 'u')))[0], 'ok')
@@ -448,15 +407,12 @@ class TestRegistryAndRelease(unittest.TestCase):
             action, message = repo_tool.plan_ci(head, runs((head, 'completed', conclusion, 'https://x/run/1')))
             self.assertEqual(action, 'failed', conclusion)
             self.assertIn('https://x/run/1', message)
-        # The newest run for the head decides.
         self.assertEqual(repo_tool.plan_ci(head, runs((head, 'completed', 'success', 'u'),
                                                       (head, 'completed', 'failure', 'u')))[0], 'ok')
         with self.assertRaises(repo_tool.ToolError):
             repo_tool.plan_ci('', [])
 
     def test_upstream_plan_same_tag_new_digest(self):
-        # Upstream re-published the pinned tag: a new branch of its own, even
-        # if the branch for the old digest is still around.
         self.assertEqual(self.plan('v0.9.3', self.D2)[0], 'create')
         self.assertNotEqual(repo_tool.upstream_branch('v0.9.3', self.D2),
                             repo_tool.upstream_branch(*self.PINNED))
@@ -504,15 +460,12 @@ class TestRenderRuntimeConfig(unittest.TestCase):
         self.assertEqual(cfg['log'], {'log_file': '/data/app.log'})
         self.assertEqual(cfg['mcp'], {'token': 'keep-me', 'enabled': False})
         self.assertEqual(stat.S_IMODE(os.stat(dst).st_mode), 0o600)
-        # The persisted config is not modified.
         self.assertIn('listen_addr: 0.0.0.0', src.read_text())
 
     def test_mcp_needs_a_token(self):
-        # Asked for without a usable token, MCP stays off and the log says why.
         for token in (None, '', 'short-token', 'has spaces in the middle'):
             self.assertIs(self.runtime_mcp('server:\n  work_dir: /data\n', 'true', token)['enabled'], False, token)
             self.assertIn('MCP stays off', self.stderr)
-            # The caller opens the MCP listener only on mcp=on.
             self.assertEqual(self.stdout, 'mcp=off\n')
 
     def test_mcp_enabled_with_token_option(self):
@@ -588,7 +541,7 @@ class TestRenderRuntimeConfig(unittest.TestCase):
 
 
 def make_db(path, note):
-    """A real SQLite database holding one note, in rollback-journal mode."""
+    """In rollback-journal mode."""
     import sqlite3
     con = sqlite3.connect(path)
     with con:
@@ -607,7 +560,6 @@ def db_note(path):
 
 
 class TestMigration(unittest.TestCase):
-    """The migration helper, against a throwaway Supervisor data folder."""
     STAMP = '20261217-101500'
 
     def setUp(self):
@@ -632,11 +584,11 @@ class TestMigration(unittest.TestCase):
         self.outside.write_text('precious')
 
     def run_helper(self, apply=True, action='migrate', stamp=STAMP, answer='SWAP', source='local_atvloadly'):
-        """Run the helper in this process; at READY-TO-SWAP it gets `answer`."""
+        """In this process, answering READY-TO-SWAP with `answer`."""
         env = {'SV_ROOT': str(self.root), 'FROM': source, 'TO': 'd37_atvloadly',
                'APPLY': 'true' if apply else 'false', 'ACTION': action, 'STAMP': stamp}
         out = io.StringIO()
-        old_umask = os.umask(0o022)  # the helper must not depend on the caller's umask
+        old_umask = os.umask(0o022)
         try:
             with redirect_stdout(out), redirect_stderr(out):
                 return migrate.main(env, answer=answer if callable(answer) else (lambda: answer))
@@ -645,8 +597,7 @@ class TestMigration(unittest.TestCase):
             self.output = out.getvalue()
 
     def start_helper(self, stamp=STAMP, source='local_atvloadly'):
-        """Run the helper as its own process, as the script does, and wait
-        until it has copied and asks READY-TO-SWAP. Returns the process."""
+        """As its own process, up to READY-TO-SWAP."""
         import subprocess
         code = (ROOT / 'scripts' / 'migrate-local-to-repo.sh').read_text()
         import re
@@ -680,15 +631,12 @@ class TestMigration(unittest.TestCase):
         self.assertEqual(self.run_helper(), 0)
         self.assertEqual(db_note(self.dst / 'app.db'), 'source database')
         self.assertIn('app.db passes SQLite quick_check', self.output)
-        # Replaced, not merged: the target's own WAL is gone with its database.
         self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'source wal')
         self.assertEqual((self.dst / 'options.json').read_text(), '{"from": "target"}')
         self.assertEqual((self.dst / 'ipa' / '3' / 'app.ipa').read_bytes(), b'ipa')
         self.assertEqual(stat.S_IMODE(os.stat(self.dst / 'settings.json').st_mode), 0o600)
-        # Rebuilt-on-start folders are not copied.
         self.assertFalse((self.dst / 'tmp').exists())
         self.assertFalse((self.dst / 'PlumeImpactor' / 'lib').exists())
-        # The old target is kept for rollback; the source is untouched.
         old = self.base / f'd37_atvloadly.pre-migration-{self.STAMP}'
         self.assertEqual((old / 'app.db-wal').read_bytes(), b'stale target wal')
         self.assertEqual(self.snapshot(self.src), source_before)
@@ -762,7 +710,7 @@ class TestMigration(unittest.TestCase):
 
         def flaky(a, b):
             calls.append((a, b))
-            if len(calls) == 2:  # the staging folder moving into place
+            if len(calls) == 2:
                 raise OSError('simulated failure')
             return real_rename(a, b)
 
@@ -804,7 +752,7 @@ class TestMigration(unittest.TestCase):
         def tampered(src, staging, entries):
             digests = real(src, staging, entries)
             with open(os.path.join(staging, 'settings.json'), 'r+b') as f:
-                f.write(b'X')  # same size, different content
+                f.write(b'X')
             return digests
 
         with mock.patch.object(migrate, 'copy_tree', tampered):
@@ -814,7 +762,6 @@ class TestMigration(unittest.TestCase):
         self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'stale target wal')
 
     def test_apply_asks_before_the_swap(self):
-        # At READY-TO-SWAP the copy is checked and the target still untouched.
         seen = {}
 
         def answer():
@@ -831,8 +778,6 @@ class TestMigration(unittest.TestCase):
         self.assertEqual((self.dst / 'options.json').read_text(), '{"from": "target"}')
 
     def test_no_swap_without_a_yes(self):
-        # ABORT, or end of input because the script stopped: nothing changes
-        # in the target, and the copy is removed.
         for answer in ('ABORT', '', 'swap please'):
             stamp = '20261217-1015%02d' % len(answer)
             self.assertEqual(self.run_helper(answer=answer, stamp=stamp), 1, answer)
@@ -847,9 +792,7 @@ class TestMigration(unittest.TestCase):
         self.assertRegex(tail, r'READY-TO-SWAP(.*\n)*.*if apps_stopped; then\n.*SWAP.*\n.*else\n.*ABORT')
 
     def test_lock_spans_copy_and_swap(self):
-        # R-01: a second run between the copy and the swap used to delete the
-        # first run's copy and stage its own, so the first run swapped in the
-        # wrong source. Now every other run is refused until the first ends.
+        # The second run would delete the first one's copy.
         other = self.base / 'other_atvloadly'
         other.mkdir()
         (other / 'settings.json').write_text('{"source": "other"}')
@@ -873,9 +816,7 @@ class TestMigration(unittest.TestCase):
         self.assertFalse((self.base / f'd37_atvloadly.migrating-{self.STAMP}').exists())
 
     def test_a_killed_helper_frees_the_lock(self):
-        # Killed while waiting: the kernel drops the lock, the next run treats
-        # the staging folder as left over and removes it, and the target was
-        # never touched.
+        # The kernel drops the lock of a killed run.
         first = self.start_helper()
         first.kill()
         first.wait()
@@ -886,8 +827,6 @@ class TestMigration(unittest.TestCase):
         self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'source wal')
 
     def test_same_time_twice_is_refused_cleanly(self):
-        # Two runs in the same second: a clear refusal before anything is
-        # copied, not a traceback halfway through.
         self.assertEqual(self.run_helper(), 0)
         before = self.snapshot(self.base)
         with self.assertRaises(migrate.Refused) as cm:
@@ -896,9 +835,7 @@ class TestMigration(unittest.TestCase):
         self.assertEqual(self.snapshot(self.base), before)
 
     def interrupted_swap(self):
-        """The state a kill between the two renames of the swap leaves: the
-        target moved to .pre-migration-<time>, the verified copy still in
-        .migrating-<time>, and no target folder at all."""
+        """What a kill between the two renames leaves."""
         self.assertEqual(self.run_helper(), 0)
         os.rename(self.dst, self.base / f'd37_atvloadly.migrating-{self.STAMP}')
         self.assertFalse(os.path.lexists(self.dst))
@@ -910,7 +847,6 @@ class TestMigration(unittest.TestCase):
         self.assertIn('--rollback', str(cm.exception))
 
     def test_rollback_after_an_interrupted_swap(self):
-        # HA-03: the run above tells the user to --rollback; that must work.
         self.interrupted_swap()
         source_before = self.snapshot(self.src)
         self.assertEqual(self.run_helper(action='rollback'), 0)
@@ -919,7 +855,6 @@ class TestMigration(unittest.TestCase):
         self.assertFalse(os.path.lexists(self.base / f'd37_atvloadly.pre-migration-{self.STAMP}'))
         self.assertEqual(self.snapshot(self.src), source_before)
         self.assertIn('nothing to keep', self.output)
-        # The migration can then run again, and clears the old staging folder.
         self.assertEqual(self.run_helper(stamp='20261217-111500'), 0)
         self.assertEqual((self.dst / 'app.db-wal').read_bytes(), b'source wal')
         self.assertEqual([n.name for n in self.base.iterdir() if '.migrating-' in n.name], [])
@@ -957,7 +892,7 @@ class TestMigration(unittest.TestCase):
         self.assertTrue((self.base / f'd37_atvloadly.pre-migration-{self.STAMP}').is_dir())
 
     def test_remove_old_refuses_while_the_target_is_missing(self):
-        # The pre-migration folder is then the only copy of the target's data.
+        # It's the only copy of the target's data then.
         self.interrupted_swap()
         with self.assertRaises(migrate.Refused) as cm:
             self.run_helper(action='remove-old')
@@ -982,7 +917,6 @@ class TestMcpCheck(unittest.TestCase):
               '"serverInfo":{"name":"atvloadly-mcp","version":"v0.9.1"}}}')
 
     def test_initialize_over_sse(self):
-        # The go-sdk streamable handler's framing: event, id, data, blank line.
         body = f'event: message\nid: 0_0\ndata: {self.RESULT}\n\n'.encode()
         self.assertEqual(mcp_check.verdict(200, 'text/event-stream', body), 'initialized')
         crlf = body.replace(b'\n', b'\r\n')
@@ -1006,7 +940,7 @@ class TestMcpCheck(unittest.TestCase):
 
 
 def unix_sockets_allowed():
-    """Some sandboxes refuse AF_UNIX sockets (EPERM); those tests skip there."""
+    """Some sandboxes refuse AF_UNIX sockets."""
     import socket
     path = pathlib.Path(tempfile.mkdtemp()) / 's'
     try:
@@ -1021,7 +955,6 @@ def unix_sockets_allowed():
 
 @unittest.skipUnless(unix_sockets_allowed(), 'this environment does not allow AF_UNIX sockets')
 class TestHttpHealth(unittest.TestCase):
-    """http-health.py over a Unix socket against upstream's answers (stub backend)."""
 
     def setUp(self):
         import subprocess
@@ -1066,7 +999,7 @@ class TestHttpHealth(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 2)
 
     def test_timeout_covers_the_whole_request(self):
-        # One byte a second never trips a per-read timeout; the deadline must.
+        # Never trips a per-read timeout.
         import time
         self.mode('drip')
         start = time.monotonic()
@@ -1137,22 +1070,36 @@ class TestHttpHealth(unittest.TestCase):
 
 @unittest.skipUnless(os.geteuid() == 0, 'needs root: changes ownership and switches user')
 class TestCheckBackend(unittest.TestCase):
-    """check-backend.py against a stand-in server process (root only)."""
+    # Any account this machine has.
+    ACCOUNT = 'games'
 
     def setUp(self):
         import grp
+        import pwd
+        self.account = pwd.getpwnam(self.ACCOUNT)
+        self.www = grp.getgrnam('www-data').gr_gid
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         os.chmod(self.tmp, 0o711)
         self.dir = self.tmp / 'backend'
         self.dir.mkdir(mode=0o750)
-        os.chown(self.dir, 0, grp.getgrnam('www-data').gr_gid)
+        os.chown(self.dir, self.account.pw_uid, self.www)
         os.chmod(self.dir, 0o2750)
         self.sock = str(self.dir / 'atvloadly.sock')
         self.config = str(self.tmp / 'runtime.yaml')
+        for name, value in (('ACCOUNT', self.ACCOUNT), ('GROUPS', (self.ACCOUNT,))):
+            patch = mock.patch.object(check_backend, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
 
-    def server(self, *, tcp=False, env_extra=None, args=None, mode=0o660):
-        """A process shaped like the server: a Unix listener at self.sock, and a TCP one if asked."""
+    def take(self):
+        os.chown(self.dir, 0, self.www)
+        os.chmod(self.dir, 0o2750)
+        if os.path.exists(self.sock):
+            os.chown(self.sock, 0, self.www)
+
+    def server(self, *, tcp=False, env_extra=None, args=None, mode=0o660, user=None, caps='-all', groups=(), take=True):
+        """A Unix listener at self.sock, and a TCP one if asked."""
         import subprocess
         import time
         code = ('import os, socket, sys, time\n'
@@ -1164,13 +1111,20 @@ class TestCheckBackend(unittest.TestCase):
                **(env_extra or {})}
         script = self.tmp / 'server.py'
         script.write_text(code)
-        argv = [sys.executable, '-I', str(script), self.sock, f'{mode:o}', 'tcp' if tcp else 'unix']
+        script.chmod(0o644)
+        user = self.ACCOUNT if user is None else user
+        argv = ['setpriv', f'--reuid={user}', f'--regid={user}', f'--groups={",".join(groups)}' if groups else '--clear-groups',
+                '--inh-caps=-all', f'--bounding-set={caps}', '--']
+        argv += [sys.executable, '-I', str(script), self.sock, f'{mode:o}', 'tcp' if tcp else 'unix']
         argv += args if args is not None else ['server', '-p', '5533', '-c', self.config]
         proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE)
+        self.addCleanup(proc.stdout.close)
         self.addCleanup(proc.wait)
         self.addCleanup(proc.kill)
         proc.stdout.readline()
         time.sleep(0.1)
+        if take:
+            self.take()
         return proc.pid
 
     def problems(self, pid):
@@ -1182,14 +1136,17 @@ class TestCheckBackend(unittest.TestCase):
                 code = check_backend.main([str(pid), self.sock])
         return code, err.getvalue().splitlines()
 
+    def assertOnly(self, pid, pattern):
+        code, problems = self.problems(pid)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertRegex(problems[0], pattern)
+
     def test_isolated_server_passes(self):
         self.assertEqual(self.problems(self.server()), (0, []))
 
     def test_tcp_listener_is_reported(self):
-        code, problems = self.problems(self.server(tcp=True))
-        self.assertEqual(code, 1)
-        self.assertEqual(len(problems), 1, problems)
-        self.assertRegex(problems[0], r'^atvloadly is listening on TCP \(tcp 0100007F:[0-9A-F]{4}\)$')
+        self.assertOnly(self.server(tcp=True), r'^atvloadly is listening on TCP \(tcp 0100007F:[0-9A-F]{4}\)$')
 
     def test_listen_addr_and_mcp_environment_are_reported(self):
         code, problems = self.problems(self.server(env_extra={'LISTEN_ADDR': '0.0.0.0', 'MCP_TOKEN': 'x'}))
@@ -1206,19 +1163,38 @@ class TestCheckBackend(unittest.TestCase):
     def test_another_executable_is_reported(self):
         pid = self.server()
         with mock.patch.object(check_backend, 'RUNTIME_CONFIG', self.config):
-            problems = check_backend.process_problems(pid, self.sock)
+            problems = check_backend.as_account(self.ACCOUNT, check_backend.process_problems, pid, self.sock)
         self.assertTrue(any(p.endswith(', not /usr/bin/atvloadly') for p in problems), problems)
+
+    def test_a_server_running_as_root_is_reported(self):
+        pid = self.server(user='root', caps='-all,+dac_override')
+        code, problems = self.problems(pid)
+        self.assertEqual(code, 1)
+        self.assertTrue(any(re.match(r'server Uid is 0 0 0 0, not \d+', p) for p in problems), problems)
+        self.assertTrue(any(re.match(r'server Gid is 0 0 0 0, not \d+', p) for p in problems), problems)
+
+    def test_a_capability_it_could_regain_is_reported(self):
+        self.assertOnly(self.server(caps='-all,+net_raw'), r'^server has capabilities \(CapBnd\)$')
+
+    def test_an_extra_group_is_reported(self):
+        self.assertOnly(self.server(groups=('www-data',)), rf'^server is also in group\(s\) {self.www}$')
+
+    def test_a_socket_left_with_its_own_user_is_reported(self):
+        code, problems = self.problems(self.server(take=False))
+        self.assertEqual(code, 1)
+        self.assertTrue(any(f'{self.ACCOUNT} can connect to' in p for p in problems), problems)
+        self.assertEqual(sum('(root:www-data)' in p for p in problems), 2, problems)
 
     def test_socket_mode_and_access(self):
         pid = self.server(mode=0o666)
         code, problems = self.problems(pid)
         self.assertEqual(code, 1)
         self.assertTrue(any('666' in p for p in problems), problems)
-        # The directory still keeps everyone but root and www-data out.
-        self.assertFalse(any('nobody can connect' in p for p in problems), problems)
+        self.assertFalse(any('can connect to' in p for p in problems), problems)
         os.chmod(self.dir, 0o2755)
         code, problems = self.problems(pid)
         self.assertTrue(any('nobody can connect' in p for p in problems), problems)
+        self.assertTrue(any(f'{self.ACCOUNT} can connect' in p for p in problems), problems)
 
     def test_www_data_without_access_is_reported(self):
         pid = self.server(mode=0o600)
@@ -1233,9 +1209,117 @@ class TestCheckBackend(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertTrue(any('No such file' in p for p in problems), problems)
 
+    def test_a_process_that_is_gone_is_reported(self):
+        self.server()
+        code, problems = self.problems(2 ** 22 - 1)
+        self.assertEqual(code, 1)
+        self.assertTrue(any('cannot inspect process' in p for p in problems), problems)
+
+
+class TestAppArmorProfile(unittest.TestCase):
+    CHILDREN = ('dbus', 'avahi', 'nginx', 'usbmuxd', 'entrypoint', 'entrypoint//server', 'entrypoint//server//plumesign',
+                'entrypoint//server//usbmuxd_restart')
+    FLAGS = 'flags=(attach_disconnected,mediate_deleted)'
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = (ROOT / 'atvloadly' / 'apparmor.txt').read_text()
+        cls.headers, cls.rules, name = {}, {}, None
+        for number, line in enumerate(cls.text.splitlines(), 1):
+            start = re.match(r'( *)profile (\S+)(.*)\{$', line)
+            if start:
+                name = start.group(2)
+                cls.headers[name] = (len(start.group(1)), start.group(3).strip(), number)
+                cls.rules[name] = []
+            elif re.fullmatch(r' *\}', line):
+                name = 'atvloadly' if line.startswith(' ') else None
+            elif name and line.strip() and not line.strip().startswith('#'):
+                cls.rules[name].append(' '.join(line.split()))
+
+    def test_the_supervisor_renames_one_profile_and_no_other_line(self):
+        # The Supervisor's own pattern
+        lines = [line for line in self.text.splitlines() if re.match(r'^profile ([^ ]+).*$', line)]
+        self.assertEqual(lines, [f'profile atvloadly {self.FLAGS} {{'])
+        rest = self.text.replace(lines[0], '')
+        self.assertNotRegex(re.sub(r'#.*|/\S*|\*_atvloadly\S*', '', rest), r'\batvloadly\b')
+
+    def test_every_profile_is_there_and_none_is_nested_deeper(self):
+        # AppArmor 3.1 compiles a profile inside a nested one but can't load it.
+        self.assertEqual(sorted(self.headers), sorted(('atvloadly',) + self.CHILDREN))
+        for name in self.CHILDREN:
+            self.assertEqual(self.headers[name][0], 2, name)
+
+    def test_every_profile_enforces(self):
+        for name, (_, header, _) in self.headers.items():
+            self.assertTrue(header.endswith(self.FLAGS), (name, header))
+        self.assertNotRegex(re.sub(r'#.*', '', self.text), r'complain|unconfined\)|audit')
+
+    def test_dockers_default_rules_are_in_every_profile(self):
+        fixture = (ROOT / 'tests' / 'fixtures' / 'docker-default-deny-rules.txt').read_text().splitlines()
+        denied = [line for line in fixture if line and not line.startswith('#')]
+        network = {line for line in denied if line.startswith('deny network ')}
+        self.assertEqual(len(denied) - len(network), 15)
+        for name, rules in self.rules.items():
+            for rule in denied:
+                if rule in network:
+                    family = rule.split()[2].rstrip(',')
+                    self.assertFalse([r for r in rules if r.startswith('network') and family in r], (name, rule))
+                else:
+                    self.assertIn(rule, rules, name)
+
+    def test_nothing_is_allowed_wholesale(self):
+        for name, rules in self.rules.items():
+            for rule in rules:
+                self.assertNotRegex(rule, r'^(capability|network|file|signal|ptrace|mount|umount|remount|pivot_root|dbus|userns|all),?$', name)
+                self.assertNotRegex(rule, r'^(allow |audit )?(mount|umount|remount|pivot_root|change_profile|userns)', name)
+                self.assertNotRegex(rule, r'^/?(\{,\})?/?\*\*? ', name)
+                if not rule.startswith('deny '):
+                    self.assertNotRegex(rule, r' [rwmklidDaA]*[uU]x', (name, rule))
+                    self.assertNotRegex(rule, r'^(owner )?/(usr|bin|sbin|lib|boot|etc/(passwd|group|ld))\S* \S*w', (name, rule))
+
+    def test_the_services_can_run_only_what_they_need(self):
+        runs = {name: sorted(r for r in rules if re.search(r' (r?m?r?i|[cC])x', r)) for name, rules in self.rules.items()}
+        for name in ('dbus', 'avahi', 'nginx', 'usbmuxd', 'entrypoint//server//plumesign'):
+            self.assertEqual(runs[name], [], name)
+        self.assertEqual(runs['entrypoint//server'], ['/etc/init.d/usbmuxd cx,', '/usr/bin/plumesign cx,'])
+        self.assertNotIn('python', ' '.join(runs['entrypoint'] + runs['entrypoint//server//usbmuxd_restart']))
+
+    def test_each_nested_step_is_entered_by_its_program(self):
+        for parent, child, program in (('entrypoint', 'entrypoint//server', '/usr/bin/atvloadly'),
+                                       ('entrypoint//server', 'entrypoint//server//plumesign', '/usr/bin/plumesign'),
+                                       ('entrypoint//server', 'entrypoint//server//usbmuxd_restart', '/etc/init.d/usbmuxd')):
+            self.assertIn(f'{program} cx,', self.rules[parent])
+            self.assertEqual(self.headers[child][1], f'{program} {self.FLAGS}')
+        # "cx -> name" inside a nested profile looks for it in the wrong place.
+        for name in self.CHILDREN:
+            self.assertFalse([r for r in self.rules[name] if '->' in r], name)
+
+    def test_capabilities_are_the_ones_the_app_starts_with(self):
+        have = {name: {r.split()[1].rstrip(',') for r in rules if r.startswith('capability ')} for name, rules in self.rules.items()}
+        dockerfile = (ROOT / 'atvloadly' / 'Dockerfile').read_text()
+        service = (ROOT / 'atvloadly' / 'usbmuxd-service.sh').read_text()
+        start = re.search(r'^ENTRYPOINT .*"--bounding-set=-all,([^"]+)"', dockerfile, re.M).group(1)
+        self.assertEqual(have.pop('atvloadly'), {c.lstrip('+') for c in start.split(',')})
+        usbmuxd = re.search(r'--bounding-set=-all,(\S+) --', service).group(1)
+        self.assertEqual(have.pop('usbmuxd'), {c.lstrip('+') for c in usbmuxd.split(',')})
+        for name, caps in have.items():
+            self.assertEqual(caps, set(), name)
+
+    def test_secrets_are_listed_only_where_they_belong(self):
+        outer = ' '.join(r for r in self.rules['atvloadly'] if re.search(r' \S*r\S*,$', r))
+        for secret in ('app.db', 'accounts.json', 'pairing_files', 'keys', 'lockdown', 'settings'):
+            self.assertNotIn(secret, outer)
+        self.assertIn('/data/** w,', self.rules['atvloadly'])
+        for name in ('dbus', 'avahi', 'nginx', 'entrypoint//server//usbmuxd_restart'):
+            self.assertFalse([r for r in self.rules[name] if r.startswith('/data')], name)
+        self.assertEqual([r.split()[0] for r in self.rules['usbmuxd'] if r.startswith('/data')], ['/data/lockdown/', '/data/lockdown/*'])
+        plumesign = [r.split()[0] for r in self.rules['entrypoint//server//plumesign'] if r.startswith('/data')]
+        self.assertEqual(plumesign, ['/data/', '/data/PlumeImpactor/{,**}', '/data/PlumeImpactor/lib/**', '/data/{ipa,tmp}/{,**}',
+                                     '/data/DeveloperDiskImages/{,**}'])
+        self.assertIn('deny /data/{options.json,config.yaml,machine-id} rwklx,', self.rules['entrypoint//server'])
+
 
 def trivy_vuln(vid, pkg, installed, severity, layer, fixed=''):
-    """A vulnerability as Trivy's JSON report (schema 2) has it."""
     return {'VulnerabilityID': vid, 'PkgID': f'{pkg}@{installed}', 'PkgName': pkg, 'InstalledVersion': installed,
             'FixedVersion': fixed, 'Status': 'fixed' if fixed else 'affected', 'Severity': severity,
             'Layer': {'Digest': 'sha256:d' + layer[-4:], 'DiffID': layer} if layer else {}}
@@ -1287,7 +1371,6 @@ class TestTrivyReport(unittest.TestCase):
             (self.tmp / 'packages.tsv').write_text(packages)
             args += ['--upstream-packages', str(self.tmp / 'packages.tsv')]
             if upstream_report:
-                # Upstream's own image: by default it had every finding the fixture has.
                 up = json.loads(json.dumps(TRIVY_REPORT))
                 up['ArtifactName'] = self.UPSTREAM_IMAGE
                 if upstream_vulns is not None:
@@ -1329,8 +1412,6 @@ class TestTrivyReport(unittest.TestCase):
         self.assertIn('| Critical | CVE-0000-0003 | curl | 7.88.1-10 | 7.88.1-10+deb12u9 |', md)
         self.assertIn('golang.org/x/net (usr/bin/atvloadly)', md)
         self.assertIn('blocks the release', md)
-        # The gate looks at the fixable critical curl finding the app adds, not
-        # at the inherited high libssl3 one.
         self.assertEqual([(g['id'], g['package']) for g in data['gated']], [('CVE-0000-0003', 'curl')])
         self.assertIn('::warning title=Vulnerability scan (amd64)::', self.annotations)
 
@@ -1354,7 +1435,6 @@ class TestTrivyReport(unittest.TestCase):
         self.assertEqual(trivy_report.fix_source('1.0-resmooth1'), 'ubuntu')
 
     def test_upgraded_upstream_packages_stay_inherited(self):
-        # After the build upgrades libssl3, Trivy places it in the app's layer.
         report = json.loads(json.dumps(TRIVY_REPORT))
         for v in report['Results'][0]['Vulnerabilities']:
             if v['PkgName'] == 'libssl3':
@@ -1376,7 +1456,6 @@ class TestTrivyReport(unittest.TestCase):
         self.assertEqual((by_pkg['zlib1g']['origin'], by_pkg['zlib1g']['upgraded']), ('upstream', False))
         self.assertEqual(by_pkg['nginx']['origin'], 'app')
         self.assertEqual(by_pkg['curl']['origin'], 'app')
-        # Language packages are still placed by layer.
         self.assertEqual(by_pkg['golang.org/x/net']['origin'], 'upstream')
         self.assertEqual([(g['id'], g['package']) for g in data['gated']], [('CVE-0000-0003', 'curl')])
         self.assertEqual(data['upgraded_packages'], 1)
@@ -1392,7 +1471,7 @@ class TestTrivyReport(unittest.TestCase):
         return report
 
     def test_a_finding_the_upgrade_brought_in_is_this_apps(self):
-        # Upstream's own libssl3 didn't have the finding: this build's update did.
+        # Upstream's own libssl3 didn't have the finding, so the update brought it in.
         report = self.upgraded()
         others = [v for v in report['Results'][0]['Vulnerabilities'] if v['PkgName'] != 'libssl3']
         data, md = self.summarise(report='upgraded.json', packages='libssl3\t3.0.14-1\nzlib1g\t1:1.2.13\n',
@@ -1402,13 +1481,11 @@ class TestTrivyReport(unittest.TestCase):
         self.assertEqual(by_pkg['libssl3']['origin'], 'upgrade')
         self.assertEqual(by_pkg['zlib1g']['origin'], 'upstream')
         self.assertIn("Introduced by this build's update of an upstream package", md)
-        # A fixable high finding the update brought in goes to the release gate.
         self.assertIn(('CVE-0000-0001', 'libssl3'), [(g['id'], g['pkg']) for g in data['gated']])
         self.assertEqual(trivy_report.main(['gate', str(self.tmp / 'scan.json')]), 1)
 
     def test_an_upgraded_package_that_upstream_had_the_finding_in_stays_inherited(self):
-        # Upstream's 3.0.14-1 had CVE-0000-0001 too: updating didn't bring it in,
-        # so it is upstream's and doesn't block a release.
+        # Upstream's 3.0.14-1 had it too, so the update didn't bring it in.
         self.upgraded()
         data, _ = self.summarise(report='upgraded.json', packages='libssl3\t3.0.14-1\nzlib1g\t1:1.2.13\n')
         self.assertTrue(data['complete'], data['errors'])
@@ -1464,7 +1541,6 @@ class TestTrivyReport(unittest.TestCase):
         self.assertIn("Held at upstream's version by the build's upgrade (1): usbmuxd2 1.0.0-1", md)
         data, _ = self.summarise(packages='usbmuxd2\t1.0.0-1\n', held='usbmuxd2\t1.0.0-1\n')
         self.assertFalse(data['complete'])
-        # An image built before the list existed simply has none.
         data, _ = self.summarise(packages='usbmuxd2\t1.0.0-1\n')
         self.assertIsNone(data['held'])
 
@@ -1543,7 +1619,6 @@ class TestTrivyReport(unittest.TestCase):
         return 'changed.json'
 
     def test_incomplete_reports_are_never_clean(self):
-        # R-02: {} used to read as "No known vulnerabilities" and pass the gate.
         meta_other_arch = dict(TRIVY_REPORT['Metadata'], ImageConfig={'architecture': 'arm64'})
         cases = {
             'empty object': '{}',
@@ -1597,7 +1672,6 @@ class TestTrivyReport(unittest.TestCase):
                                              'reason': 'r'}]), 1, broken)
 
     def test_exceptions_match_exactly(self):
-        # R-03: an exception for "cur" (or "curl-extra") must not cover curl.
         self.summarise()
         base = {'id': 'CVE-0000-0003', 'expires': '2027-01-31', 'reason': 'waiting for a package'}
         for package in ('cur', 'curl-extra', 'Curl'):
@@ -1637,10 +1711,8 @@ NPM_AUDIT = {
                  'dependencies': {'prod': 80, 'dev': 128, 'optional': 22, 'peer': 0, 'peerOptional': 0, 'total': 207}},
 }
 
-# govulncheck -format json: a stream of pretty-printed JSON objects. One
-# advisory is found at module, package and symbol level (so it is "called"),
-# one only at package level, one only at module level, and one in the
-# standard library, which the report leaves to the image scan.
+# One advisory each at symbol, package and module level, and one in the standard
+# library, which is left to the image scan.
 GOVULNCHECK = '\n'.join(json.dumps(m, indent=2) for m in [
     {'config': {'protocol_version': 'v1.0.0', 'scanner_name': 'govulncheck', 'scanner_version': 'v1.11.0',
                 'db': 'https://vuln.go.dev', 'db_last_modified': '2026-12-20T18:00:00Z', 'scan_level': 'symbol'}},
@@ -1671,7 +1743,6 @@ COMMIT = 'cc587dbe87fb10d504192b4b02224c6cee5335d8'
 
 
 def image_index(amd64_rev=COMMIT, arm64_rev=COMMIT):
-    """`docker buildx imagetools inspect --format '{{json .Image}}'` of a two-platform index."""
     def config(arch, rev):
         labels = {} if rev is None else {'org.opencontainers.image.revision': rev}
         return {'architecture': arch, 'os': 'linux', 'config': {'Labels': labels}}
@@ -1719,7 +1790,6 @@ class TestUpstreamSource(unittest.TestCase):
         self.assertNotIn('| i18next |', md)  # moderate: counted, not listed
 
     def test_incomplete_npm_reports_are_not_clean(self):
-        # R-02: {"auditReportVersion": 2} alone used to read as zero findings.
         no_deps = json.loads(json.dumps(NPM_AUDIT))
         no_deps['metadata']['dependencies'] = {'total': 0}
         short_map = json.loads(json.dumps(NPM_AUDIT))
@@ -1735,7 +1805,6 @@ class TestUpstreamSource(unittest.TestCase):
             self.assertIn('This report is incomplete', md, name)
 
     def test_incomplete_govulncheck_streams_are_not_clean(self):
-        # R-02: a config-only stream used to read as zero findings.
         config_only = json.dumps({'config': {'protocol_version': 'v1.0.0', 'scanner_name': 'govulncheck',
                                              'scan_level': 'symbol'}})
         module_level = GOVULNCHECK.replace('"scan_level": "symbol"', '"scan_level": "module"')
@@ -1755,7 +1824,6 @@ class TestUpstreamSource(unittest.TestCase):
         self.assertNotIn('Go modules', md)
 
     def test_provenance_per_platform(self):
-        # R-04: each platform's label separately, full commits, never a short prefix.
         p = upstream_source.provenance(COMMIT, upstream_source.image_labels(image_index()))
         self.assertEqual(set(p.values()), {'label claims cc587dbe87fb, the scanned commit'})
         p = upstream_source.provenance(COMMIT, upstream_source.image_labels(image_index(arm64_rev='a' * 40)))
@@ -1791,7 +1859,6 @@ class TestUpstreamSource(unittest.TestCase):
 
 
 class FakeApp:
-    """A stand-in for the Ingress proxy: an HTML page referencing assets."""
 
     def __init__(self, assets=3, js_type='application/javascript', refuse_double_encoding=True):
         import http.server
@@ -1810,7 +1877,6 @@ class FakeApp:
                 self.wfile.write(body)
 
             def double_encoded(self):
-                # As the Nginx rule: a %25 before any query is refused.
                 if refuse_double_encoding and '%25' in self.path.split('?', 1)[0]:
                     self.send(400, 'text/plain', b'bad request')
                     return True
@@ -1841,8 +1907,7 @@ class FakeApp:
         self.client = ingress.Client(f'http://127.0.0.1:{self.server.server_port}', '/api/hassio_ingress/CItoken')
 
     def check(self):
-        # The malformed requests test Nginx's own limits, which this server
-        # doesn't have; TestIngressCheck checks that they are sent.
+        # These test Nginx's own limits, which this server doesn't have.
         with mock.patch.object(ingress, 'malformed_requests', return_value=[]) as sent:
             result = ingress.check_app(self.client, skip_ws=True)
         self.malformed_sent = sent.called
@@ -1872,8 +1937,6 @@ class TestIngressCheck(unittest.TestCase):
         self.assertTrue(all('want 400 (encoded percent sign)' in f for f in failures), failures)
 
     def test_malformed_requests_a_proxy_lets_through_fail(self):
-        # A proxy that passes everything on: each case must be reported, and
-        # only the request line that isn't HTTP is answered as Nginx does.
         def passes_everything(head):
             if head.startswith(b'NOT A REQUEST'):
                 return b'HTTP/1.1 400 Bad Request\r\n\r\n'
@@ -1908,17 +1971,13 @@ class TestIngressCheck(unittest.TestCase):
         client = self.raw_server(lambda head: replies[head[:3]])
         self.assertEqual(ingress.raw_status(client, b'GET /api/version HTTP/1.1\r\nHost: x\r\n\r\n'), 200)
         self.assertEqual(ingress.raw_status(client, b'BAD REQUEST\r\n\r\n'), 400)
-        # No status line, or the connection closed without a reply: 0, never a guess.
         self.assertEqual(ingress.raw_status(client, b'NINE\r\n\r\n'), 0)
         self.assertEqual(ingress.raw_status(client, b'CLOSE\r\n\r\n'), 0)
 
     def raw_server(self, reply):
-        """A socket server that reads one request's head and sends reply(head).
-
-        Python's http.server answers some malformed requests differently from
-        one version to the next (with or without a status line), so the
-        checker's own logic is tested against fixed replies here. The real
-        Nginx limits are checked by the integration test."""
+        """Python's http.server answers malformed requests differently between versions, so
+        the replies are fixed here.
+        """
         import socket
         import threading
         srv = socket.socket()
@@ -1980,7 +2039,7 @@ class TestFindProblems(unittest.TestCase):
         return ingress.find_problems(text, self.IP, 'api.js')
 
     def test_axios_urls_pass_with_a_relative_base(self):
-        # As in atvloadly v0.9.3: the client resolves "/api/..." against "./".
+        # As in atvloadly v0.9.3.
         self.assertEqual(self.problems('const l=er.create({baseURL:"./",timeout:5e3});' + self.CALLS), [])
 
     def test_axios_urls_fail_without_a_relative_base(self):
@@ -1988,7 +2047,7 @@ class TestFindProblems(unittest.TestCase):
             self.assertEqual(len(self.problems(base + self.CALLS)), 2)
 
     def test_axios_urls_already_prefixed_are_doubled(self):
-        # What the old "/api proxy rewrite does to atvloadly v0.9.3's client.
+        # What the old proxy rewrite did to it.
         text = 'const l=er.create({baseURL:"./"});l({url:"/api/hassio_ingress/CItoken/api/version"})'
         problems = self.problems(text)
         self.assertEqual(len(problems), 1)
@@ -2001,9 +2060,6 @@ class TestFindProblems(unittest.TestCase):
 
 
 class TestBlueprint(unittest.TestCase):
-    """The notifications blueprint, read without Home Assistant.
-
-    tests/blueprint/ha_check.py runs it in a real Home Assistant."""
 
     @classmethod
     def setUpClass(cls):
@@ -2031,7 +2087,6 @@ class TestBlueprint(unittest.TestCase):
         webhook = self.meta['input']['webhook_id']
         self.assertNotIn('default', webhook)
         self.assertEqual(webhook['selector'], {'text': {'type': 'password'}})
-        # No webhook ID anywhere in the file, beyond the input itself.
         self.assertNotRegex(self.text, r'atvloadly-[A-Za-z0-9_-]{20,}')
 
     def test_recipients_are_companion_app_notify_entities(self):
@@ -2055,7 +2110,6 @@ class TestBlueprint(unittest.TestCase):
         self.assertEqual(send, [{'action': 'notify.send_message', 'continue_on_error': True,
                                  'target': {'entity_id': '{{ repeat.item }}'}, 'data': '{{ notification }}'}])
         self.assertEqual(actions.count('notify.send_message'), 1)
-        # The request is read in one place, for title and message only.
         self.assertEqual(self.text.count('trigger.'), self.doc['variables']['notification'].count('trigger.'))
         self.assertIn("{%- for key in ['title', 'message'] -%}", self.doc['variables']['notification'])
 
@@ -2064,10 +2118,9 @@ class TestBlueprint(unittest.TestCase):
         readme = (ROOT / 'README.md').read_text(encoding='utf-8')
         self.assertIn(f'(https://my.home-assistant.io/badges/blueprint_import.svg)]({link})', readme)
         page = (ROOT / 'docs' / 'index.html').read_text(encoding='utf-8')
-        rendered = page.split('<textarea id="markdown"')[0]
-        self.assertEqual(rendered.count(f'href="{html.escape(link)}"'), 2)
-        self.assertIn('id="configure-notifications"', rendered)
-        self.assertIn('href="#configure-notifications"', rendered)
+        self.assertEqual(page.count(f'href="{html.escape(link)}"'), 1)
+        self.assertIn('id="configure-notifications"', page)
+        self.assertIn('href="#configure-notifications"', page)
 
     def test_documented_manual_automation(self):
         import yaml
@@ -2111,8 +2164,6 @@ class TestAssessments(unittest.TestCase):
         self.assertEqual(self.problems(assessment()), [])
 
     def test_the_wrapper_controls_match_this_checkout(self):
-        # A change to a file an assessment relies on needs the assessment
-        # checked again; a comment-only change doesn't.
         self.assertEqual(security_monitor.check_assessments(str(ROOT / '.github' / 'inherited-assessments.json'),
                                                             root=str(ROOT)), 0)
         self.assertTrue(any(c['path'] == 'atvloadly/ingress-nginx.conf.template'
@@ -2191,18 +2242,15 @@ class TestAssessments(unittest.TestCase):
         self.assertTrue(any('needs bundle_check.absent' in p for p in self.problems(no_check)))
         self.assertTrue(any('bundle_check must have' in p
                             for p in self.problems(assessment(bundle_check={'absent': ['short']}))))
-        # Go and image records don't need one.
         self.assertEqual(self.problems({**no_check, 'source': 'go'}), [])
 
 
 class TestControlFingerprints(RepoCopy):
-    """On copies of the real files: what reopens an assessment and what doesn't."""
 
     def prints(self):
         return {p: security_monitor.file_fingerprint(self.tmp, p) for p in security_monitor.ACCESS_CONTROLS}
 
     def changed_by(self, path, old, new):
-        """The controls whose fingerprint changes with one edit to one file."""
         before = self.prints()
         target = self.tmp / path
         text = target.read_text(encoding='utf-8')
@@ -2238,7 +2286,6 @@ class TestControlFingerprints(RepoCopy):
                 ('panel_admin: true', 'panel_admin: false'), ('panel_admin: true\n', ''),
                 ('ingress: true', 'ingress: false'), ('ingress_port: 18099', 'ingress_port: 0'),
                 ('host_network: true', 'host_network: false'), ('hassio_api: false', 'hassio_api: true'),
-                # Keys that aren't there today, and one hidden after a descriptive key.
                 ('init: false\n', 'init: false\nports:\n  80/tcp: 8080\n'),
                 ('panel_icon: "mdi:apple"\n', 'panel_icon: "mdi:apple"\n"panel_admin": false\n'),
                 ('mcp_enabled: false', 'mcp_enabled: true')):
@@ -2247,22 +2294,35 @@ class TestControlFingerprints(RepoCopy):
     def test_startup_controls_count(self):
         for path, old, new in (
                 ('atvloadly/Dockerfile', '"--", "/run-haos.sh"]', '"--", "/entrypoint.sh"]'),
-                ('atvloadly/Dockerfile', ' && sh /usr/local/share/atvloadly/check-upstream-entrypoint.sh /entrypoint.sh \\\n', ''),
+                ('atvloadly/Dockerfile', ' && sh /usr/local/share/atvloadly/check-upstream-entrypoint.sh '
+                 '/entrypoint.sh /etc/init.d/usbmuxd \\\n', ''),
                 ('atvloadly/run-haos.sh', 'INGRESS_LISTEN="$INGRESS_HOST:18099"', 'INGRESS_LISTEN="0.0.0.0:18099"'),
                 ('atvloadly/run-haos.sh', 'unset MCP_ENABLED MCP_TOKEN LISTEN_ADDR CONFIG_FILE\n', ''),
                 ('atvloadly/run-haos.sh', 'LISTEN_ADDR="unix:$BACKEND_SOCKET"', 'LISTEN_ADDR="0.0.0.0:80"'),
                 ('atvloadly/ingress-nginx.conf.template', '        deny all;\n', ''),
                 ('atvloadly/mcp-nginx.conf.template', '    location / { return 404; }\n', ''),
-                ('atvloadly/check-upstream-entrypoint.sh', 'fail "the server is not started with exec"', 'true')):
+                ('atvloadly/check-upstream-entrypoint.sh', 'fail "the server is not started with exec"', 'true'),
+                ('atvloadly/Dockerfile', '"--bounding-set=-all,', '"--bounding-set=+all,')):
             self.assertEqual(self.changed_by(path, old, new), [path], (path, old))
 
+    def test_containment_counts(self):
+        records = json.loads((ROOT / '.github' / 'inherited-assessments.json').read_text())['assessments']
+        for path, old, new in (
+                ('atvloadly/harden-data.sh', 'chmod 1771', 'chmod 1777'),
+                ('atvloadly/apparmor.txt', '  capability setpcap,\n', '  capability setpcap,\n  capability sys_admin,\n')):
+            with self.subTest(path):
+                target = self.tmp / path
+                before, text = security_monitor.file_fingerprint(self.tmp, path), target.read_text(encoding='utf-8')
+                self.assertEqual(text.count(old), 1)
+                target.write_text(text.replace(old, new), encoding='utf-8')
+                self.assertNotEqual(security_monitor.file_fingerprint(self.tmp, path), before)
+                self.assertTrue(any(c['path'] == path for a in records for c in a['wrapper_controls']))
 
-# The fixture without curl's: nothing critical or high in the app's own packages.
+
 OTHERS = [v for v in TRIVY_REPORT['Results'][0]['Vulnerabilities'] if v['PkgName'] != 'curl']
 
 
 class TestSecurityMonitor(unittest.TestCase):
-    """compare and issues over a release's report and today's scans."""
 
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
@@ -2279,7 +2339,6 @@ class TestSecurityMonitor(unittest.TestCase):
                                'level': 'imported', 'summary': 'm is broken'}]}
         self.assessments = {'assessments': [assessment()]}
         self.release, self.digests = 'v0.7.1', {'amd64': '1' * 64, 'aarch64': '2' * 64}
-        # The release's own files, as security-scan.yml extracts them.
         self.release_tree = self.tmp / 'released'
         (self.release_tree / 'atvloadly').mkdir(parents=True)
         self.release_files()
@@ -2296,7 +2355,6 @@ class TestSecurityMonitor(unittest.TestCase):
         path.write_text(json.dumps(data))
 
     def scan(self, arch, report, image):
-        """Today's scan files for one architecture, as scan-image.sh leaves them."""
         platform = dict(security_monitor.ARCHES)[arch]
         self.write(self.scans / f'vuln-{arch}.json', report)
         self.write(self.scans / f'upstream-image-{arch}.json',
@@ -2334,7 +2392,6 @@ class TestSecurityMonitor(unittest.TestCase):
         self.extras()
 
     def extras(self, moved=None, bundle_ok=True):
-        """The tag check and the bundle check, as security-scan.yml leaves them."""
         tags = {}
         for arch in ('amd64', 'aarch64'):
             digest = f'sha256:{self.digests[arch]}'
@@ -2350,8 +2407,6 @@ class TestSecurityMonitor(unittest.TestCase):
                                         released_tree=str(self.release_tree) if released else None, today=today)
 
     def test_new_findings_fixes_and_rebuilds(self):
-        # A new high in an OS package, with a fix in Ubuntu's updates; and the
-        # zlib1g low, which had no fix at release and has one now.
         new = trivy_vuln('CVE-2026-0010', 'libxml2', '2.9.13', 'HIGH', 'sha256:base1', '2.9.13+dfsg-1ubuntu0.5')
         zlib_then = [v for v in TRIVY_REPORT['Results'][0]['Vulnerabilities'] if v['PkgName'] != 'zlib1g']
         zlib_then.append(trivy_vuln('CVE-0000-0004', 'zlib1g', '1:1.2.13', 'LOW', 'sha256:base2'))
@@ -2359,11 +2414,9 @@ class TestSecurityMonitor(unittest.TestCase):
         m = self.compare()
         self.assertTrue(m['complete'], m['errors'])
         self.assertEqual([f['id'] for f in m['images']['amd64']['new']], ['CVE-2026-0010'])
-        # The release's report had no fix for zlib1g either (same fixture); nothing newly fixed.
         self.assertEqual(m['images']['amd64']['newly_fixed'], [])
         rebuild = {(f['id'], f['pkg']): f['arches'] for f in m['rebuild']}
         self.assertEqual(rebuild[('CVE-2026-0010', 'libxml2')], ['amd64', 'aarch64'])
-        # curl, critical and fixable, is the app's own: a rebuild fixes it too.
         self.assertIn(('CVE-0000-0003', 'curl'), rebuild)
         self.assertEqual(m['assess'][0]['id'], 'GO-2026-0001')
 
@@ -2434,15 +2487,12 @@ class TestSecurityMonitor(unittest.TestCase):
         rebuild = next(p for p in plan if p['key'] == 'rebuild')
         self.assertTrue(rebuild['body'].startswith('<!-- security-monitor:rebuild -->'))
         self.assertIn('bump-version patch', rebuild['body'])
-        # The next day, nothing changed: no operations.
         existing = [{'number': 10 + n, 'title': p['title'], 'body': p['body']} for n, p in enumerate(plan)]
         self.assertEqual(security_monitor.plan_issues(m, existing), [])
-        # A changed finding list updates the issue in place.
         changed = [dict(e) for e in existing]
         changed[0]['body'] = changed[0]['body'].replace('CVE', 'CVX')
         ops = security_monitor.plan_issues(m, changed)
         self.assertEqual([(o['op'], o['number']) for o in ops], [('update', 10)])
-        # A duplicate is closed, and a condition that's gone closes its issue.
         dup = existing + [{'number': 99, 'title': 'x', 'body': existing[0]['body']}]
         m['rebuild'] = []
         ops = security_monitor.plan_issues(m, dup)
@@ -2464,8 +2514,7 @@ class TestSecurityMonitor(unittest.TestCase):
         self.assertEqual(sorted(e['body'].splitlines()[0] for e in existing),
                          ['<!-- security-monitor:assess -->', '<!-- security-monitor:rebuild -->',
                           '<!-- security-monitor:wrapper -->'])
-        # The next day aarch64's scan fails and amd64 no longer shows the
-        # finding: aarch64 can't say it's fixed, so it stays, and nothing closes.
+        # aarch64's scan fails, so it can't say the finding is fixed.
         self.prepare()
         data = json.loads((self.scans / 'scan-aarch64.json').read_text())
         data.update(complete=False, findings=[], errors=['vulnerability scan failed: DB download timed out'])
@@ -2479,7 +2528,6 @@ class TestSecurityMonitor(unittest.TestCase):
         body = by_key['rebuild']['body'] if 'rebuild' in by_key else rebuild['body']
         self.assertIn('CVE-2026-0010', body)
         self.assertIn('carried over from an earlier scan', by_key.get('rebuild', {}).get('body', 'carried over from an earlier scan'))
-        # Once both scans complete without it, it goes (curl, still fixable, keeps the issue open).
         self.prepare()
         plan, by_key = self.issues_for(self.compare(), existing)
         self.assertEqual(by_key['rebuild']['op'], 'update')
@@ -2514,8 +2562,7 @@ class TestSecurityMonitor(unittest.TestCase):
         self.assertNotIn(7, [p.get('number') for p in plan])
 
     def test_a_failed_scan_job_closes_nothing(self):
-        # What the issues job writes when the scan job died before comparing:
-        # no record of which parts completed, so nothing may be called fixed.
+        # What the issues job writes when the scan job died.
         m = {'release': 'v0.7.1', 'rebuild': [], 'assess': [], 'errors': ['the scan job failed before it finished']}
         items = {
             'rebuild': {'id': 'CVE-1', 'pkg': 'libc6', 'package': 'libc6', 'severity': 'HIGH', 'installed': '1',
@@ -2533,7 +2580,6 @@ class TestSecurityMonitor(unittest.TestCase):
         self.assertEqual([p['key'] for p in plan if p['op'] == 'create'], ['scan'])
 
     def released(self, tag, vulns):
-        """A new release, with images of its own, whose reports and first scans have vulns."""
         n = int(tag.rsplit('.', 1)[1])
         self.release, self.digests = tag, {'amd64': f'{n}a' * 32, 'aarch64': f'{n}b' * 32}
         self.prepare(release_vulns=vulns)
@@ -2546,20 +2592,17 @@ class TestSecurityMonitor(unittest.TestCase):
         self.write(self.scans / f'scan-{arch}.json', data)
 
     def only_on(self, arch, vuln):
-        """Today's scans with vuln found on arch alone."""
         self.prepare()
         report, image = self.report(arch, list(TRIVY_REPORT['Results'][0]['Vulnerabilities']) + [vuln])
         self.scan(arch, report, image)
 
     def arches_in(self, plan, existing, kind, vid):
-        """The architectures the kind's issue records for vid, after the plan."""
         body = next((p['body'] for p in plan if p['key'] == kind and p['op'] in ('create', 'update')), None)
         if body is None:
             body = next(e['body'] for e in existing if f'security-monitor:{kind}' in e['body'])
         return sorted(next(i['arches'] for i in security_monitor.issue_items(body) if i['id'] == vid))
 
     def apply(self, plan, existing):
-        """The open issues after a plan, as the issues job leaves them."""
         by_number = {e['number']: dict(e) for e in existing}
         for n, p in enumerate(plan):
             if p['op'] == 'create':
@@ -2571,13 +2614,11 @@ class TestSecurityMonitor(unittest.TestCase):
         return list(by_number.values())
 
     def test_architectures_survive_consecutive_partial_failures(self):
-        # Day 1: both scans complete and find it, on both architectures.
         fixable = trivy_vuln('CVE-2026-0010', 'libxml2', '2.9.13', 'HIGH', 'sha256:base1', '2.9.13+dfsg-1ubuntu0.5')
         self.prepare(today_extra=[fixable])
         existing = self.apply(security_monitor.plan_issues(self.compare(), []), [])
         self.assertEqual(self.arches_in([], existing, 'rebuild', 'CVE-2026-0010'), ['aarch64', 'amd64'])
-        # Days 2 and 3: amd64 still finds it, aarch64's scan fails. aarch64
-        # can't have been checked, so it stays on the record both days.
+        # aarch64 can't be checked, so it stays on the record.
         for day in (2, 3):
             self.only_on('amd64', fixable)
             self.scan_fails('aarch64')
@@ -2585,15 +2626,12 @@ class TestSecurityMonitor(unittest.TestCase):
             self.assertFalse([p for p in plan if p['op'] == 'close' and p['key'] == 'rebuild'], plan)
             self.assertEqual(self.arches_in(plan, existing, 'rebuild', 'CVE-2026-0010'), ['aarch64', 'amd64'], day)
             existing = self.apply(plan, existing)
-        # Day 4: aarch64 completes without it, so only amd64 is left.
         self.only_on('amd64', fixable)
         plan = security_monitor.plan_issues(self.compare(), existing)
         self.assertEqual(self.arches_in(plan, existing, 'rebuild', 'CVE-2026-0010'), ['amd64'])
 
     def test_findings_in_our_packages_get_their_own_issue_with_or_without_a_fix(self):
-        # nginx is the app's own (an app layer); no fix exists yet.
         unfixed = trivy_vuln('CVE-2026-0020', 'nginx', '1.22.1-9', 'CRITICAL', 'sha256:app1')
-        # An inherited one, new too: for assessment, not this issue.
         inherited = trivy_vuln('CVE-2026-0021', 'libtiff5', '4.3.0', 'HIGH', 'sha256:base1')
         self.prepare(today_extra=[unfixed, inherited])
         m = self.compare()
@@ -2603,8 +2641,6 @@ class TestSecurityMonitor(unittest.TestCase):
         self.assertEqual(ours[('CVE-2026-0020', 'nginx')]['arches'], ['amd64', 'aarch64'])
         self.assertNotIn(('CVE-2026-0021', 'libtiff5'), ours)
         self.assertIn('CVE-2026-0021', [a['id'] for a in m['assess']])
-        # No fix, so it's not a rebuild. curl's, which the release's own report
-        # already had, is outstanding all the same; having a fix, it's both.
         self.assertNotIn('CVE-2026-0020', [f['id'] for f in m['rebuild']])
         self.assertFalse(ours[('CVE-0000-0003', 'curl')]['new'])
         self.assertTrue(ours[('CVE-2026-0020', 'nginx')]['new'])
@@ -2615,7 +2651,6 @@ class TestSecurityMonitor(unittest.TestCase):
         self.assertIn('| Critical | CVE-2026-0020 | nginx (amd64, aarch64) | 1.22.1-9 | none yet | added by this app | '
                       'v0.7.1 (2026-12-23) |', by_key['wrapper']['body'])
         self.assertNotIn('CVE-2026-0020', by_key['rebuild']['body'])
-        # It stays while aarch64's scan fails, and closes once both complete without it.
         existing = self.apply(plan, [])
         self.prepare(today_extra=[unfixed])
         self.scan_fails('aarch64')
@@ -2627,7 +2662,6 @@ class TestSecurityMonitor(unittest.TestCase):
         self.assertEqual(by_key['wrapper']['op'], 'close')
 
     def gate(self):
-        """The release gate's exit status for each architecture's scan."""
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             return [trivy_report.main(['gate', str(self.scans / f'scan-{arch}.json')]) for arch in ('amd64', 'aarch64')]
 
@@ -2640,8 +2674,7 @@ class TestSecurityMonitor(unittest.TestCase):
         def nginx(severity='HIGH', installed='1.22.1-9'):
             return trivy_vuln('CVE-2026-0020', 'nginx', installed, severity, 'sha256:app1')
 
-        # v0.7.1 ships with it: it's in the release's own report, so it was
-        # never "new since the release". No fix, so it doesn't block either.
+        # In the release's own report, so never new since the release.
         self.released('v0.7.1', OTHERS + [nginx()])
         m = self.compare(today=datetime.date(2026, 12, 23))
         self.assertTrue(m['complete'], m['errors'])
@@ -2651,8 +2684,6 @@ class TestSecurityMonitor(unittest.TestCase):
         first, item = self.wrapper_item(issues, 'CVE-2026-0020')
         self.assertEqual((item['since'], item['since_date'], item['arches']), ('v0.7.1', '2026-12-23', ['amd64', 'aarch64']))
 
-        # v0.7.2 and v0.7.3 still have it, v0.7.3 in a newer nginx: the same
-        # issue, still dated from v0.7.1, with nothing closed or announced.
         for tag, day, installed in (('v0.7.2', 5, '1.22.1-9'), ('v0.7.3', 9, '1.22.1-9ubuntu1')):
             self.released(tag, OTHERS + [nginx(installed=installed)])
             self.assertEqual(self.gate(), [0, 0], tag)
@@ -2664,34 +2695,28 @@ class TestSecurityMonitor(unittest.TestCase):
             self.assertEqual((item['since'], item['since_date'], item['installed']), ('v0.7.1', '2026-12-23', installed))
             self.assertIn(f'latest scan of {tag}', issue['body'])
 
-        # The first scan of v0.7.4 fails on aarch64: nothing is lost with the change of release.
         self.released('v0.7.4', OTHERS + [nginx()])
         self.scan_fails('aarch64')
         issues = self.apply(security_monitor.plan_issues(self.compare(), issues), issues)
         self.assertEqual(sorted(self.wrapper_item(issues, 'CVE-2026-0020')[1]['arches']), ['aarch64', 'amd64'])
 
-        # In v0.7.5 its severity is lowered. It's still there, so it stays.
         self.released('v0.7.5', OTHERS + [nginx('MEDIUM')])
         issues = self.apply(security_monitor.plan_issues(self.compare(), issues), issues)
         issue, item = self.wrapper_item(issues, 'CVE-2026-0020')
         self.assertEqual((item['severity'], item['was'], item['since']), ('MEDIUM', 'HIGH', 'v0.7.1'))
         self.assertIn('| Medium (was High) | CVE-2026-0020 |', issue['body'])
 
-        # v0.7.6 is clean on amd64, but aarch64 couldn't be scanned: not closed yet.
         self.released('v0.7.6', OTHERS)
         self.scan_fails('aarch64')
         issues = self.apply(security_monitor.plan_issues(self.compare(), issues), issues)
         self.assertEqual(self.wrapper_item(issues, 'CVE-2026-0020')[1]['arches'], ['amd64', 'aarch64'])
 
-        # Both complete without it: only now does it close.
         self.released('v0.7.6', OTHERS)
         plan, by_key = self.issues_for(self.compare(), issues)
         self.assertEqual((by_key['wrapper']['op'], by_key['wrapper']['number']), ('close', first['number']))
         self.assertIn('Complete scans of both v0.7.6 images', by_key['wrapper']['comment'])
 
     def test_the_commands_the_workflow_runs(self):
-        # compare and issues as security-scan.yml calls them, files and all,
-        # with a bundle check in the assessments.
         self.released('v0.7.1', OTHERS + [trivy_vuln('CVE-2026-0020', 'nginx', '1.22.1-9', 'HIGH', 'sha256:app1')])
         out = {n: str(self.tmp / n) for n in ('monitor.json', 'monitor.md', 'existing.json', 'plan.json')}
         with redirect_stdout(io.StringIO()):
@@ -2725,7 +2750,6 @@ class TestSecurityMonitor(unittest.TestCase):
             next(f for f in data['findings'] if f['id'] == 'CVE-2026-0022')['origin'] = 'upgrade'
             self.write(self.scans / f'scan-{arch}.json', data)
         issues = self.apply(security_monitor.plan_issues(self.compare(), []), [])
-        # The next release is built on an upstream image that ships that libc6.
         self.released('v0.7.2', OTHERS + [vuln])
         m = self.compare()
         self.assertIn('CVE-2026-0022', [a['id'] for a in m['assess']])
@@ -2749,7 +2773,6 @@ class TestSecurityMonitor(unittest.TestCase):
         plan, by_key = self.issues_for(self.compare(), issues)
         self.assertEqual(by_key['wrapper']['op'], 'update')
         self.assertEqual(by_key['wrapper']['comment'], 'New on this list: CVE-2026-0024 (jq).')
-        # Said once: the next day has nothing to do.
         self.assertEqual(security_monitor.plan_issues(self.compare(), self.apply(plan, issues)), [])
 
     def test_an_issue_with_many_findings_fits_in_a_github_issue(self):
@@ -2791,8 +2814,6 @@ class TestSecurityMonitor(unittest.TestCase):
             self.release_files(**files)
             got = {(a['id'], a['reason']) for a in self.compare()['assess']}
             self.assertIn(('GHSA-aaaa-bbbb-cccc', reason), got, name)
-        # Not reopened: a comment-only change to a control, or another release
-        # of the app that changes nothing the assessment depends on.
         for name, record, files in (
                 ('comment', {'wrapper_controls': controls}, {'proxy': '# reworded\n' + proxy + '\n# more\n'}),
                 ('release', {'release': '0.6.0', 'wrapper_controls': controls}, {'version': '0.7.2'})):
@@ -2852,12 +2873,10 @@ class TestSecurityMonitor(unittest.TestCase):
         plan, by_key = self.issues_for(m)
         self.assertIn('has moved', by_key['tag']['title'])
         self.assertIn('sha256:' + '9' * 64, by_key['tag']['body'])
-        # An unreadable tag is incomplete: an open tag issue stays open.
         existing = self.as_existing(plan)
         self.write(self.scans / 'tags.json', {'amd64': {'tag': 't', 'digest': '', 'error': 'registry error'}})
         plan, _ = self.issues_for(self.compare(), existing)
         self.assertNotIn(('close', 'tag'), [(p['op'], p['key']) for p in plan])
-        # Back where it was: closed.
         self.extras()
         plan, _ = self.issues_for(self.compare(), existing)
         self.assertIn(('close', 'tag'), [(p['op'], p['key']) for p in plan])
@@ -2882,7 +2901,6 @@ class TestSecurityMonitor(unittest.TestCase):
         binary.write_bytes(b'AxiosError baseURL:"./" left-pad-signature')
         self.assertEqual(security_monitor.check_bundle(str(records), str(binary))['results'][0]['problems'],
                          ["'left-pad-signature' is in the bundle"])
-        # Without the frontend in it, an absence proves nothing.
         binary.write_bytes(b'a Go binary with no web assets')
         result = security_monitor.check_bundle(str(records), str(binary))
         self.assertFalse(result['complete'])
@@ -2897,7 +2915,6 @@ class TestSecurityMonitor(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('jq') and shutil.which('bash'), 'needs jq and bash')
 class TestIssuesJob(unittest.TestCase):
-    """security-scan.yml's "Plan and apply" script, run as it is with a stand-in gh."""
 
     def setUp(self):
         import yaml
@@ -2924,7 +2941,7 @@ class TestIssuesJob(unittest.TestCase):
         return [c for c in read['calls'].splitlines() if c.startswith('issue|')], read['bodies']
 
     def test_a_scan_job_that_left_no_report_is_reported_and_closes_nothing(self):
-        # No artifact at all: actions/download-artifact leaves no folder.
+        # actions/download-artifact leaves no folder.
         item = {'id': 'CVE-1', 'pkg': 'nginx', 'package': 'nginx', 'severity': 'HIGH', 'installed': '1', 'fixed': '',
                 'origin': 'app', 'fix_source': '', 'arches': ['amd64'], 'parts': ['amd64']}
         body = f'<!-- security-monitor:wrapper -->\n{security_monitor.items_comment([item])}'
@@ -2956,7 +2973,6 @@ class TestIssuesJob(unittest.TestCase):
 
 
 class TestWorkflowSecurity(unittest.TestCase):
-    """What the workflows may do, so a later edit can't quietly widen it."""
 
     # Which jobs may hold each write permission, as workflow:job.
     WRITERS = {
@@ -2969,7 +2985,7 @@ class TestWorkflowSecurity(unittest.TestCase):
         'issues': {'security-scan.yml:issues'},
         'security-events': {'codeql.yml:analyze'},
     }
-    # The only checkout allowed to keep its credentials: it pushes a branch.
+    # Pushes the update branch.
     PUSHERS = {'upstream.yml:propose'}
     BUILD_ACTIONS = {'actions/checkout', 'docker/setup-qemu-action', 'docker/setup-buildx-action',
                      'docker/login-action', 'docker/build-push-action', 'actions/attest'}
@@ -3002,7 +3018,7 @@ class TestWorkflowSecurity(unittest.TestCase):
         for name, (_, w) in self.workflows.items():
             triggers = w['on'] if isinstance(w['on'], dict) else {w['on']: None}
             if set(triggers) == {'workflow_call'}:
-                continue  # reusable: the caller's job decides
+                continue
             self.assertEqual(w.get('permissions'), {'contents': 'read'}, name)
             self.assertNotIn('pull_request_target', triggers, name)
 
@@ -3055,8 +3071,6 @@ class TestWorkflowSecurity(unittest.TestCase):
                      '--source-ref refs/heads/main', '--source-digest "$GITHUB_SHA"', '--deny-self-hosted-runners'):
             self.assertIn(flag, script)
         self.assertLess(script.index('gh attestation verify'), script.index('imagetools create'))
-        # An image an earlier run already tagged is verified too, against the
-        # commit in its own revision label, from 0.7.1 on.
         existing = script[script.index('if [[ "$current" != missing ]]'):script.index('built="BUILT_')]
         self.assertIn('--source-digest "$rev"', existing)
         self.assertIn('if [[ "$attested" == yes ]]', existing)
@@ -3073,7 +3087,6 @@ class TestWorkflowSecurity(unittest.TestCase):
             repo_tool.expects_attestation('v0.7.1')
 
     def ci_checks(self):
-        """The check names CI reports, as a required status check names them."""
         def names(job):
             name = job.get('name', '')
             if '${{' not in name:
@@ -3118,7 +3131,6 @@ class TestWorkflowSecurity(unittest.TestCase):
         push = next(st for st in steps if st.get('id') == 'push')
         self.assertIs(push['with']['no-cache'], True)
         self.assertIs(push['with']['provenance'], False)
-        # The tests and scans, which install tools and run the image, only read.
         _, image = self.workflows['image.yml']
         self.assertEqual(image['jobs']['image']['permissions'], {'contents': 'read', 'packages': 'read'})
 

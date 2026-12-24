@@ -1,9 +1,4 @@
-# The packages upstream's image installs from its own .deb files rather than
-# from Ubuntu (bitxeno/usbmuxd2's release, in upstream's Dockerfile). The
-# build holds them at upstream's versions; see upgrade-os-packages.sh. Keep
-# this in step with upstream's Dockerfile: the build log says if one listed
-# here is no longer installed, and a package no apt source offers is held
-# even when it isn't listed.
+# Installed by upstream from its own .deb files (bitxeno/usbmuxd2), not Ubuntu's.
 libusb
 libgeneral
 libplist

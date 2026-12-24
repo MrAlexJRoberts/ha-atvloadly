@@ -1,14 +1,6 @@
-"""End-to-end test of the notifications blueprint against a real Home Assistant.
+"""Test the notifications blueprint in a real Home Assistant, in a temporary folder.
 
-Run it with the Python of a virtualenv that has the homeassistant package:
-
-    python tests/blueprint/ha_check.py
-
-It starts Home Assistant in a temporary config folder, onboards a user,
-registers fake Companion App devices whose push URL points at a local capture
-server, imports the blueprint over the websocket API as the UI does, creates
-automations from it through the config API, and then sends webhooks the way
-atvloadly does. Nothing outside the temporary folder is touched.
+Run with the Python of a virtualenv that has the homeassistant package.
 """
 
 import asyncio
@@ -261,8 +253,6 @@ logger:
 async def tests(ha, capture, push_base, capture_port):
     from homeassistant.components.blueprint import importer
 
-    # The import badge links a github.com file URL. Home Assistant fetches its
-    # raw form and suggests a file name under the author's folder.
     check('GitHub URL maps to the raw file',
           importer._get_github_import_url(GITHUB_URL) == GITHUB_URL.replace(
               'https://github.com/', 'https://raw.githubusercontent.com/').replace('/blob/', '/'))
@@ -292,7 +282,6 @@ async def tests(ha, capture, push_base, capture_port):
         got = await capture.wait(len(expect)) if expect else await settle(capture)
         return status, got
 
-    # No Companion App devices yet: "every device" has nobody to send to.
     hook_all = new_webhook_id()
     ok, info = await create('all', hook_all, recipients='all')
     check('automation created from the blueprint (every device)', ok, info)
@@ -307,7 +296,7 @@ async def tests(ha, capture, push_base, capture_port):
 
     device_hook = await ha.register_device('Test Phone A', 'a', 'Apple', push_base + 'a')
     await ha.register_device('Test Phone B', 'b', 'Google', push_base + 'b')
-    # Real devices also register sensors under mobile_app; only notify entities are targets.
+    # Real devices register sensors too, but only notify entities are targets.
     async with ha.session.post(f'{ha.base}/api/webhook/{device_hook}', json={'type': 'register_sensor', 'data': {
             'type': 'sensor', 'unique_id': 'battery_level', 'name': 'Battery Level', 'state': 80,
             'unit_of_measurement': '%', 'device_class': 'battery'}}) as r:
@@ -383,7 +372,6 @@ async def tests(ha, capture, push_base, capture_port):
     await settle(capture)
     check('chosen device that no longer exists: skipped', [p['device'] for p in capture.pushes] == ['a'], capture.pushes)
 
-    # Payloads, all to phone A.
     cases = [
         ('empty object', {}, FALLBACK_TITLE, FALLBACK_MESSAGE),
         ('no message', {'title': 'Only a title'}, 'Only a title', FALLBACK_MESSAGE),
@@ -433,9 +421,8 @@ async def tests(ha, capture, push_base, capture_port):
         check(f'atvloadly v0.9.3 body: {f["name"]}',
               [(p['title'], p['message']) for p in capture.pushes] == [want], (want, capture.pushes))
 
-    # Requests the automation must not act on. Each is followed by a normal
-    # notification: the queue runs in order, so anything the bad request had
-    # started would arrive before it.
+    # Each is followed by a normal notification: the queue runs in order, so anything
+    # the bad request started would arrive first.
     async def refused(name, ok_status, **kw):
         capture.pushes.clear()
         status = await ha.webhook(kw.pop('webhook_id', hook_one), {'title': 'bad', 'message': 'bad'}, **kw)
@@ -477,8 +464,6 @@ async def tests(ha, capture, push_base, capture_port):
     check('queued: eight back-to-back notifications all arrive, in order',
           [p['message'] for p in got] == [f'{i}.' for i in range(8)], [p['message'] for p in got])
 
-    # The manual automation DOCS.md gives for older versions, running next to
-    # the blueprint, as an existing automation would.
     hook_manual = await legacy_automation(ha, 'test_phone_b')
     capture.pushes.clear()
     await ha.webhook(hook_manual, {'title': 'manual', 'message': 'still works'})
@@ -498,7 +483,6 @@ async def tests(ha, capture, push_base, capture_port):
 
 
 def docs_legacy_automation(webhook_id, device):
-    """The manual automation from DOCS.md, filled in."""
     import re
     text = DOCS_FILE.read_text(encoding='utf-8')
     m = re.search(r'<!-- legacy-automation:start -->\n```yaml\n(.*?)```\n<!-- legacy-automation:end -->', text, re.S)

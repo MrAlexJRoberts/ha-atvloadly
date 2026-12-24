@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en-GB" data-theme="dark" data-view="guide" data-device="tv">
+<html lang="en-GB" data-theme="dark" data-device="tv">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -21,18 +21,13 @@ small,.small{font-size:11px;letter-spacing:.135em;font-weight:650;text-transform
 svg.ui{display:inline-block;width:17px;height:17px;vertical-align:text-bottom;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 .toolbar{position:sticky;top:0;z-index:10;background:var(--bg);border-bottom:1px solid var(--line)}
 .bar,article{width:min(var(--max),100% - 2 * var(--gutter));margin-inline:auto}
-.bar{height:var(--bar);display:grid;grid-template-columns:1fr auto 1fr;gap:12px;align-items:center}
+.bar{height:var(--bar);display:grid;grid-template-columns:1fr auto;gap:12px;align-items:center}
 .repo{display:flex;align-items:center;gap:9px;width:max-content;color:var(--fg);font-size:15px;font-weight:640;text-decoration:none;letter-spacing:-.025em}
 .repo .ui:first-child{width:20px;height:20px}
 .repo .ui:last-child{width:14px;color:var(--muted)}
 .tools{display:flex;align-items:center;gap:12px;justify-content:end}
 .quiet{font-size:13px;color:var(--text);padding:7px 9px;border-radius:7px}
-.quiet:hover,.modes button:hover,.devices button:hover{color:var(--fg);background:var(--panel)}
-.modes{display:none;gap:2px;padding:3px;background:var(--panel);border-radius:9px;border:1px solid var(--line)}
-.js .modes{display:flex}
-.modes button{padding:6px 13px;border-radius:6px;font-size:13px;color:var(--muted)}
-.modes button[aria-pressed=true]{background:var(--raised);box-shadow:0 1px 4px #0001;color:var(--fg)}
-.tools .copy-md{border:1px solid var(--line);border-radius:8px;color:var(--fg);padding:8px 12px}
+.quiet:hover,.devices button:hover{color:var(--fg);background:var(--panel)}
 .js:not([data-theme=dark]) .sun,[data-theme=dark] .moon,html:not(.js) .tools,html:not(.js) .copy-field button,html:not(.js) .devices{display:none}
 .hero{position:relative;display:flex;align-items:center;isolation:isolate;overflow:clip;min-height:330px;padding:49px 0 46px;border-bottom:1px solid var(--line)}
 .headline{position:relative;z-index:1;min-width:0}
@@ -118,49 +113,12 @@ details+ p{margin-top:18px}
 .devices button{font-size:15px;color:var(--muted);padding:8px 1px 12px;border-bottom:2px solid transparent}
 .devices button:hover{background:none}
 .devices button[aria-pressed=true]{color:var(--accent);border-color:currentColor}
-.js[data-view=guide] :is(.tv-name,#phone-steps summary),.js[data-view=guide][data-device=tv] #phone-steps,.js[data-view=guide][data-device=phone] #tv-steps{display:none}
-.js[data-view=guide] #phone-steps{padding:0}
+.js .tv-name,.js #phone-steps summary,.js[data-device=tv] #phone-steps,.js[data-device=phone] #tv-steps{display:none}
+.js #phone-steps{padding:0}
 blockquote{border-left:3px solid var(--accent);margin:25px 0 0;padding:16px 20px 17px;background:var(--hint);border-radius:0 8px 8px 0;font-size:.95em}
 .tip-label{display:flex;align-items:center;gap:6px;color:var(--accent);margin-bottom:6px;font-size:14px;font-weight:650}
-table{border-collapse:collapse;margin:14px 0 0;width:100%;font-size:14px}
-th,td{border:1px solid var(--line);text-align:left;padding:9px 12px}
-th{background:var(--panel);color:var(--fg)}
 #project-and-licence~p{font-size:.91em;color:var(--muted)}
 #project-and-licence~p strong{color:inherit}
-[data-view=guide] .gh-only,[data-view=gh] .guide-only{display:none!important}
-[data-view=gh]{--bg:#0d1117;--panel:#151b23;--raised:#212830;--line:#30363d;--text:#f0f6fc;--fg:#f0f6fc;--muted:#9198a1;--accent:#4493f8;--tip:#3fb950}
-[data-view=gh][data-theme=light]{--bg:#fff;--panel:#f6f8fa;--raised:#fff;--fg:#1f2328;--text:#1f2328;--muted:#59636e;--line:#d1d9e0;--accent:#0969da;--tip:#1a7f37}
-[data-view=gh] article{max-width:905px;border:1px solid var(--line);border-radius:7px;margin:26px auto 64px;padding:32px;font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;overflow-wrap:anywhere}
-[data-view=gh] :is(.hero,.layout){display:block;min-height:0;border:none;padding:0;overflow:visible}
-[data-view=gh] .hero{text-align:center}
-[data-view=gh] .mark{position:static;width:88px;margin:0 auto}
-[data-view=gh] :is(h1,h2,h3){margin:24px 0 16px;line-height:1.25;font-weight:600;letter-spacing:0;text-wrap:wrap}
-[data-view=gh] :is(h1,h2){border-bottom:1px solid var(--line);padding-bottom:.3em}
-[data-view=gh] h1{font-size:2em}
-[data-view=gh] h2{font-size:1.5em}
-[data-view=gh] h3{font-size:1.25em}
-[data-view=gh] main{max-width:none}
-[data-view=gh] :is(.dek,details,#project-and-licence~p){font:inherit;letter-spacing:0;color:inherit}
-[data-view=gh] :is(strong,.dek strong,summary strong,#install-in-home-assistant~details strong){font-weight:600;color:inherit}
-[data-view=gh] :is(a,.dek a){text-decoration:underline;font-weight:400}
-[data-view=gh] :is(section,details,details[open]){border:none;margin:0;padding:0}
-[data-view=gh] details{margin-bottom:16px}
-[data-view=gh] :is(details summary,#install-in-home-assistant~details summary){display:list-item;list-style:revert;padding:0;line-height:1.5}
-[data-view=gh] summary::-webkit-details-marker{display:inline}
-[data-view=gh] summary:after{display:none}
-[data-view=gh] details[open] summary{margin-bottom:12px}
-[data-view=gh] ol{list-style:decimal;padding-left:2em;margin:0 0 16px}
-[data-view=gh] li{padding-left:0}
-[data-view=gh] li+li{margin-top:.25em}
-[data-view=gh] li:before{display:none}
-[data-view=gh] ul{padding-left:2em;margin:0}
-[data-view=gh] code{background:color-mix(in srgb,var(--muted) 15%,transparent);padding:.2em .4em}
-[data-view=gh] blockquote{font-size:1em;background:none;border-color:var(--tip);border-radius:0;margin:0 0 16px;padding:8px 16px}
-[data-view=gh] .tip-label{color:var(--tip);font-size:1em}
-[data-view=gh] .badges{display:flex;flex-wrap:wrap;gap:6px}
-[data-view=gh] .badge{display:inline-block;font-size:13px;font-weight:600;color:#fff;background:#027bad;line-height:1.45;padding:7px 11px;text-align:center;text-decoration:none;border-radius:5px}
-[data-view=gh] .badge:hover{background:#046e98}
-.notice{font-size:13px;color:var(--muted);text-align:center;margin:15px auto -10px;max-width:90%}
 #feedback{display:none;position:fixed;bottom:22px;left:50%;transform:translateX(-50%);font-size:14px;background:var(--fg);color:var(--bg);border-radius:8px;padding:9px 16px;z-index:30;box-shadow:0 4px 20px #0002}
 #feedback.on{display:block}
 dialog{max-width:min(620px,94vw);width:100%;border:1px solid var(--line);padding:25px;border-radius:12px;color:var(--text);background:var(--bg)}
@@ -170,11 +128,11 @@ textarea{display:block;width:100%;padding:14px;background:var(--panel);color:var
 dialog form{display:flex;justify-content:end;margin-top:15px}
 dialog .button{padding:8px 14px}
 @media(max-width:1000px){.mark{right:6%;width:133px}.layout{grid-template-columns:183px minmax(0,1fr);gap:36px}.headline{width:74%}h1{font-size:4.95vw}.hero{min-height:304px}}
-@media(max-width:820px){.bar{grid-template-columns:auto 1fr auto;gap:10px}.modes{justify-self:center}.modes button{font-size:12px;padding:6px 8px}.tools{gap:5px}.layout{grid-template-columns:1fr;gap:0;padding:26px 0 60px}aside nav{display:flex;flex-wrap:wrap;gap:6px 19px;position:static;margin-bottom:30px}aside .small,aside .jump:nth-of-type(6),aside .jump:nth-of-type(7){display:none}aside .jump,aside .refs a{padding:0;border:none;line-height:1.8}aside .refs{display:contents}main{width:100%}.mark{width:108px;right:5%}.hero{padding:38px 0}.headline{width:74%}.orbit:after{display:none}h1{font-size:5.35vw}.dek{font-size:16px}.actions{gap:10px}.button{padding:11px 13px;gap:8px}.copy-field .quiet span{display:none}}
-@media(max-width:660px){:root{--gutter:20px;--bar:59px}.tools .copy-md{border:0;padding:8px}.tools .copy-md span,.repo .ui:last-child{display:none}.modes button{padding:6px 9px}.repo{font-size:13px;gap:6px}.repo .ui:first-child{width:17px}.bar{gap:4px}.tools{gap:0}.headline{width:100%}.mark{position:relative;right:0;width:56px;margin-bottom:18px}.orbit{width:200%;opacity:.45}.hero{display:block;padding:28px 0 30px;min-height:0}.orbit{display:none}.headline .small{display:none}h1{font-size:clamp(32px,6.7vw,41px);margin:0 0 12px;line-height:1.09;max-width:100%}h2{font-size:24px}.dek{max-width:490px;font-size:16px}.dek br{display:none}.actions{margin-top:21px;gap:8px}.button{padding:12px 12px;font-size:14px}.layout{padding-top:20px}aside .jump:first-of-type{display:none}aside nav{margin-bottom:25px}.copy-field code{font-size:12px}.copy-field{padding-left:12px}li{padding-left:33px}li:before{width:21px;height:21px;top:2px}section+section{padding-top:26px;margin-top:26px}blockquote{padding:14px}summary{gap:10px}th,td{padding:7px}tr td:first-child{width:36%}[data-view=gh] article{padding:0;border:0;margin:28px auto 46px}[data-view=gh] .mark{margin:auto}[data-view=gh] .dek br{display:initial}[data-view=gh] .jumps{line-height:1.9}}
-@media(max-width:460px){.repo span{display:none}.repo .ui:first-child{width:20px;height:20px}.bar{grid-template-columns:1fr auto 1fr;gap:0}.modes button{font-size:12px}.tools .quiet{padding:7px}.button{font-size:13px}.mark{margin-left:2px}.orbit{display:none}h1{font-size:clamp(31px,7.8vw,36px)}.actions{column-gap:10px}.actions .button{padding-inline:11px}.copy-field .quiet{padding:6px}.notice{font-size:12px}}
-@media(max-width:365px){:root{--gutter:15px}.modes button{padding-inline:6px}.actions .button{font-size:12px;padding:11px 8px}.bar{grid-template-columns:1fr auto auto;gap:4px}h1{font-size:29px}.tools .quiet{padding:5px}}
-@media print{.toolbar,.notice,aside,.copy-field button,.devices,.actions,.orbit{display:none!important}:root{--bg:#fff!important;--text:#222!important;--fg:#111!important;--muted:#444!important;--accent:#934815!important;--panel:#eee!important;--line:#ddd!important;--bar:0}.layout,article{display:block!important;width:100%;margin:0;padding:0}main{max-width:none}body{font-size:11pt}.hero{min-height:0;padding:0 0 22px}.mark{width:62px;position:absolute;right:0}.headline{width:85%}h1{font-size:27pt}h2{font-size:17pt}summary:after{display:none}h2,summary{break-after:avoid}li,details{break-inside:avoid}html.js[data-view] #phone-steps,html.js[data-view] #tv-steps,html.js[data-view] #phone-steps summary,html.js[data-view] .tv-name{display:block}}
+@media(max-width:820px){.bar{gap:10px}.tools{gap:5px}.layout{grid-template-columns:1fr;gap:0;padding:26px 0 60px}aside nav{display:flex;flex-wrap:wrap;gap:6px 19px;position:static;margin-bottom:30px}aside .small,aside .jump:nth-of-type(6),aside .jump:nth-of-type(7){display:none}aside .jump,aside .refs a{padding:0;border:none;line-height:1.8}aside .refs{display:contents}main{width:100%}.mark{width:108px;right:5%}.hero{padding:38px 0}.headline{width:74%}.orbit:after{display:none}h1{font-size:5.35vw}.dek{font-size:16px}.actions{gap:10px}.button{padding:11px 13px;gap:8px}.copy-field .quiet span{display:none}}
+@media(max-width:660px){:root{--gutter:20px;--bar:59px}.repo .ui:last-child{display:none}.repo{font-size:13px;gap:6px}.repo .ui:first-child{width:17px}.bar{gap:4px}.tools{gap:0}.headline{width:100%}.mark{position:relative;right:0;width:56px;margin-bottom:18px}.orbit{width:200%;opacity:.45}.hero{display:block;padding:28px 0 30px;min-height:0}.orbit{display:none}.headline .small{display:none}h1{font-size:clamp(32px,6.7vw,41px);margin:0 0 12px;line-height:1.09;max-width:100%}h2{font-size:24px}.dek{max-width:490px;font-size:16px}.dek br{display:none}.actions{margin-top:21px;gap:8px}.button{padding:12px 12px;font-size:14px}.layout{padding-top:20px}aside .jump:first-of-type{display:none}aside nav{margin-bottom:25px}.copy-field code{font-size:12px}.copy-field{padding-left:12px}li{padding-left:33px}li:before{width:21px;height:21px;top:2px}section+section{padding-top:26px;margin-top:26px}blockquote{padding:14px}summary{gap:10px}}
+@media(max-width:460px){.repo span{display:none}.repo .ui:first-child{width:20px;height:20px}.bar{gap:0}.tools .quiet{padding:7px}.button{font-size:13px}.mark{margin-left:2px}.orbit{display:none}h1{font-size:clamp(31px,7.8vw,36px)}.actions{column-gap:10px}.actions .button{padding-inline:11px}.copy-field .quiet{padding:6px}}
+@media(max-width:365px){:root{--gutter:15px}.actions .button{font-size:12px;padding:11px 8px}.bar{gap:4px}h1{font-size:29px}.tools .quiet{padding:5px}}
+@media print{.toolbar,aside,.copy-field button,.devices,.actions,.orbit{display:none!important}:root{--bg:#fff!important;--text:#222!important;--fg:#111!important;--muted:#444!important;--accent:#934815!important;--panel:#eee!important;--line:#ddd!important;--bar:0}.layout,article{display:block!important;width:100%;margin:0;padding:0}main{max-width:none}body{font-size:11pt}.hero{min-height:0;padding:0 0 22px}.mark{width:62px;position:absolute;right:0}.headline{width:85%}h1{font-size:27pt}h2{font-size:17pt}summary:after{display:none}h2,summary{break-after:avoid}li,details{break-inside:avoid}html.js[data-device] #phone-steps,html.js[data-device] #tv-steps,html.js[data-device] #phone-steps summary,html.js[data-device] .tv-name{display:block}}
 </style>
 </head>
 <body>
@@ -194,39 +152,32 @@ dialog .button{padding:8px 14px}
 <div class="toolbar">
 <div class="bar">
 <a class="repo" href="https://github.com/MrAlexJRoberts/ha-atvloadly" target="_blank" rel="noopener noreferrer" aria-label="View ha-atvloadly on GitHub" title="View ha-atvloadly on GitHub"><svg class="ui" aria-hidden="true"><use href="#i-book"></use></svg><span>ha-atvloadly</span><svg class="ui" aria-hidden="true"><use href="#i-out"></use></svg></a>
-<div class="modes" role="group" aria-label="Reading view"><button data-mode="guide" aria-pressed="true">Guide</button><button data-mode="gh" aria-pressed="false">GitHub preview</button></div>
 <div class="tools">
 <button type="button" class="quiet" id="theme" aria-label="Switch to light theme" title="Switch to light theme"><svg class="ui sun" aria-hidden="true"><use href="#i-sun"></use></svg><svg class="ui moon" aria-hidden="true"><use href="#i-moon"></use></svg></button>
-<button type="button" class="copy-md quiet" data-copy="md" aria-label="Copy Markdown" title="Copy Markdown"><svg class="ui" aria-hidden="true"><use href="#i-copy"></use></svg><span>Copy Markdown</span></button>
 </div>
 </div>
 </div>
-<p class="notice gh-only">Local preview · Home Assistant badges appear as text buttons here.</p>
 <article><header class="hero">
 <div class="mark"><img src="data:image/png;base64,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" width="164" height="164" alt="">
-<span class="orbit guide-only" aria-hidden="true"><i></i><i></i><i></i></span></div><div class="headline"><p class="small guide-only">Home Assistant OS</p><h1 id="apple-tv-app-manager">Apple TV App Manager</h1>
+<span class="orbit" aria-hidden="true"><i></i><i></i><i></i></span></div><div class="headline"><p class="small">Home Assistant OS</p><h1 id="apple-tv-app-manager">Apple TV App Manager</h1>
 <p class="dek"><strong>Sideload apps on Apple TV and iPhone from Home Assistant.</strong><br>
 <a href="https://github.com/bitxeno/atvloadly" target="_blank" rel="noopener noreferrer">atvloadly</a> can refresh your apps automatically before their signatures expire.</p>
-<p class="gh-only"><strong><a href="https://mralexjroberts.github.io/ha-atvloadly/" target="_blank" rel="noopener noreferrer">Open the interactive setup guide →</a></strong></p><p class="gh-only jumps"><a href="#install-in-home-assistant">Install</a>  ·  <a href="#pair-a-device">Pair a device</a>  ·  <a href="#configure-notifications">Configure notifications</a>  ·  <a href="#troubleshooting">Troubleshooting</a>  ·  <a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/atvloadly/DOCS.md" target="_blank" rel="noopener noreferrer">Documentation</a>  ·  <a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/atvloadly/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a></p>
-<div class="guide-only actions"><a href="https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https://github.com/MrAlexJRoberts/ha-atvloadly" target="_blank" rel="noopener noreferrer" class="button">Add app repository<svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-out"></use></svg></a><a href="https://my.home-assistant.io/redirect/supervisor_app/?app=d37c76ea_atvloadly&amp;repository_url=https://github.com/MrAlexJRoberts/ha-atvloadly" target="_blank" rel="noopener noreferrer" class="button">Show app<svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-out"></use></svg></a></div></div></header>
-<div class="layout"><aside class="guide-only"><nav aria-label="Contents"><p class="small">On this page</p><a class="jump" href="#install-in-home-assistant" aria-current="location">Install in Home Assistant</a><a class="jump" href="#pair-a-device">Pair a device</a><a class="jump" href="#install-your-first-app">Install your first app</a><a class="jump" href="#configure-notifications">Configure notifications</a><a class="jump" href="#troubleshooting">Troubleshooting</a><a class="jump" href="#access-and-security">Access and security</a><a class="jump" href="#project-and-licence">Project and licence</a><div class="refs"><a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/atvloadly/DOCS.md" target="_blank" rel="noopener noreferrer" class="">Documentation<svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-out"></use></svg></a><a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/atvloadly/CHANGELOG.md" target="_blank" rel="noopener noreferrer" class="">Changelog<svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-out"></use></svg></a></div></nav></aside><main id="steps"><section aria-labelledby="install-in-home-assistant"><h2 id="install-in-home-assistant">Install in Home Assistant</h2>
+<div class="actions"><a href="https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https://github.com/MrAlexJRoberts/ha-atvloadly" target="_blank" rel="noopener noreferrer" class="button">Add app repository<svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-out"></use></svg></a><a href="https://my.home-assistant.io/redirect/supervisor_app/?app=d37c76ea_atvloadly&amp;repository_url=https://github.com/MrAlexJRoberts/ha-atvloadly" target="_blank" rel="noopener noreferrer" class="button">Show app<svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-out"></use></svg></a></div></div></header>
+<div class="layout"><aside><nav aria-label="Contents"><p class="small">On this page</p><a class="jump" href="#install-in-home-assistant" aria-current="location">Install in Home Assistant</a><a class="jump" href="#pair-a-device">Pair a device</a><a class="jump" href="#install-your-first-app">Install your first app</a><a class="jump" href="#configure-notifications">Configure notifications</a><a class="jump" href="#troubleshooting">Troubleshooting</a><a class="jump" href="#access-and-security">Access and security</a><a class="jump" href="#project-and-licence">Project and licence</a><div class="refs"><a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/atvloadly/DOCS.md" target="_blank" rel="noopener noreferrer" class="">Documentation<svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-out"></use></svg></a><a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/atvloadly/CHANGELOG.md" target="_blank" rel="noopener noreferrer" class="">Changelog<svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-out"></use></svg></a></div></nav></aside><main id="steps"><section aria-labelledby="install-in-home-assistant"><h2 id="install-in-home-assistant">Install in Home Assistant</h2>
 <p>Prebuilt for <strong>Home Assistant OS</strong> on <code>amd64</code> and <code>aarch64</code>.</p>
 <ol>
 <li>Select <strong>Add app repository</strong> and confirm <strong>Add</strong>. You only need to do this once.</li>
 <li>Select <strong>Show app</strong> to open Apple TV App Manager, then <strong>Install → Start → Open Web UI</strong>.</li>
 </ol>
 
-<p class="gh-only badges"><a href="https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https://github.com/MrAlexJRoberts/ha-atvloadly" target="_blank" rel="noopener noreferrer" class="badge">Add app repository to Home Assistant</a>
-<a href="https://my.home-assistant.io/redirect/supervisor_app/?app=d37c76ea_atvloadly&amp;repository_url=https://github.com/MrAlexJRoberts/ha-atvloadly" target="_blank" rel="noopener noreferrer" class="badge">Show app on Home Assistant</a></p>
-<p class="gh-only">Or add <code>https://github.com/MrAlexJRoberts/ha-atvloadly</code> as a repository from the app store's menu (<strong>Repositories</strong>). Home Assistant gives the app the slug <code>d37c76ea_atvloadly</code>.</p>
 
-<div class="copy-field guide-only"><code id="repo-address">https://github.com/MrAlexJRoberts/ha-atvloadly</code><button type="button" class="quiet" data-copy="repo" aria-label="Copy repository URL" title="Copy repository URL"><svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-copy"></use></svg><span>Copy</span></button></div><details>
+<div class="copy-field"><code id="repo-address">https://github.com/MrAlexJRoberts/ha-atvloadly</code><button type="button" class="quiet" data-copy="repo" aria-label="Copy repository URL" title="Copy repository URL"><svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-copy"></use></svg><span>Copy</span></button></div><details>
 <summary><strong>Where do I add the repository manually?</strong></summary>
 <p>On Home Assistant OS, go to <strong>Settings → Apps → Install app</strong>. Open the <strong>⋮</strong> menu, select <strong>Repositories</strong> and paste the URL above. Select <strong>Add</strong>, then search for <strong>Apple TV App Manager</strong>.</p>
 <p><a href="https://www.home-assistant.io/docs/apps-and-integrations/#apps" target="_blank" rel="noopener noreferrer">Home Assistant Container</a> has no app store. See <a href="https://github.com/bitxeno/atvloadly#installation" target="_blank" rel="noopener noreferrer">atvloadly's Docker instructions</a> for a standalone installation.</p>
-<p class="guide-only">App slug <code>d37c76ea_atvloadly</code></p></details>
+<p>App slug <code>d37c76ea_atvloadly</code></p></details>
 </section><section aria-labelledby="pair-a-device"><h2 id="pair-a-device">Pair a device</h2>
-<div class="devices guide-only" aria-label="Pairing instructions" role="group"><button type="button" data-device="tv" aria-pressed="true" aria-controls="tv-steps"><svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-tv"></use></svg> Apple TV</button><button type="button" data-device="phone" aria-pressed="false" aria-controls="phone-steps"><svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-phone"></use></svg> iPhone</button></div><h3 id="apple-tv" class="tv-name">Apple TV</h3>
+<div class="devices" aria-label="Pairing instructions" role="group"><button type="button" data-device="tv" aria-pressed="true" aria-controls="tv-steps"><svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-tv"></use></svg> Apple TV</button><button type="button" data-device="phone" aria-pressed="false" aria-controls="phone-steps"><svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-phone"></use></svg> iPhone</button></div><h3 id="apple-tv" class="tv-name">Apple TV</h3>
 <ol id="tv-steps">
 <li>On your Apple TV, open <strong>Settings → Remotes and Devices → Remote App and Devices</strong>. Leave that screen open.</li>
 <li>In the web interface, open <strong>Add New Device → Apple TV</strong>. Refresh the list, select your Apple TV and choose <strong>Start Pairing</strong>.</li>
@@ -257,12 +208,11 @@ Home Assistant stops the manager during backups. In <strong>Settings → Auto Re
 <ol>
 <li>
 <p>Import the blueprint, then create an automation from it.</p>
-<p class="gh-only badges"><a href="https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FMrAlexJRoberts%2Fha-atvloadly%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fapple-tv-app-manager-notifications.yaml" target="_blank" rel="noopener noreferrer" class="badge">Import the notifications blueprint to Home Assistant</a></p>
-<div class="guide-only actions"><a href="https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FMrAlexJRoberts%2Fha-atvloadly%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fapple-tv-app-manager-notifications.yaml" target="_blank" rel="noopener noreferrer" class="button">Import blueprint<svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-out"></use></svg></a></div>
+<div class="actions"><a href="https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FMrAlexJRoberts%2Fha-atvloadly%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fapple-tv-app-manager-notifications.yaml" target="_blank" rel="noopener noreferrer" class="button">Import blueprint<svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-out"></use></svg></a></div>
 </li>
 <li>
-<p>Enter a webhook ID. Make it long and random: <span class="gh-only">the <a href="https://mralexjroberts.github.io/ha-atvloadly/#configure-notifications" target="_blank" rel="noopener noreferrer">setup guide</a> can generate one in your browser</span><span class="guide-only">this page made one below, in your browser</span>. Choose the devices to notify, or <strong>Every Companion App device</strong>, and save the automation.</p>
-<div class="guide-only webhook-tool">
+<p>Enter a webhook ID. Make it long and random: this page made one below, in your browser. Choose the devices to notify, or <strong>Every Companion App device</strong>, and save the automation.</p>
+<div class="webhook-tool">
 <p class="field-label" id="webhook-id-label">Webhook ID</p>
 <div class="copy-field"><code id="webhook-id" aria-labelledby="webhook-id-label">Turn on JavaScript to make one here, or use a password generator.</code><span class="field-actions"><button type="button" class="quiet" id="new-webhook-id" aria-label="Make a new webhook ID" title="Make a new webhook ID"><svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-refresh"></use></svg><span>New</span></button><button type="button" class="quiet" data-copy="webhook-id" aria-label="Copy webhook ID" title="Copy webhook ID"><svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-copy"></use></svg><span>Copy</span></button></span></div>
 <p class="field-note">32 random bytes from your browser's Web Crypto. It isn't sent anywhere or saved, so reloading the page makes a new one.</p>
@@ -278,7 +228,7 @@ Home Assistant stops the manager during backups. In <strong>Settings → Auto Re
 <li><strong>HTTP Headers</strong>: leave empty</li>
 <li><strong>Request Body</strong>: <code>{"title":"{{title}}","message":"{{message}}"}</code></li>
 </ul>
-<div class="guide-only webhook-tool">
+<div class="webhook-tool">
 <p class="field-label" id="webhook-url-label">URL</p>
 <div class="copy-field"><code id="webhook-url" aria-labelledby="webhook-url-label">http://127.0.0.1:8123/api/webhook/&lt;webhook ID&gt;</code><button type="button" class="quiet" data-copy="webhook-url" aria-label="Copy webhook URL" title="Copy webhook URL"><svg class="ui" aria-hidden="true" viewbox="0 0 24 24"><use href="#i-copy"></use></svg><span>Copy</span></button></div>
 <p class="field-label" id="webhook-body-label">Request Body</p>
@@ -313,48 +263,7 @@ Home Assistant stops the manager during backups. In <strong>Settings → Auto Re
 <p>The web interface uses your Home Assistant login through Ingress, and that's the only way in: atvloadly listens on a private socket inside the app, not on a network port. If you turn on MCP access, <code>/mcp</code> is also served on the host's loopback, protected by a token. <a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/atvloadly/DOCS.md#security-limits" target="_blank" rel="noopener noreferrer">Review the security limits</a>.</p>
 <p>To report a vulnerability privately, see the <a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">security policy</a>.</p>
 </section><section aria-labelledby="project-and-licence"><h2 id="project-and-licence">Project and licence</h2>
-<details>
-<summary><strong>Repository guide for contributors</strong></summary>
-<p>Read the <a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/MAINTAINING.md" target="_blank" rel="noopener noreferrer">maintenance guide</a> for local test commands and the release process.</p>
-<table>
-<thead>
-<tr>
-<th>Directory</th>
-<th>What's inside</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td><a href="https://github.com/MrAlexJRoberts/ha-atvloadly/tree/main/atvloadly/" target="_blank" rel="noopener noreferrer"><code>atvloadly/</code></a></td>
-<td>Home Assistant configuration, Nginx Ingress gateway, private Avahi discovery and watchdog</td>
-</tr>
-<tr>
-<td><a href="https://github.com/MrAlexJRoberts/ha-atvloadly/tree/main/tests/unit/" target="_blank" rel="noopener noreferrer"><code>tests/unit/</code></a></td>
-<td>Offline tests for configuration, startup scripts and the Ingress proxy</td>
-</tr>
-<tr>
-<td><a href="https://github.com/MrAlexJRoberts/ha-atvloadly/tree/main/tests/integration/" target="_blank" rel="noopener noreferrer"><code>tests/integration/</code></a></td>
-<td>Tests that load the web UI through Ingress with a simulated Supervisor</td>
-</tr>
-<tr>
-<td><a href="https://github.com/MrAlexJRoberts/ha-atvloadly/tree/main/blueprints/" target="_blank" rel="noopener noreferrer"><code>blueprints/</code></a></td>
-<td>The notifications blueprint for Home Assistant</td>
-</tr>
-<tr>
-<td><a href="https://github.com/MrAlexJRoberts/ha-atvloadly/tree/main/tests/blueprint/" target="_blank" rel="noopener noreferrer"><code>tests/blueprint/</code></a></td>
-<td>Tests of the blueprint in a real Home Assistant, and of the setup guide's notification tools</td>
-</tr>
-<tr>
-<td><a href="https://github.com/MrAlexJRoberts/ha-atvloadly/tree/main/scripts/" target="_blank" rel="noopener noreferrer"><code>scripts/</code></a></td>
-<td>Versioning, upstream image pinning, packaging, data migration, scan reports and the daily security check</td>
-</tr>
-<tr>
-<td><a href="https://github.com/MrAlexJRoberts/ha-atvloadly/tree/main/.github/workflows/" target="_blank" rel="noopener noreferrer"><code>.github/workflows/</code></a></td>
-<td>CI, security lint, vulnerability scans, attested image publishing, and daily upstream and security checks</td>
-</tr>
-</tbody>
-</table>
-</details>
+<p>For local test commands and the release process, see the <a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/MAINTAINING.md" target="_blank" rel="noopener noreferrer">maintenance guide</a>.</p>
 <p>This unofficial Home Assistant app has no affiliation with Apple or the author of <a href="https://github.com/bitxeno/atvloadly" target="_blank" rel="noopener noreferrer">atvloadly</a>.</p>
 <p>atvloadly is licensed under the <a href="https://github.com/bitxeno/atvloadly/blob/master/LICENSE" target="_blank" rel="noopener noreferrer">GNU AGPL-3.0</a>. Each build adds the <a href="https://github.com/MrAlexJRoberts/ha-atvloadly/tree/main/atvloadly/" target="_blank" rel="noopener noreferrer">Home Assistant wrapper</a> to a <a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/atvloadly/Dockerfile" target="_blank" rel="noopener noreferrer">pinned upstream image</a> and leaves the atvloadly binary unchanged.</p>
 <p>This repository's own code is licensed under the <a href="https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">GNU AGPL-3.0</a>, version 3 or any later version.</p>
@@ -366,174 +275,16 @@ Home Assistant stops the manager during backups. In <strong>Settings → Auto Re
 <textarea readonly rows="10" aria-label="Selected text"></textarea>
 <form method="dialog"><button class="button">Done</button></form>
 </dialog>
-<textarea id="markdown" hidden readonly aria-hidden="true" style="display:none">&lt;div align="center"&gt;
-
-&lt;img src="atvloadly/icon.png" width="88" height="88" alt=""&gt;
-
-# Apple TV App Manager
-
-**Sideload apps on Apple TV and iPhone from Home Assistant.**&lt;br&gt;
-[atvloadly](https://github.com/bitxeno/atvloadly) can refresh your apps automatically before their signatures expire.
-
-**[Open the interactive setup guide →](https://mralexjroberts.github.io/ha-atvloadly/)**
-
-[Install](#install-in-home-assistant) &amp;nbsp;·&amp;nbsp; [Pair a device](#pair-a-device) &amp;nbsp;·&amp;nbsp; [Configure notifications](#configure-notifications) &amp;nbsp;·&amp;nbsp; [Troubleshooting](#troubleshooting) &amp;nbsp;·&amp;nbsp; [Documentation](atvloadly/DOCS.md) &amp;nbsp;·&amp;nbsp; [Changelog](atvloadly/CHANGELOG.md)
-
-&lt;/div&gt;
-
-## Install in Home Assistant
-
-Prebuilt for **Home Assistant OS** on `amd64` and `aarch64`.
-
-1. Select **Add app repository** and confirm **Add**. You only need to do this once.
-2. Select **Show app** to open Apple TV App Manager, then **Install → Start → Open Web UI**.
-
-&lt;!-- repo-links:start --&gt;
-[![Add repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https://github.com/MrAlexJRoberts/ha-atvloadly)
-[![Open the app in Home Assistant](https://my.home-assistant.io/badges/supervisor_app.svg)](https://my.home-assistant.io/redirect/supervisor_app/?app=d37c76ea_atvloadly&amp;repository_url=https://github.com/MrAlexJRoberts/ha-atvloadly)
-
-Or add `https://github.com/MrAlexJRoberts/ha-atvloadly` as a repository from the app store's menu (**Repositories**). Home Assistant gives the app the slug `d37c76ea_atvloadly`.
-&lt;!-- repo-links:end --&gt;
-
-&lt;details&gt;
-&lt;summary&gt;&lt;strong&gt;Where do I add the repository manually?&lt;/strong&gt;&lt;/summary&gt;
-
-On Home Assistant OS, go to **Settings → Apps → Install app**. Open the **⋮** menu, select **Repositories** and paste the URL above. Select **Add**, then search for **Apple TV App Manager**.
-
-[Home Assistant Container](https://www.home-assistant.io/docs/apps-and-integrations/#apps) has no app store. See [atvloadly's Docker instructions](https://github.com/bitxeno/atvloadly#installation) for a standalone installation.
-
-&lt;/details&gt;
-
-## Pair a device
-
-### Apple TV
-
-1. On your Apple TV, open **Settings → Remotes and Devices → Remote App and Devices**. Leave that screen open.
-2. In the web interface, open **Add New Device → Apple TV**. Refresh the list, select your Apple TV and choose **Start Pairing**.
-3. Enter the PIN shown on the TV. Your Apple TV should now appear under **Paired Devices**.
-
-&lt;details&gt;
-&lt;summary&gt;&lt;strong&gt;Using an iPhone?&lt;/strong&gt;&lt;/summary&gt;
-
-1. On an iPhone running iOS 17.4 or later, enable **Developer Mode**. Keep the phone unlocked and connected to Wi-Fi.
-2. On a computer, use [idevice_pair](https://github.com/jkcoxson/idevice_pair) to enable wireless debugging and export a pairing file in **RPPairing** mode. Keep this file private.
-3. In **Add New Device → iPhone**, select the phone, upload the pairing file and choose **Start Connecting**.
-
-For automatic refresh, enable **iPhone Auto Refresh** in **Settings → Auto Refresh App**. The phone needs to be unlocked and on Wi-Fi when it refreshes.
-
-&lt;/details&gt;
-
-## Install your first app
-
-1. In the web interface, open **Accounts**. Sign in with a dedicated Apple Account and complete two-factor authentication.
-2. Select your paired device and choose an `.ipa` file built for **tvOS** (Apple TV) or **iOS** (iPhone).
-3. Select your signing account and choose **Install**. Check **Installed Apps** for the app name and expiry date.
-
-Apps signed with a [free Apple Account](https://developer.apple.com/help/account/basics/about-your-developer-account/) expire after **7 days** unless refreshed. The limits are **3 sideloaded apps per device** and **10 App IDs per account**. Each app extension uses its own ID.
-
-&gt; [!TIP]
-&gt; **Apple TV refresh schedule**&lt;br&gt;
-&gt; Home Assistant stops the manager during backups. In **Settings → Auto Refresh App**, enable automatic refresh and choose a window that ends before your backup starts.
-
-## Configure notifications
-
-Optional. atvloadly can tell you when an app fails to refresh or has an update. This sends those notifications to your phone or tablet through the [Home Assistant Companion App](https://companion.home-assistant.io/). You need Home Assistant 2026.5 or later and the Companion App signed in on each device.
-
-1. Import the blueprint, then create an automation from it.
-
-   &lt;!-- blueprint-link:start --&gt;
-   [![Import the notifications blueprint to Home Assistant](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FMrAlexJRoberts%2Fha-atvloadly%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fapple-tv-app-manager-notifications.yaml)
-   &lt;!-- blueprint-link:end --&gt;
-
-2. Enter a webhook ID. Make it long and random: the [setup guide](https://mralexjroberts.github.io/ha-atvloadly/#configure-notifications) can generate one in your browser. Choose the devices to notify, or **Every Companion App device**, and save the automation.
-3. In the web interface, open **Settings**. Under **Notifications**, turn on **Enable** and set:
-   - **Notification Type**: Webhook
-   - **URL**: `http://127.0.0.1:8123/api/webhook/` followed by your webhook ID
-   - **HTTP Method**: POST
-   - **Content-Type**: `application/json`
-   - **HTTP Headers**: leave empty
-   - **Request Body**: `{"title":"{{title}}","message":"{{message}}"}`
-4. Select **Save**, then **Send Test Notification**. Each chosen device should show "atvloadly" with the text "test message".
-
-Importing the blueprint doesn't set up atvloadly for you, so step 3 is always needed. Keep the webhook ID private: anyone on your network who knows it can send notifications to your devices. To change who gets notified, edit the automation. atvloadly's settings stay the same. Using Home Assistant before 2026.5, or want more detail? See [Notifications](atvloadly/DOCS.md#notifications) in the documentation.
-
-## Troubleshooting
-
-&lt;details&gt;
-&lt;summary&gt;&lt;strong&gt;My Apple TV doesn't appear in the device list&lt;/strong&gt;&lt;/summary&gt;
-
-Keep the pairing screen open and check that Home Assistant and the Apple TV are on the same local network. Refresh the list.
-
-If your host has multiple network interfaces, look for `network_interface auto` in the app log. Discovery follows the IPv4 default route. If that picks the wrong network, set [`network_interface`](atvloadly/DOCS.md#options) to the interface on the Apple TV's network.
-
-&lt;/details&gt;
-
-&lt;details&gt;
-&lt;summary&gt;&lt;strong&gt;Why hasn't an app refreshed?&lt;/strong&gt;&lt;/summary&gt;
-
-Check that **Auto Refresh App** is enabled and the device is reachable. For an iPhone, check **iPhone Auto Refresh** and unlock the phone on Wi-Fi.
-
-Apps signed with an [external certificate](https://github.com/bitxeno/atvloadly#external-certificate-p12-signing) don't refresh automatically. Install the app again with a renewed provisioning profile or certificate.
-
-&lt;/details&gt;
-
-&lt;details&gt;
-&lt;summary&gt;&lt;strong&gt;The test notification doesn't arrive&lt;/strong&gt;&lt;/summary&gt;
-
-Open the automation's **Traces**. If there's no new trace, the request didn't reach it: check the URL in atvloadly ends with exactly the webhook ID in the automation, with **Content-Type** `application/json` and **HTTP Method** POST, and that you selected **Save** in both places. If there is a trace, check the devices it lists. Only devices with the Companion App signed in to this Home Assistant can be chosen. More checks are in [Notifications](atvloadly/DOCS.md#troubleshooting-notifications).
-
-&lt;/details&gt;
-
-&lt;details&gt;
-&lt;summary&gt;&lt;strong&gt;How do I restore a previous version?&lt;/strong&gt;&lt;/summary&gt;
-
-Before updating, make a partial backup of **Apple TV App Manager** in **Settings → System → Backups**. [Restore that backup](atvloadly/DOCS.md#updating-and-rolling-back) to recover the previous version and its [data](atvloadly/DOCS.md#backups), including pairing records and uploaded IPAs.
-
-&lt;/details&gt;
-
-## Access and security
-
-The web interface uses your Home Assistant login through Ingress, and that's the only way in: atvloadly listens on a private socket inside the app, not on a network port. If you turn on MCP access, `/mcp` is also served on the host's loopback, protected by a token. [Review the security limits](atvloadly/DOCS.md#security-limits).
-
-To report a vulnerability privately, see the [security policy](SECURITY.md).
-
-## Project and licence
-
-&lt;details&gt;
-&lt;summary&gt;&lt;strong&gt;Repository guide for contributors&lt;/strong&gt;&lt;/summary&gt;
-
-Read the [maintenance guide](MAINTAINING.md) for local test commands and the release process.
-
-| Directory | What's inside |
-| --- | --- |
-| [`atvloadly/`](atvloadly/) | Home Assistant configuration, Nginx Ingress gateway, private Avahi discovery and watchdog |
-| [`tests/unit/`](tests/unit/) | Offline tests for configuration, startup scripts and the Ingress proxy |
-| [`tests/integration/`](tests/integration/) | Tests that load the web UI through Ingress with a simulated Supervisor |
-| [`blueprints/`](blueprints/) | The notifications blueprint for Home Assistant |
-| [`tests/blueprint/`](tests/blueprint/) | Tests of the blueprint in a real Home Assistant, and of the setup guide's notification tools |
-| [`scripts/`](scripts/) | Versioning, upstream image pinning, packaging, data migration, scan reports and the daily security check |
-| [`.github/workflows/`](.github/workflows/) | CI, security lint, vulnerability scans, attested image publishing, and daily upstream and security checks |
-
-&lt;/details&gt;
-
-This unofficial Home Assistant app has no affiliation with Apple or the author of [atvloadly](https://github.com/bitxeno/atvloadly).
-
-atvloadly is licensed under the [GNU AGPL-3.0](https://github.com/bitxeno/atvloadly/blob/master/LICENSE). Each build adds the [Home Assistant wrapper](atvloadly/) to a [pinned upstream image](atvloadly/Dockerfile) and leaves the atvloadly binary unchanged.
-
-This repository's own code is licensed under the [GNU AGPL-3.0](LICENSE), version 3 or any later version.
-</textarea>
 <script>
 'use strict';
 const root=document.documentElement;
 const select=selector=>document.querySelector(selector);
 const all=selector=>Array.from(document.querySelectorAll(selector));
-const modes=all('[data-mode]');
 const phones=all('button[data-device]');
 const jumps=all('.jump');
 const disclosures=all('details');
 const phone=select('#phone-steps');
 const theme=select('#theme');
-let savedOpen=false;
 let feedbackTimeout;
 const media=window.matchMedia('(prefers-color-scheme: light)');
 function pickTheme(value){
@@ -557,20 +308,7 @@ function device(id){
   paintNav();
 }
 for(const b of phones)b.onclick=()=>device(b.dataset.device);
-for(const button of modes)button.onclick=()=>{
-  const next=button.dataset.mode;
-  if(next===root.dataset.view)return;
-  if(next==='gh')phone.open=savedOpen||root.dataset.device==='phone';
-  else{savedOpen=phone.open;phone.open=root.dataset.device==='phone'}
-  root.dataset.view=next;
-  for(const b of modes)b.setAttribute('aria-pressed',String(b===button));
-  if(location.hash){try{history.replaceState(null,'',location.href.split('#')[0]);}catch(e){}}
-  window.scrollTo({top:0,behavior:'instant'});
-  paintNav();
-};
-// What each copy button copies, its confirmation and the fallback dialog's title.
 const copies={
-  md:{from:()=>select('#markdown').value,done:'Markdown copied',title:'Copy Markdown'},
   repo:{from:()=>select('#repo-address').textContent,done:'Repository URL copied',title:'Copy repository URL'},
   'webhook-id':{from:()=>webhookId,done:'Webhook ID copied',title:'Copy webhook ID'},
   'webhook-url':{from:()=>webhookId&&webhookBase+webhookId,done:'Webhook URL copied',title:'Copy webhook URL'},
@@ -608,13 +346,12 @@ async function copyText(which){
     const dlg=select('dialog'), area=select('dialog textarea');
     select('#copy-heading').textContent=copy.title;
     area.value=value;
-    area.rows=which==='md'?12:3;
+    area.rows=3;
     dlg.showModal();
     area.focus();area.select();
   }
 }
-// The webhook ID is made here, from the browser's Web Crypto, and only kept
-// in this page: it is never sent anywhere, stored or put in the address.
+// Only kept in this page: never sent, stored or put in the address.
 const webhookBase='http://127.0.0.1:8123/api/webhook/';
 let webhookId='';
 function newWebhookId(){
