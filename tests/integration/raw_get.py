@@ -1,16 +1,7 @@
 #!/usr/bin/env python3
-"""Send one GET with the request path exactly as given, and print the status.
+"""Send one GET with the path exactly as given, and print the status or "error: ...".
 
 Usage: raw_get.py <unix socket path | host:port> <request path>
-
-Runs where the target is reachable, for example:
-
-  docker exec -i <app> python3 -I - /run/atvloadly-backend/atvloadly.sock /mcp < raw_get.py
-
-The path is sent byte for byte (no normalisation, no encoding), so proxy and
-backend path handling can be compared. Prints the HTTP status code, or
-"error: <reason>" when there is no HTTP answer (for example, connection
-refused, or no such socket). Only the Python standard library is used.
 """
 import socket
 import sys

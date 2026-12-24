@@ -1,19 +1,9 @@
 #!/usr/bin/env python3
-"""Probe atvloadly's MCP endpoint with an initialize request.
+"""Send an MCP initialize request to 127.0.0.1:5533 (or MCP_URL).
 
-Runs in the app's network namespace: inside the app container, or in a
-container sharing its network, as a host-network process would on HAOS.
+docker exec -i -e TOKEN=<token or empty> <app> python3 -I - < mcp_check.py
 
-  docker exec -i -e TOKEN=<token or empty> <app> python3 -I - < mcp_check.py
-
-The MCP listener is the app's Nginx on 127.0.0.1:<service_port> (5533 in the
-integration test; MCP_URL overrides the URL); with MCP off nothing listens
-there and this prints "request failed: ...".
-
-Prints "initialized" when the server answers 200 with a JSON-RPC initialize
-result from atvloadly's MCP server, the HTTP status for an HTTP error, or a
-short reason when a 200 response is not a valid initialize result. Only the
-Python standard library is used.
+Prints "initialized", the HTTP status, or why the answer wasn't valid.
 """
 import json
 import os
@@ -31,7 +21,6 @@ REQUEST = {
 
 
 def messages(ctype, raw):
-    """JSON-RPC messages from an application/json or text/event-stream body."""
     mime = ctype.split(';', 1)[0].strip().lower()
     text = raw.decode('utf-8')
     if mime == 'application/json':
@@ -53,7 +42,7 @@ def verdict(status, ctype, raw):
         return str(status)
     try:
         found = messages(ctype, raw)
-    except ValueError as err:  # includes JSON errors
+    except ValueError as err:
         return f'200 but unreadable: {err}'
     for msg in found:
         if msg.get('jsonrpc') != '2.0' or msg.get('id') != REQUEST['id']:

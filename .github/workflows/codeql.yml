@@ -1,11 +1,5 @@
 name: CodeQL
 
-# GitHub's code scanning of this repository's Python and of its workflows
-# (the actions language covers things like untrusted input reaching a run
-# script). Results appear under Security → Code scanning. It runs on pull
-# requests, on main and weekly, so new queries are applied to unchanged code
-# too. Nothing here is built: both languages are analysed from source.
-
 on:
   pull_request:
   push:

@@ -1,20 +1,7 @@
 name: Security scan
 
-# Every day, scans the latest release again: both architectures' images by the
-# exact digests the release published, and the upstream source of the upstream
-# pin that release was built with (not whatever main pins now). The results
-# are compared with the reports attached to the release, so newly disclosed
-# vulnerabilities and newly available fixes stand out
-# (scripts/security_monitor.py). It writes a JSON report and a summary for the
-# run, and keeps one GitHub issue per thing to act on, updated in place and
-# carried from one release to the next: fixes a new release of this app would
-# pick up, everything outstanding in this app's own packages, inherited
-# findings with no risk assessment that covers them, a version tag that moved,
-# and a scan that didn't complete.
-#
-# The scan job installs scanners and pulls images, so it only reads. The job
-# that writes issues runs only the planner and the GitHub CLI, and only from
-# main.
+# Scans the latest release every day by the digests it published, and keeps one
+# issue open for each kind of thing to act on (scripts/security_monitor.py).
 
 on:
   schedule:
@@ -45,7 +32,6 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The release tags, to read each release's own pin and image name.
           fetch-depth: 0
           persist-credentials: false
 
@@ -68,14 +54,12 @@ jobs:
           TAG: ${{ steps.release.outputs.tag }}
         run: |
           mkdir -p "$RUNNER_TEMP/baseline"
-          # A release without them is compared as incomplete, not as clean.
+          # A release without them counts as incomplete, not clean.
           gh release download "$TAG" --dir "$RUNNER_TEMP/baseline" \
             --pattern 'vulnerabilities-*.json' --pattern 'upstream-source-*.json' \
             || echo "::warning::Could not download the reports attached to $TAG"
 
-      # The digest each image had when it was released is in the release's own
-      # report, and that is what gets scanned. The version tag is only read to
-      # check it still points there; a tag that moved is reported, not followed.
+      # A tag that has moved is reported, not followed.
       - name: The released digests, and where the tags point now
         id: digests
         env:
@@ -119,8 +103,6 @@ jobs:
           go-version: stable
           cache: false
 
-      # scan-image.sh and scan-upstream-source.sh report problems in their
-      # output rather than failing, and compare turns those into "incomplete".
       - name: Scan the images
         env:
           TAG: ${{ steps.release.outputs.tag }}
@@ -137,7 +119,7 @@ jobs:
             ref="${IMAGE_TEMPLATE//\{arch\}/$arch}@${!var}"
             docker pull --platform "$platform" "$ref" || echo "::error::could not pull $ref"
             UPSTREAM_REF="$TAG" bash scripts/scan-image.sh "$ref" "$platform" "$arch" "$OUT"
-            # The frontend that ships is embedded in the atvloadly binary.
+            # The frontend is embedded in the binary.
             if cid="$(docker create --platform "$platform" "$ref" 2>/dev/null)" \
                && docker cp "$cid:/usr/bin/atvloadly" "$RUNNER_TEMP/atvloadly-$arch" >/dev/null; then
               python3 -I scripts/security_monitor.py check-bundle --assessments .github/inherited-assessments.json \
@@ -155,9 +137,7 @@ jobs:
           TAG: ${{ steps.release.outputs.tag }}
         run: UPSTREAM_REF="$TAG" bash scripts/scan-upstream-source.sh "$OUT/upstream-source"
 
-      # The assessments come from main; what they're checked against (the
-      # upstream image the release pins, the wrapper files it ships) comes
-      # from the release's own commit.
+      # Assessments come from main, the files they're checked against from the release.
       - name: Compare with the release
         env:
           TAG: ${{ steps.release.outputs.tag }}
@@ -187,8 +167,6 @@ jobs:
   issues:
     name: Update the issues
     needs: scan
-    # Only from main: a run started on another branch reports but leaves the
-    # issues alone.
     if: always() && github.ref == 'refs/heads/main' && needs.scan.result != 'cancelled'
     runs-on: ubuntu-latest
     permissions:
@@ -215,9 +193,7 @@ jobs:
         run: |
           set -euo pipefail
           if ! jq -e 'has("release")' monitor/monitor.json >/dev/null 2>&1; then
-            # No report, or not a readable one: the scan job failed before it
-            # finished comparing. That's a scan that didn't complete, and it's
-            # reported as one. Without an artifact there's no folder either.
+            # No report means the scan job died, which counts as a scan that didn't complete.
             mkdir -p monitor
             python3 -I -c '
           import json, sys
@@ -238,7 +214,7 @@ jobs:
                 gh issue create --label security-scan --title "$(jq -r ".[$i].title" plan.json)" --body-file body.md ;;
               update)
                 gh issue edit "$(jq -r ".[$i].number" plan.json)" --title "$(jq -r ".[$i].title" plan.json)" --body-file body.md
-                # Set when the update adds findings: an edit alone notifies nobody.
+                # Editing an issue notifies nobody, so new findings are also a comment.
                 comment="$(jq -r ".[$i].comment // empty" plan.json)"
                 [[ -z "$comment" ]] || gh issue comment "$(jq -r ".[$i].number" plan.json)" --body "$comment ($RUN_URL)" ;;
               close)

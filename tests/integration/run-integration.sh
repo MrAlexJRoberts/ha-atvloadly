@@ -2,43 +2,17 @@
 # SC2015: pass/fail always succeed, so "test && pass || fail" is a safe if/else.
 # SC2329: cleanup runs from the EXIT trap.
 # shellcheck disable=SC2015,SC2329
-# Integration test: run the built app image the way Home Assistant does, as
-# far as Docker allows without a Supervisor, and check it from the outside.
+# Runs the image the way Home Assistant does and checks it from outside.
 #
-# Usage: tests/integration/run-integration.sh <image>
+# Usage: tests/integration/run-integration.sh <image>   (Docker 28 or later)
 #
-# Needs Docker 28 or later. Creates a network laid out like Home Assistant's
-# hassio network (172.30.32.0/23) and starts the app at 172.30.32.10 on an
-# interface named hassio, the way the app finds the bridge on a real host, with
-# an options.json. Checks run from a client container at the Supervisor's
-# address 172.30.32.2 (and one at 172.30.32.3, which must be refused). The
-# client is the app image itself, so nothing else is pulled.
-#
-# Before that, a start without a hassio interface must fail. The first start
-# has a hostile saved config and environment (listen on all interfaces, MCP on)
-# that must change nothing. atvloadly must serve only on its private Unix
-# socket: a container sharing the app's network namespace, as every
-# host-network process on HAOS does, must not reach it. A second start on the
-# same data turns MCP on with a token and checks that only /mcp is reachable,
-# on 127.0.0.1:5533, that it needs the token, and that it stays off the
-# Ingress path.
-#
-# Throughout, only the expected sockets may be open (state_check.py), nothing
-# under /data may be open to anyone but root, and loosened permissions on the
-# signing keys, Apple account sessions and pairing records are closed again at
-# the next start. Malformed, oversized, double-encoded and forged requests are
-# turned away, and the app keeps serving through idle connections and an
-# upload cut off part-way.
-#
-# With PREVIOUS_IMAGE set (CI sets the latest release for this architecture),
-# the previous release runs first, with MCP on, on data of its own; then this
-# image starts on that data with MCP off and must come up with MCP off and the
-# same locked-down state, as after an update in Home Assistant.
-#
-# With BROWSER_PYTHON set to a Python that has Playwright (and optionally
-# BROWSER_EXECUTABLE to a Chromium binary, BROWSER_SCREENSHOTS to a folder),
-# it also loads the web UI in headless Chromium through a stand-in for the
-# Supervisor's Ingress proxy (browser_check.py). Without it, that is skipped.
+#   APPARMOR_PROFILE       run under this loaded profile, named *_atvloadly, and
+#                          fail if it refused anything the app did
+#   REQUIRE_CONFINEMENT=1  fail instead of skipping when confinement_check.py
+#                          can't run (it needs root and a C compiler)
+#   PREVIOUS_IMAGE         also update from this release and go back to it
+#   BROWSER_PYTHON         also load the web UI, with this Python's Playwright
+#                          (BROWSER_EXECUTABLE, BROWSER_SCREENSHOTS)
 set -euo pipefail
 
 IMAGE="${1:?usage: run-integration.sh <image>}"
@@ -51,11 +25,16 @@ MCP_TOKEN=ci-token-0123456789abcdef
 SOCK=/run/atvloadly-backend/atvloadly.sock
 DATA="$(mktemp -d)"
 SV_CONF="$(mktemp)"
+WORK="$(mktemp -d)"
 FAILED=0
+# The Supervisor runs apps with seccomp off.
+SUPERVISOR_OPTS=(--security-opt seccomp=unconfined)
+[[ -z "${APPARMOR_PROFILE:-}" ]] || SUPERVISOR_OPTS+=(--security-opt "apparmor=$APPARMOR_PROFILE")
+HOST_ROOT=()
+[[ "$(id -u)" == 0 ]] || HOST_ROOT=(sudo -n)
 
 log() { printf '\n== %s\n' "$*"; }
-# Capture the log before searching it: with pipefail, "docker logs | grep -q"
-# can fail on SIGPIPE even when the pattern matched.
+# With pipefail, "docker logs | grep -q" can fail on SIGPIPE.
 app_log_has() { local text; text="$(docker logs "$APP" 2>&1)"; grep -q -- "$1" <<<"$text"; }
 pass() { printf 'PASS  %s\n' "$*"; }
 fail() { printf 'FAIL  %s\n' "$*"; FAILED=1; }
@@ -68,9 +47,9 @@ cleanup() {
   docker rm -f "$APP" "$APP-nobridge" "$APP-neighbour" "$APP-supervisor" >/dev/null 2>&1 || true
   rm -f "$SV_CONF"
   docker network rm "$NET" >/dev/null 2>&1 || true
-  # The app runs as root and locks down /data, so hand it back before removing.
+  # The app has taken ownership of /data.
   docker run --rm -v "$DATA:/data" --entrypoint chown "$IMAGE" -R "$(id -u):$(id -g)" /data >/dev/null 2>&1 || true
-  rm -rf "$DATA" 2>/dev/null || true
+  rm -rf "$DATA" "$WORK" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -97,11 +76,12 @@ cat > "$DATA/options.json" <<'JSON'
 }
 JSON
 
-# Like the Supervisor, start a new container each time, on the same data. The
-# app's interface is named hassio, as the bridge is on a Home Assistant host.
-# Extra arguments go to docker run.
+# The interface is named hassio, like the bridge on a Home Assistant host.
 start_app() {
-  docker run -d --name "$APP" -v "${START_DATA:-$DATA}:/data" "$@" \
+  local security=("${SUPERVISOR_OPTS[@]}")
+  # It has no profile of its own.
+  [[ -z "${START_IMAGE:-}" ]] || security=(--security-opt seccomp=unconfined)
+  docker run -d --name "$APP" -v "${START_DATA:-$DATA}:/data" "${security[@]}" "$@" \
     --network "name=$NET,ip=$APP_IP,driver-opt=com.docker.network.endpoint.ifname=hassio" "${START_IMAGE:-$IMAGE}" >/dev/null
   local ready=false running
   for _ in $(seq 1 120); do
@@ -129,16 +109,11 @@ stop_app() {
   [[ "$code" == 0 ]] && pass "stop exit status 0" || fail "stop exit status $code"
   app_log_has 'Shutdown completed after Supervisor stop request' \
     && pass "clean shutdown logged" || fail "no clean shutdown message"
-  # Exit status 0 only says the app stopped. It's not proof that atvloadly
-  # finished its own work; that is upstream's shutdown (see the upstream issue).
   ! app_log_has 'did not stop within' && pass "every component stopped on SIGTERM; none had to be killed" \
     || fail "a component had to be killed on a normal stop"
 }
 
-# One GET with the path exactly as given: in the app (target is the backend
-# socket or a loopback port) or, with "neighbour", from a container sharing
-# the app's network namespace but not its filesystem, as a host-network
-# process on HAOS would. Prints the status or "error: <reason>".
+# "neighbour" is a container on the app's network, like another host-network app.
 raw_get() {  # raw_get [neighbour] <target> <path>
   if [[ "$1" == neighbour ]]; then
     shift
@@ -148,28 +123,39 @@ raw_get() {  # raw_get [neighbour] <target> <path>
   fi
 }
 
-# Result of an MCP initialize request to 127.0.0.1:5533/mcp from a container
-# sharing the app's network namespace, as an MCP client on the HAOS host would
-# send it: "initialized", an HTTP status, "request failed: ..." or why a 200
-# response was not a valid initialize result. See mcp_check.py.
 mcp_probe() {  # mcp_probe [token]
   docker run --rm -i --network "container:$APP" -e TOKEN="${1:-}" --entrypoint python3 "$IMAGE" -I - < "$HERE/mcp_check.py"
 }
 
-# The app's sockets and file permissions, from inside it. See state_check.py.
 state_check() {  # state_check listeners|permissions [args...]
   docker exec -i "$APP" python3 -I - "$@" < "$HERE/state_check.py"
 }
 expected_listeners() {  # expected_listeners [mcp]
-  local args=(listeners --tcp "$APP_IP:18099:nginx" --udp-user avahi --docker-dns)
-  [[ "${1:-}" != mcp ]] || args+=(--tcp "127.0.0.1:5533:nginx")
+  local args=(listeners --tcp "$APP_IP:18099:www-data" --udp-user avahi --docker-dns)
+  [[ "${1:-}" != mcp ]] || args+=(--tcp "127.0.0.1:5533:www-data")
   state_check "${args[@]}"
 }
 
-log "Fail closed without the hassio bridge"
-# An ordinary interface (eth0) only: the app must refuse to start rather than
-# listen on every interface.
-docker run -d --name "$APP-nobridge" --network "$NET" --ip 172.30.32.11 -v "$DATA:/data" "$IMAGE" >/dev/null
+CONFINE=''
+if ! command -v gcc >/dev/null 2>&1; then
+  why_not='no C compiler for its probe'
+elif ! "${HOST_ROOT[@]}" true 2>/dev/null; then
+  why_not='needs root on this machine'
+elif gcc -static -O1 -o "$WORK/confine" "$HERE/confine.c"; then
+  CONFINE="$WORK/confine"
+else
+  why_not='its probe did not build'
+fi
+confinement_check() {
+  local args=(--container "$APP" --confine "$CONFINE")
+  [[ -z "${APPARMOR_PROFILE:-}" ]] || args+=(--apparmor "$APPARMOR_PROFILE")
+  "${HOST_ROOT[@]}" python3 -I "$HERE/confinement_check.py" "${args[@]}" "$@"
+}
+kernel_log() { "${HOST_ROOT[@]}" dmesg; }
+[[ -z "$CONFINE" || -z "${APPARMOR_PROFILE:-}" ]] || kernel_log > "$WORK/kernel-before"
+
+log "Start without the hassio bridge"
+docker run -d --name "$APP-nobridge" --network "$NET" --ip 172.30.32.11 -v "$DATA:/data" "${SUPERVISOR_OPTS[@]}" "$IMAGE" >/dev/null
 for _ in $(seq 1 60); do
   [[ "$(docker inspect --format '{{.State.Running}}' "$APP-nobridge")" == false ]] && break
   sleep 1
@@ -185,9 +171,7 @@ else
   printf '%s\n' "$nobridge_log" | tail -20
 fi
 
-log "Hostile saved config and environment"
-# The saved config asks for every interface and MCP without the app option;
-# the environment tries atvloadly's own overrides. None of it may apply.
+log "Saved config and environment that try to open a port"
 docker run --rm -v "$DATA:/data" --entrypoint python3 "$IMAGE" -I -c '
 import yaml
 with open("/keep/config.yaml") as f:
@@ -215,8 +199,6 @@ sys.exit(1)
 ' && pass "Ingress proxy is not listening on other addresses (loopback refused)" || fail "Ingress proxy also listens on loopback"
 app_log_has 'network_interface auto: using default-route interface' \
   && pass "network_interface auto resolved an interface" || fail "network_interface auto did not resolve"
-# The start script reports usbmuxd by its process name; upstream's entrypoint
-# starts it.
 docker exec "$APP" sh -c 'grep -qx usbmuxd /proc/[0-9]*/comm' \
   && pass "usbmuxd is running under the name the start script looks for" || fail "no process named usbmuxd"
 docker exec "$APP" python3 -I -c '
@@ -225,15 +207,14 @@ cfg = yaml.safe_load(open("/run/atvloadly-secure-config.yaml"))
 assert cfg["server"]["listen_addr"] == "unix:/run/atvloadly-backend/atvloadly.sock", cfg["server"]
 assert cfg["mcp"]["enabled"] is False, cfg.get("mcp")
 ' && pass "runtime config: private socket and mcp.enabled false, despite the saved config" || fail "runtime config"
-saved_after="$(docker exec "$APP" sha256sum /data/config.yaml)"
+saved_after="$(docker run --rm -v "$DATA:/data" --entrypoint sha256sum "$IMAGE" /data/config.yaml)"
 [[ "$saved_after" == "$saved_before" ]] && pass "saved /data/config.yaml left unchanged" || fail "saved /data/config.yaml was changed"
 app_log_has 'atvloadly isolation verified: Unix socket only' \
   && pass "startup verified the isolation (server command line, socket, no TCP listener)" || fail "startup isolation check not logged"
-# The same check again, independently of the start script.
-docker exec "$APP" sh -c 'for p in /proc/[0-9]*; do [ "$(readlink "$p/exe")" = /usr/bin/atvloadly ] && echo "${p#/proc/}"; done' > "$DATA.pids" || true
+docker exec "$APP" sh -c 'for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = atvloadly ] && echo "${p#/proc/}"; done' > "$DATA.pids" || true
 if [[ "$(wc -l < "$DATA.pids")" == 1 ]] \
    && docker exec "$APP" python3 -I /usr/local/share/atvloadly/check-backend.py "$(cat "$DATA.pids")" "$SOCK"; then
-  pass "one atvloadly process: runtime config, socket root:www-data 0660, no TCP listener"
+  pass "one atvloadly process: its own user, no capabilities, runtime config, socket root:www-data 0660, no TCP listener"
 else
   fail "atvloadly process isolation ($(wc -l < "$DATA.pids") process(es))"
 fi
@@ -250,8 +231,6 @@ status="$(mcp_probe)"
 ! app_log_has 'MCP endpoint enabled' && pass "MCP off: upstream did not start the MCP endpoint" || fail "MCP off: upstream started the MCP endpoint"
 
 log "Isolation from the host network"
-# A container sharing the app's network namespace, but not its filesystem,
-# stands in for Home Assistant Core and other host-network processes.
 for target in 127.0.0.1:5533 "$APP_IP:5533" "$SOCK"; do
   status="$(raw_get neighbour "$target" /api/version)"
   [[ "$status" == error:* ]] && pass "host-network neighbour cannot reach the backend at $target ($status)" \
@@ -261,7 +240,7 @@ expected_listeners && pass "only the Ingress proxy listens on TCP, only Avahi on
   || fail "unexpected sockets in the app's network namespace (see above)"
 
 log "File permissions"
-state_check permissions && pass "everything under /data is root-only; runtime secrets locked down" \
+state_check permissions && pass "everything under /data belongs to the right user; runtime secrets locked down" \
   || fail "file permissions (see above)"
 
 log "Ingress proxy, as the Supervisor (172.30.32.2)"
@@ -292,10 +271,7 @@ fi
 
 log "Web UI in a browser, at an Ingress path"
 if [[ -n "${BROWSER_PYTHON:-}" ]]; then
-  # The Supervisor serves an app's Ingress at /api/hassio_ingress/<token>/,
-  # strips that path, adds X-Ingress-Path and connects from 172.30.32.2. This
-  # stand-in, Nginx from the app image itself, does the same for that one path
-  # and answers 404 for anything else.
+  # Stands in for the Supervisor's Ingress proxy.
   cat > "$SV_CONF" <<NGINX
 user www-data;
 worker_processes 1;
@@ -364,16 +340,17 @@ stop_app
 
 log "MCP with a token (second start, on the same data)"
 docker rm -f "$APP" >/dev/null
-# Loosen what the start script must close again: the saved config, the signing
-# keys, plumesign's Apple account sessions and the pairing records, as a
-# restored backup or a hand edit might leave them.
 docker run --rm -v "$DATA:/data" --entrypoint sh "$IMAGE" -c '
 set -e
-mkdir -p /data/keys /data/PlumeImpactor/pairing_files /data/lockdown
+mkdir -p /data/keys /data/PlumeImpactor/pairing_files /data/lockdown /data/ipa /data/log
 echo "{}" > /data/PlumeImpactor/accounts.json
 echo test > /data/keys/signing-identity.key
 echo test > /data/PlumeImpactor/pairing_files/device.plist
 echo test > /data/lockdown/device.plist
+[ -e /data/settings.json ] || echo "{}" > /data/settings.json
+# Something for confinement_check.py to try to run.
+printf "#!/bin/sh\n" > /data/program
+chmod 0755 /data/program /data/settings.json
 chmod 0644 /data/config.yaml /data/PlumeImpactor/accounts.json /data/keys/signing-identity.key \
   /data/PlumeImpactor/pairing_files/device.plist /data/lockdown/device.plist
 chmod 0755 /data/keys /data/PlumeImpactor /data/PlumeImpactor/pairing_files /data/lockdown
@@ -402,28 +379,26 @@ expected_listeners mcp && pass "with MCP on, the only new socket is the MCP list
 state_check permissions && pass "loosened keys, account sessions and pairing records were closed again at start" \
   || fail "file permissions after a restart (see above)"
 ! app_log_has "$MCP_TOKEN" && pass "token does not appear in the log" || fail "token appears in the log"
-# No process's command line or environment carries the token (this check's own
-# process reads it from stdin and is skipped).
-docker exec -i "$APP" python3 -I -c '
-import os, sys
-token = sys.stdin.read().strip().encode()
-for pid in filter(str.isdigit, os.listdir("/proc")):
-    if int(pid) == os.getpid():
-        continue
-    for name in ("cmdline", "environ"):
-        try:
-            with open(f"/proc/{pid}/{name}", "rb") as f:
-                assert token not in f.read(), f"token in /proc/{pid}/{name}"
-        except OSError:
-            pass
-' <<<"$MCP_TOKEN" && pass "token is not in any process command line or environment" || fail "token found in a process command line or environment"
+log "What each service can and can't do"
+if [[ -n "$CONFINE" ]]; then
+  if confinement_check --absent-from-processes <<<"$MCP_TOKEN"; then
+    pass "each service is confined to what it needs${APPARMOR_PROFILE:+, under AppArmor profile $APPARMOR_PROFILE}"
+  else
+    fail "confinement (see above)"
+  fi
+elif [[ "${REQUIRE_CONFINEMENT:-}" == 1 ]]; then
+  fail "the confinement check could not run: $why_not"
+else
+  echo "SKIP  confinement check: $why_not"
+fi
+
+log "MCP access"
 status="$(mcp_probe)" || status=error
 [[ "$status" == 401 ]] && pass "MCP without a token: 401" || fail "MCP without a token: $status"
 status="$(mcp_probe wrong-token-0123456789)" || status=error
 [[ "$status" == 401 ]] && pass "MCP with a wrong token: 401" || fail "MCP with a wrong token: $status"
 status="$(mcp_probe "$MCP_TOKEN")" || status=error
 [[ "$status" == initialized ]] && pass "MCP with the token: initialize returns atvloadly's server info" || fail "MCP with the token: $status"
-# The MCP port passes /mcp and nothing else, whatever the spelling.
 for p in /api/version /api/accounts /healthcheck / /MCP /mcp/ /mcp/x //mcp /m%63p /x/../mcp /mcp/../api/version /mcp/%2e%2e/api/version; do
   status="$(raw_get neighbour 127.0.0.1:5533 "$p")"
   [[ "$status" == 404 ]] && pass "MCP port: $p -> 404" || fail "MCP port: $p -> $status"
@@ -437,10 +412,8 @@ else
 fi
 
 log "A component that ignores SIGTERM is killed, within the stop timeout"
-# Freeze Nginx's master so it cannot act on SIGTERM. The start script waits
-# 20 s for it, kills it, logs which component it was, and still ends well
-# before docker stop (here 45 s; the Supervisor allows the config's 60 s).
-docker exec "$APP" sh -c 'kill -STOP "$(cat /run/nginx-atvloadly.pid)"'
+# Frozen, so it can't act on SIGTERM.
+docker exec "$APP" sh -c 'kill -STOP "$(cat /run/nginx-atvloadly/nginx.pid)"'
 start=$(date +%s)
 docker stop -t 45 "$APP" >/dev/null
 elapsed=$(( $(date +%s) - start ))
@@ -473,8 +446,7 @@ if [[ -n "${PREVIOUS_IMAGE:-}" ]]; then
   log "Update from the previous release ($PREVIOUS_IMAGE)"
   docker rm -f "$APP" >/dev/null 2>&1 || true
   UPGRADE_DATA="$(mktemp -d)"
-  # Read in a container, not from here: the app has closed $DATA to all but
-  # root by now, and CI doesn't run this script as root.
+  # In a container, because /data is closed to this user by now.
   docker run --rm -v "$DATA:/from:ro" -v "$UPGRADE_DATA:/data" --entrypoint python3 "$IMAGE" -I -c '
 import json, sys
 with open("/from/options.json") as f:
@@ -501,7 +473,18 @@ assert cfg["server"]["listen_addr"] == "unix:/run/atvloadly-backend/atvloadly.so
 assert cfg["mcp"]["enabled"] is False, cfg.get("mcp")
 ' && pass "after the update: private socket, and MCP off as the options now say" || fail "runtime config after the update"
     expected_listeners && pass "after the update: no MCP listener left behind" || fail "sockets after the update (see above)"
-    state_check permissions && pass "after the update: data still root-only" || fail "permissions after the update (see above)"
+    state_check permissions && pass "after the update: every file belongs to the right user" || fail "permissions after the update (see above)"
+    docker stop -t 30 "$APP" >/dev/null && docker rm -f "$APP" >/dev/null
+
+    log "Back to the previous release on the same data"
+    START_DATA="$UPGRADE_DATA" START_IMAGE="$PREVIOUS_IMAGE" start_app \
+      && pass "the previous release starts on data this one has used"
+    docker stop -t 30 "$APP" >/dev/null && docker rm -f "$APP" >/dev/null
+
+    log "Data as a restored backup leaves it"
+    docker run --rm -v "$UPGRADE_DATA:/data" --entrypoint sh "$IMAGE" -c 'chown -R root:root /data && chmod -R g-w,o-w,-t /data'
+    START_DATA="$UPGRADE_DATA" start_app
+    state_check permissions && pass "after a restore: every file belongs to the right user again" || fail "permissions after a restore (see above)"
   else
     fail "could not pull $PREVIOUS_IMAGE (and it isn't a local image)"
   fi
@@ -510,6 +493,25 @@ assert cfg["mcp"]["enabled"] is False, cfg.get("mcp")
   rm -rf "$UPGRADE_DATA" 2>/dev/null || true
 else
   echo "SKIP  update from the previous release (set PREVIOUS_IMAGE)"
+fi
+
+if [[ -n "$CONFINE" && -n "${APPARMOR_PROFILE:-}" ]]; then
+  log "What the AppArmor profile refused"
+  # If the probe's own refusals aren't there, the log can't show the app's either.
+  kernel_log | grep -Fxv -f "$WORK/kernel-before" > "$WORK/kernel-after" || true
+  refused="$(grep 'apparmor="DENIED"' "$WORK/kernel-after" | grep -F "profile=\"$APPARMOR_PROFILE" || true)"
+  tried="$(grep -c 'comm="confine"' <<<"$refused" || true)"
+  refused="$(grep -v 'comm="confine"' <<<"$refused" || true)"
+  if [[ "$tried" == 0 ]]; then
+    fail "the kernel log doesn't have what the probe was refused, so it can't show what the app was"
+  elif grep -q 'kauditd_printk_skb: .*callbacks suppressed' "$WORK/kernel-after"; then
+    fail "the kernel dropped some messages from its log (sysctl kernel.printk_ratelimit=0 stops that), so it may not have everything the app was refused"
+  elif [[ -z "$refused" ]]; then
+    pass "nothing the app itself did was refused by its profile (the log has $tried refusals of the probe's)"
+  else
+    fail "the profile refused something the app did:"
+    printf '%s\n' "$refused" | sort -u | head -40
+  fi
 fi
 
 if [[ "$FAILED" == 0 ]]; then

@@ -1,18 +1,7 @@
 name: Image
 
-# Runs the integration test on one architecture's image, scans it with Trivy
-# and applies the release gate. Called by CI and by Publish.
-#
-# With publish: false (CI) the image is built here and stays on the runner.
-# With publish: true (Publish) nothing is built here: the test and the scan run
-# on the digest given, pulled from the registry. That's the candidate
-# build.yml pushed and attested, which Publish promotes to the version tag
-# only after both architectures pass, or, when this architecture's version
-# tag already exists, the published digest, so a re-run's release assets
-# describe exactly the image Home Assistant installs.
-#
-# This job only reads: it installs test tools and runs the image, so it gets
-# no token that can write packages or sign.
+# CI builds the image here (publish: false). Publish passes a digest instead, so
+# what gets tested is exactly what gets released.
 
 on:
   workflow_call:
@@ -45,10 +34,7 @@ on:
 jobs:
   image:
     name: Build, test and scan
-    # aarch64 builds under QEMU on an x86 runner unless the repository
-    # variable ARM64_RUNNER names a native arm64 runner (for example
-    # ubuntu-24.04-arm, free for public repositories). The integration test
-    # runs wherever the image is native; publishing requires it.
+    # Without a native runner, aarch64 is built under QEMU and not tested.
     runs-on: ${{ inputs.arch == 'aarch64' && vars.ARM64_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
@@ -95,10 +81,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # The Dockerfile's entrypoint check fails the build if the pinned upstream
-      # image no longer takes its config from CONFIG_FILE, or sets anything
-      # that could override the private socket. No layer cache, as in
-      # build.yml, so CI tests the packages a release would get.
+      # No layer cache, so CI tests the packages a release would get.
       - name: Build
         if: ${{ !inputs.publish }}
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -125,7 +108,6 @@ jobs:
         run: |
           if [[ "$PUBLISH" == true ]]; then
             [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for the image to test"; exit 1; }
-            # Test what the registry holds, by digest, not the builder's copy.
             docker pull "$IMAGE@$DIGEST"
             {
               echo "ref=$IMAGE@$DIGEST"
@@ -136,8 +118,6 @@ jobs:
             echo "ref=atv-ci:$ARCH" >> "$GITHUB_OUTPUT"
           fi
 
-      # Headless Chromium for the integration test's browser check, which
-      # loads the web UI through a stand-in for the Supervisor's Ingress proxy.
       - name: Browser for the integration test
         if: env.NATIVE == 'true'
         env:
@@ -147,8 +127,6 @@ jobs:
           "$RUNNER_TEMP/browser/bin/pip" install --quiet "playwright==$PLAYWRIGHT_VERSION"
           "$RUNNER_TEMP/browser/bin/python" -m playwright install --with-deps chromium
 
-      # The update test starts the latest release first, on data of its own,
-      # then this image on that data.
       - name: The previous release, for the update test
         id: previous
         if: env.NATIVE == 'true'
@@ -163,9 +141,30 @@ jobs:
           [[ "$state" != missing ]] || { echo "::notice::$ref is not published, so no update test."; exit 0; }
           echo "image=${ref%:*}@$state" >> "$GITHUB_OUTPUT"
 
+      # With the rule files Home Assistant OS has. Ubuntu's allow more, which hides
+      # what's missing from the profile.
+      - name: Load the app's AppArmor profile
+        if: env.NATIVE == 'true'
+        env:
+          APPARMOR_COMMIT: 1fe80c0f85db4a67771ea506b1ae6d5626d474b1 # v3.1.2
+        run: |
+          rules="$RUNNER_TEMP/apparmor"
+          git init -q "$rules"
+          git -C "$rules" fetch -q --depth 1 https://github.com/apparmor/apparmor "$APPARMOR_COMMIT"
+          git -C "$rules" checkout -q FETCH_HEAD -- profiles/apparmor.d
+          sed 's/^profile atvloadly /profile ci_atvloadly /' atvloadly/apparmor.txt > "$RUNNER_TEMP/ci_atvloadly"
+          sudo apparmor_parser --base "$rules/profiles/apparmor.d" --skip-cache --replace "$RUNNER_TEMP/ci_atvloadly"
+          sudo grep '^ci_atvloadly' /sys/kernel/security/apparmor/profiles
+          [[ "$(sudo grep -c '^ci_atvloadly.*(enforce)$' /sys/kernel/security/apparmor/profiles)" == 9 ]] \
+            || { echo "::error::the app's nine AppArmor profiles are not all loaded and enforcing"; exit 1; }
+          # Don't drop refusals from the kernel log, which the test reads.
+          sudo sysctl -q -w kernel.printk_ratelimit=0
+
       - name: Integration test
         if: env.NATIVE == 'true'
         env:
+          APPARMOR_PROFILE: ci_atvloadly
+          REQUIRE_CONFINEMENT: '1'
           REF: ${{ steps.ref.outputs.ref }}
           PREVIOUS_IMAGE: ${{ steps.previous.outputs.image }}
           BROWSER_PYTHON: ${{ runner.temp }}/browser/bin/python
@@ -185,9 +184,7 @@ jobs:
         if: env.NATIVE != 'true'
         run: echo "::notice::The integration test needs a native $ARCH runner (ARM64_RUNNER); this image was built under QEMU and not run."
 
-      # scan-image.sh reports; the release gate below decides. If Trivy cannot
-      # be installed or its database cannot be downloaded, the report says so
-      # and the gate fails: a scan that did not run is not a clean one.
+      # Only reports. The release gate below fails if the scan didn't run.
       - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
         continue-on-error: true
         with:
@@ -199,10 +196,7 @@ jobs:
           REF: ${{ steps.ref.outputs.ref }}
         run: bash scripts/scan-image.sh "$REF" "$PLATFORM" "$ARCH" "$RUNNER_TEMP/scan"
 
-      # The frontend that ships is embedded in the atvloadly binary. An
-      # assessment that says a package isn't in it is checked against it here;
-      # a mismatch is a warning (the daily scan reopens the assessment), not a
-      # reason to hold back a release.
+      # A mismatch is only a warning: the daily scan reopens the assessment.
       - name: Bundle check of the inherited assessments
         continue-on-error: true
         env:
@@ -223,9 +217,6 @@ jobs:
           if-no-files-found: warn
           retention-days: 90
 
-      # Fails on a fixable critical or high finding added by this app's layers
-      # (unless .github/scan-exceptions.json allows it until a date), or on a
-      # scan problem. Findings inherited from upstream are reported only.
       - name: Release gate
         if: always()
         run: python3 -I scripts/trivy_report.py gate "$RUNNER_TEMP/scan/scan-$ARCH.json" --exceptions .github/scan-exceptions.json

@@ -1,17 +1,7 @@
 name: Build
 
-# Builds and pushes one architecture's candidate image, <image>:sha-<commit>,
-# a tag Home Assistant never offers, and attests its build provenance. Called
-# by Publish only.
-#
-# This is the only job that can get an OIDC token for signing, and the only
-# one that pushes an image (Publish's promote job can write packages too, to
-# add the version tag), so it runs nothing but the build and the attestation.
-# The tests and the scan, which install tools and run the image, happen
-# afterwards in image.yml, with read-only rights.
-#
-# The build doesn't use a layer cache: the Dockerfile installs Ubuntu's
-# current security updates, and a cached layer would keep old packages.
+# The only job that can push an image or sign for one, so it runs nothing but the
+# build. No layer cache: a cached layer would keep old Ubuntu packages.
 
 on:
   workflow_call:
@@ -36,9 +26,6 @@ on:
 jobs:
   build:
     name: Build, push and attest
-    # A native arm64 runner (ARM64_RUNNER) builds aarch64 faster; otherwise
-    # it builds under QEMU. Either way the image is tested afterwards on a
-    # native runner, which Publish requires.
     runs-on: ${{ inputs.arch == 'aarch64' && vars.ARM64_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
@@ -76,9 +63,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # The Dockerfile's entrypoint check fails the build if the pinned upstream
-      # image no longer takes its config from CONFIG_FILE, or sets anything
-      # that could override the private socket.
       - name: Build and push the candidate
         id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -87,9 +71,7 @@ jobs:
           platforms: ${{ inputs.platform }}
           push: true
           no-cache: true
-          # Plain single-platform manifests: what the Supervisor pulls. The
-          # provenance is attested below, outside the image's manifest, and
-          # the SBOM is published with the release.
+          # Plain single-platform manifests, which is what the Supervisor pulls.
           provenance: false
           sbom: false
           tags: ${{ steps.meta.outputs.image }}:sha-${{ github.sha }}
@@ -100,11 +82,7 @@ jobs:
             BUILD_REVISION=${{ github.sha }}
             BUILD_DATE=${{ steps.meta.outputs.created }}
 
-      # SLSA build provenance for exactly the digest just pushed, signed with a
-      # short-lived Sigstore certificate for this workflow. It's stored with
-      # GitHub's attestations and next to the image in GHCR, as a separate
-      # artifact: the image manifest itself doesn't change. Storage records
-      # need an organisation-owned repository, so they're off.
+      # Storage records need an organisation-owned repository.
       - name: Attest the build provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
