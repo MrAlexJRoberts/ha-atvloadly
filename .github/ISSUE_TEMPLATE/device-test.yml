@@ -1,0 +1,61 @@
+name: Device test
+description: Results of testing a version on a real Apple TV and Home Assistant host
+title: "Device test: "
+body:
+  - type: markdown
+    attributes:
+      value: This is public. Leave out Apple IDs, device names and identifiers, IP addresses and logs that contain them.
+  - type: input
+    id: version
+    attributes:
+      label: App version
+      description: Add the previous version if this was an update.
+      placeholder: 0.7.3, updated from 0.7.2
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host
+      description: Board or CPU, and the versions of Home Assistant OS, Supervisor and Core.
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Apple TV
+      description: Model and tvOS version. Add the iPhone and iOS version if one was tested.
+    validations:
+      required: true
+  - type: input
+    id: memory
+    attributes:
+      label: Memory
+      description: The app's memory use in Home Assistant when idle, and at its highest while installing an IPA. Give the size of the IPA.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: What worked
+      description: Leave a box empty if it failed or wasn't tested, and say which below.
+      options:
+        - label: The log says atvloadly's isolation is verified and the AppArmor profile is enforced
+        - label: The Apple TV and Apple ID are still connected after updating
+        - label: Pairing a new Apple TV
+        - label: Signing in to an Apple ID with two-factor
+        - label: Installing an IPA
+        - label: Refreshing an app by hand
+        - label: Refreshing an app automatically
+        - label: Restarting usbmuxd, for an Apple TV paired through it
+        - label: MCP on and off
+        - label: The app starts with require_apparmor on
+        - label: Running for a day without a failed isolation check in the log
+        - label: Rebooting the host
+        - label: Restoring a backup, and going back to the previous version
+        - label: Nothing in the host's audit log that the profile refused
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: What failed, what wasn't tested and why, and anything unusual in the log.
+    validations:
+      required: true

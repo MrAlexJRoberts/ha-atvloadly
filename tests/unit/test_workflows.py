@@ -72,6 +72,22 @@ class TestIssuesJob(unittest.TestCase):
         self.assertIn('New on this list: CVE-2 (nginx). (https://example.com/run)', calls[1])
 
 
+class TestDeviceTestForm(unittest.TestCase):
+    def test_github_accepts_it(self):
+        # GitHub hides a form it can't read, without an error.
+        import yaml
+        form = yaml.safe_load((ROOT / '.github' / 'ISSUE_TEMPLATE' / 'device-test.yml').read_text(encoding='utf-8'))
+        self.assertTrue(all(isinstance(form[k], str) and form[k] for k in ('name', 'description', 'title')))
+        fields = [f for f in form['body'] if f['type'] != 'markdown']
+        ids = [f['id'] for f in fields]
+        self.assertEqual(len(ids), len(set(ids)))
+        for f in fields:
+            self.assertIn(f['type'], ('input', 'textarea', 'checkboxes'), f['id'])
+            self.assertTrue(f['attributes']['label'], f['id'])
+        labels = [o['label'] for f in fields if f['type'] == 'checkboxes' for o in f['attributes']['options']]
+        self.assertEqual(len(labels), len(set(labels)))
+
+
 class TestWorkflowSecurity(unittest.TestCase):
 
     # Which jobs may hold each write permission, as workflow:job.
