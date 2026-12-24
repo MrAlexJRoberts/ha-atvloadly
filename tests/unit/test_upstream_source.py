@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import pathlib
 import shutil
 import tempfile
@@ -166,3 +167,49 @@ class TestUpstreamSource(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as out:
             upstream_source.main(['release-notes', str(self.tmp / 'missing.json')])
         self.assertIn('Not scanned', out.getvalue())
+
+    def scan(self, **fail):
+        """Runs the scan script with stand-ins for its tools. The scans have findings."""
+        import subprocess
+        bin_dir, data = self.tmp / 'bin', self.tmp / 'data'
+        bin_dir.mkdir(exist_ok=True)
+        data.mkdir(exist_ok=True)
+        (data / 'npm.json').write_text(json.dumps(NPM_AUDIT))
+        (data / 'go.json').write_text(GOVULNCHECK)
+        (data / 'image.json').write_text(json.dumps(image_index()))
+        (data / 'lock.json').write_text(json.dumps({'lockfileVersion': 3, 'packages': {
+            '': {}, 'node_modules/axios': {'version': '1.6.0'}}}))
+        stubs = {
+            'git': f'''if [ "$3" = clone ]; then
+              [ -z "$FAIL_CLONE" ] || exit 128
+              for dir; do :; done
+              mkdir -p "$dir/web/static" && cp {data}/lock.json "$dir/web/static/package-lock.json"
+            else echo {COMMIT}; fi''',
+            'npm': f'''[ "$1" = audit ] || exec echo 11.0.0
+              [ -z "$FAIL_NPM" ] || {{ echo '{{"error": {{}}}}'; exit 1; }}
+              cat {data}/npm.json; exit 1''',
+            'go': f'''[ "$1" = install ] || exec echo go1.27.5
+              mkdir -p "$GOBIN"
+              printf '#!/bin/sh\\n[ -z "$FAIL_GO" ] || exit 1\\ncat {data}/go.json\\n' > "$GOBIN/govulncheck"
+              chmod +x "$GOBIN/govulncheck"''',
+            'docker': f'[ -z "$FAIL_IMAGE" ] && cat {data}/image.json'}
+        for name, body in stubs.items():
+            (bin_dir / name).write_text(f'#!/bin/sh\n{body}\n')
+            (bin_dir / name).chmod(0o755)
+        env = {'PATH': f'{bin_dir}:{os.environ["PATH"]}', **{k: '1' for k in fail}}
+        proc = subprocess.run(['bash', str(ROOT / 'scripts' / 'scan-upstream-source.sh'), str(self.tmp / 'scan')],
+                              env=env, capture_output=True, text=True)
+        return proc.returncode, json.loads((self.tmp / 'scan' / 'upstream-source.json').read_text())
+
+    def test_findings_pass_the_required_check(self):
+        code, data = self.scan()
+        self.assertEqual((code, data['errors']), (0, []))
+        self.assertEqual(data['npm']['high'], 2)
+        self.assertEqual([e['id'] for e in data['go'] if e['level'] == 'called'], ['GO-2026-0001'])
+
+    def test_an_incomplete_scan_fails_the_required_check(self):
+        for fail in ('FAIL_CLONE', 'FAIL_NPM', 'FAIL_GO', 'FAIL_IMAGE'):
+            with self.subTest(fail):
+                code, data = self.scan(**{fail: True})
+                self.assertEqual(code, 1)
+                self.assertTrue(data['errors'])

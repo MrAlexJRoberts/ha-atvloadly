@@ -36,7 +36,7 @@ Pushing to `main` starts CI and Publish. When Publish has finished, open **Packa
 
 ## 4. Protect main
 
-`.github/rulesets/main.json` only allows changes through a pull request that passes CI. Create it once a pull request has run CI, because a required check that never reports blocks every pull request:
+`.github/rulesets/main.json` only allows changes through a pull request that passes CI. Create it once a pull request has run CI, because a required check that never reports blocks every pull request. The upstream source check only needs a complete scan, whatever it finds:
 
 ```sh
 gh api -X POST repos/OWNER/REPO/rulesets --input .github/rulesets/main.json

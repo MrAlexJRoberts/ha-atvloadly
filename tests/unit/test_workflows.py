@@ -219,6 +219,7 @@ class TestWorkflowSecurity(unittest.TestCase):
             self.assertIn(check, required)
         self.assertFalse(any(r['type'] == 'pull_request' and r['parameters'].get('required_approving_review_count')
                              for r in ruleset['rules']), 'the ruleset must not require approvals')
+        self.assertIn('Upstream source / Dependency report', required)
 
     def test_the_build_job_runs_nothing_else(self):
         _, w = self.workflows['build.yml']

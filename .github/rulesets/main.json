@@ -28,6 +28,7 @@
         "strict_required_status_checks_policy": true,
         "required_status_checks": [
           { "context": "Unit / Lint and unit tests", "integration_id": 15368 },
+          { "context": "Upstream source / Dependency report", "integration_id": 15368 },
           { "context": "Image (amd64) / Build, test and scan", "integration_id": 15368 },
           { "context": "Image (aarch64) / Build, test and scan", "integration_id": 15368 },
           { "context": "Blueprint / Home Assistant (refuses it)", "integration_id": 15368 },

@@ -51,7 +51,7 @@ plumesign and atvloadly share a user, so only `apparmor.txt` separates them. CI 
 
 The image build installs Ubuntu's updates, except for upstream's own builds of usbmuxd2 and libimobiledevice (`atvloadly/upstream-own-builds.txt`).
 
-A release is blocked by a critical or high finding with a fix, in a package this app adds or updates, and by a scan that didn't complete. Findings inherited from upstream never block one. An exception goes in `.github/scan-exceptions.json`, with an optional `arch` and `target`:
+A release is blocked by a critical or high finding with a fix, in a package this app adds or updates, and by a scan that didn't complete. Findings inherited from upstream never block one. The same goes for merging: the upstream source scan has to complete, but its findings don't count. An exception goes in `.github/scan-exceptions.json`, with an optional `arch` and `target`:
 
 ```json
 [{"id": "CVE-2026-12345", "package": "curl", "expires": "2027-01-31", "reason": "no fixed package in jammy-updates yet"}]
