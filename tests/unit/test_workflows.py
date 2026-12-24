@@ -239,6 +239,13 @@ class TestWorkflowSecurity(unittest.TestCase):
                              for r in ruleset['rules']), 'the ruleset must not require approvals')
         self.assertIn('Upstream source / Dependency report', required)
 
+    def test_only_codeql_alerts_block_merging(self):
+        # Trivy's findings are mostly upstream's, so they must not.
+        ruleset = json.loads((ROOT / '.github' / 'rulesets' / 'main.json').read_text(encoding='utf-8'))
+        self.assertEqual([r['parameters'] for r in ruleset['rules'] if r['type'] == 'code_scanning'], [
+            {'code_scanning_tools': [{'tool': 'CodeQL', 'security_alerts_threshold': 'high_or_higher',
+                                      'alerts_threshold': 'errors'}]}])
+
     def test_the_build_job_runs_nothing_else(self):
         _, w = self.workflows['build.yml']
         steps = w['jobs']['build']['steps']

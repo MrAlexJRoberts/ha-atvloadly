@@ -51,6 +51,8 @@ gh api -X PUT repos/OWNER/REPO/rulesets/RULESET_ID --input .github/rulesets/main
 
 Leave CodeQL's default setup off, or GitHub refuses the results of `codeql.yml`. Both of its checks are required, so let it run on a pull request first too.
 
+A new CodeQL alert in the lines a pull request changes also blocks it, if it's an error or a security alert rated high or critical. That only covers this repository's Python and workflows, not what Trivy or the upstream source scan find.
+
 ## 5. Security settings
 
 ```sh
