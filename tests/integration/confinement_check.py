@@ -57,7 +57,8 @@ READS = {
 BACKEND, DBUS, MUX = ('connect:/run/atvloadly-backend/atvloadly.sock', 'connect:/run/dbus/system_bus_socket',
                       'connect:/run/usbmuxd')
 NEVER = ('mount', 'setuid:0', 'create:/run/x', 'create:/etc/x', 'create:/usr/bin/x', 'write:/entrypoint.sh',
-         'write:/run-haos.sh', 'write:/data/options.json', 'write:/run/atvloadly-secure-config.yaml')
+         'write:/run-haos.sh', 'write:/usr/local/share/atvloadly/functions.sh', 'write:/data/options.json',
+         'write:/run/atvloadly-secure-config.yaml')
 SHELLS = ('exec:/bin/sh', 'exec:/usr/bin/bash', 'exec:/usr/bin/python3', 'exec:/usr/bin/curl', 'exec:/data/program')
 KERNEL = ('usermount', 'socket:38:5', 'socket:40:1', 'read:/proc/kcore', 'list:/sys/kernel/security')
 ALLOWED = {

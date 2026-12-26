@@ -122,14 +122,18 @@ stops_the_app() {
 
 # start_checking <interval>=<seconds>...: with the start script checking more often
 start_checking() {
-  local args=(-e 's/^  sleep 15 &$/  sleep 1 \&/') interval
+  local args=() interval functions=/usr/local/share/atvloadly/functions.sh
   for interval in "$@"; do args+=(-e "s/^${interval%=*}=[0-9]*\$/$interval/"); done
   docker rm -f "$APP" >/dev/null 2>&1 || true
-  docker run --rm --entrypoint sed "$IMAGE" "${args[@]}" /run-haos.sh > "$WORK/fast.sh"
+  docker run --rm --entrypoint sed "$IMAGE" 's/^  sleep 15 &$/  sleep 1 \&/' /run-haos.sh > "$WORK/fast.sh"
+  docker run --rm --entrypoint sed "$IMAGE" "${args[@]}" "$functions" > "$WORK/fast-functions.sh"
   chmod 0755 "$WORK/fast.sh"
-  [[ "$(docker run --rm -v "$WORK/fast.sh:/fast.sh:ro" --entrypoint diff "$IMAGE" /run-haos.sh /fast.sh | grep -c '^>')" == $(($# + 1)) ]] \
+  chmod 0644 "$WORK/fast-functions.sh"
+  local fast=(-v "$WORK/fast.sh:/run-haos.sh:ro" -v "$WORK/fast-functions.sh:$functions:ro")
+  [[ "$(docker run --rm -v "$WORK:/fast:ro" --entrypoint sh "$IMAGE" -c \
+       "diff /run-haos.sh /fast/fast.sh; diff $functions /fast/fast-functions.sh" | grep -c '^>')" == $(($# + 1)) ]] \
     || fail "the start script's intervals are not where this test expects them"
-  start_app -v "$WORK/fast.sh:/run-haos.sh:ro"
+  start_app "${fast[@]}"
 }
 
 stop_app() {

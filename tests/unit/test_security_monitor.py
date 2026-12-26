@@ -168,6 +168,7 @@ class TestControlFingerprints(RepoCopy):
                 ('atvloadly/run-haos.sh', 'INGRESS_LISTEN="$INGRESS_HOST:18099"', 'INGRESS_LISTEN="0.0.0.0:18099"'),
                 ('atvloadly/run-haos.sh', 'unset MCP_ENABLED MCP_TOKEN LISTEN_ADDR CONFIG_FILE\n', ''),
                 ('atvloadly/run-haos.sh', 'LISTEN_ADDR="unix:$BACKEND_SOCKET"', 'LISTEN_ADDR="0.0.0.0:80"'),
+                ('atvloadly/functions.sh', "b'hassio'", "b'eth0'"),
                 ('atvloadly/ingress-nginx.conf.template', '        deny all;\n', ''),
                 ('atvloadly/mcp-nginx.conf.template', '    location / { return 404; }\n', ''),
                 ('atvloadly/check-upstream-entrypoint.sh', 'fail "the server is not started with exec"', 'true'),

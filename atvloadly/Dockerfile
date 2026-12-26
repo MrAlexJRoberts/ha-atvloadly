@@ -28,6 +28,7 @@ RUN groupadd --system --gid 10533 atvloadly \
  && ln -sf /dev/null /var/log/nginx/error.log
 
 COPY run-haos.sh /run-haos.sh
+COPY functions.sh /usr/local/share/atvloadly/functions.sh
 COPY healthcheck.sh /usr/local/bin/atv-healthcheck
 COPY avahi-log-filter.awk /usr/local/share/atvloadly/avahi-log-filter.awk
 COPY ingress-nginx.conf.template mcp-nginx.conf.template /etc/atvloadly/

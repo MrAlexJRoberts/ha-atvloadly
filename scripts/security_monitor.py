@@ -50,6 +50,7 @@ ACCESS_CONTROLS = (
     'atvloadly/config.yaml',                  # ingress, panel_admin, host_network, no ports
     'atvloadly/Dockerfile',                   # what starts, and the entrypoint check at build
     'atvloadly/run-haos.sh',                  # where the proxy listens; the environment atvloadly starts with
+    'atvloadly/functions.sh',                 # finds the address the proxy listens on
     'atvloadly/ingress-nginx.conf.template',  # admits only the Supervisor
     'atvloadly/mcp-nginx.conf.template',      # passes only /mcp
     'atvloadly/render-runtime-config.py',     # private socket; MCP only with a token
