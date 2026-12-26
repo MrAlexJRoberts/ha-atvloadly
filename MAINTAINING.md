@@ -35,7 +35,7 @@ If CI fails on one:
 - "the profile refused something the app did": the new version opens or runs something that isn't in `apparmor.txt`.
 - "atvloadly is not isolated as expected": it has a different listener, user or socket permissions than it should.
 
-CI has no Apple TV. Test changes to how atvloadly, usbmuxd or plumesign run on a real one, and record the result in an issue made from the [device test form](.github/ISSUE_TEMPLATE/device-test.yml).
+CI runs the app on amd64 and ARM64, but without an Apple TV, an Apple ID or the Supervisor. Test changes to how atvloadly, usbmuxd or plumesign run on a real host, and record the result in an issue made from the [device test form](.github/ISSUE_TEMPLATE/device-test.yml). What CI can't show at all is pairing, signing in with two-factor, installing and restoring a backup.
 
 ## Coverage
 

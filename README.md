@@ -100,6 +100,8 @@ To report a vulnerability privately, see the [security policy](SECURITY.md).
 
 ## Project and licence
 
+Test results from real devices help, most of all from ARM64 hosts such as a Raspberry Pi. Please use the [device test form](https://github.com/MrAlexJRoberts/ha-atvloadly/issues/new?template=device-test.yml).
+
 For local test commands and the release process, see the [maintenance guide](MAINTAINING.md).
 
 This app has no affiliation with Apple or the author of atvloadly.

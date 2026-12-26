@@ -83,7 +83,7 @@ class TestDeviceTestForm(unittest.TestCase):
         ids = [f['id'] for f in fields]
         self.assertEqual(len(ids), len(set(ids)))
         for f in fields:
-            self.assertIn(f['type'], ('input', 'textarea', 'checkboxes'), f['id'])
+            self.assertIn(f['type'], ('input', 'textarea', 'dropdown', 'checkboxes'), f['id'])
             self.assertTrue(f['attributes']['label'], f['id'])
         labels = [o['label'] for f in fields if f['type'] == 'checkboxes' for o in f['attributes']['options']]
         self.assertEqual(len(labels), len(set(labels)))
