@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.3 (2026-12-26)
+
+- Upstream atvloadly v0.9.5 ([release notes](https://github.com/bitxeno/atvloadly/releases/tag/v0.9.5)), pinned by digest `sha256:598cd3262e5c…`. Previously v0.9.3.
+
 ## 0.7.2 (2026-12-24)
 
 - atvloadly, plumesign and usbmuxd no longer run as root. Every service has its own user and no capabilities, except that atvloadly and plumesign share one.
