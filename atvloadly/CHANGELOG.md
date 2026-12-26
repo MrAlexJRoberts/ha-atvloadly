@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.4 (2026-12-27)
+
+- The app checks every 5 minutes that atvloadly is still isolated, not only at startup. If two checks in a row find a problem, the app stops and the log says why.
+- New option `require_apparmor`, off by default. With it on, the app refuses to start unless its own AppArmor profile is enforced.
+- When a service stops by itself, the log gives its exit status, and the signal if there was one.
+
 ## 0.7.3 (2026-12-26)
 
 - Upstream atvloadly v0.9.5 ([release notes](https://github.com/bitxeno/atvloadly/releases/tag/v0.9.5)), pinned by digest `sha256:598cd3262e5c…`. Previously v0.9.3.
