@@ -81,7 +81,7 @@ JSON
 # The interface is named hassio, like the bridge on a Home Assistant host.
 start_app() {
   local security=("${SUPERVISOR_OPTS[@]}")
-  # It has no profile of its own.
+  # Only this version's profile is loaded.
   [[ -z "${START_IMAGE:-}" ]] || security=(--security-opt seccomp=unconfined)
   docker run -d --name "$APP" -v "${START_DATA:-$DATA}:/data" "${security[@]}" "$@" \
     --network "name=$NET,ip=$APP_IP,driver-opt=com.docker.network.endpoint.ifname=hassio" "${START_IMAGE:-$IMAGE}" >/dev/null
@@ -536,7 +536,7 @@ if [[ -n "${PREVIOUS_IMAGE:-}" ]]; then
 import json, sys
 with open("/from/options.json") as f:
     options = json.load(f)
-options.update(mcp_enabled=True, mcp_token=sys.argv[1])
+options.update(mcp_enabled=True, mcp_token=sys.argv[1], require_apparmor=False)
 with open("/data/options.json", "w") as f:
     json.dump(options, f, indent=2)
 ' "$MCP_TOKEN"
