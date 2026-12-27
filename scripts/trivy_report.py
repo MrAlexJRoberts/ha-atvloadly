@@ -208,9 +208,9 @@ def count(found):
 def table(rows):
     lines = ['| Severity | Vulnerability | Package | Installed | Fixed in |', '|---|---|---|---|---|']
     for f in rows[:LIST_LIMIT]:
-        lines.append(f"| {f['severity'].title()} | {f['id']} | {f['package']} | {f['installed']} | {f['fixed'] or '—'} |")
+        lines.append(f"| {f['severity'].title()} | {f['id']} | {f['package']} | {f['installed']} | {f['fixed'] or 'none yet'} |")
     if len(rows) > LIST_LIMIT:
-        lines.append(f'\n…and {len(rows) - LIST_LIMIT} more in the full report (workflow artifact).')
+        lines.append(f'\nAnd {len(rows) - LIST_LIMIT} more in the full report (workflow artifact).')
     return '\n'.join(lines)
 
 
@@ -441,10 +441,7 @@ def gate(path, exceptions_path=None, today=None):
 
 def release_notes(paths):
     lines = ['### Vulnerability scan', '',
-             'Each architecture was scanned with Trivy before release; the full reports and CycloneDX SBOMs are '
-             "attached. A fixable critical or high finding that this app adds, or brings in by updating an "
-             "upstream package, blocks a release; findings upstream's own image already had are reported here "
-             'and fixed upstream.', '']
+             'Both images were scanned with Trivy before release. The full reports and CycloneDX SBOMs are attached.', '']
     for path in paths:
         try:
             with open(path, encoding='utf-8') as f:
@@ -453,7 +450,7 @@ def release_notes(paths):
             continue
         counts = data.get('counts')
         if not counts or data.get('complete') is not True:
-            lines.append(f"- **{data.get('arch', '?')}**: scan incomplete, no counts given "
+            lines.append(f"- {data.get('arch', '?')}: scan incomplete, no counts given "
                          f"({'; '.join(data.get('errors') or ['no report'])})")
             continue
         app, upgrade = counts.get('app', {}), counts.get('upgrade')
@@ -462,7 +459,7 @@ def release_notes(paths):
         high = sum(c['HIGH'] for c in inherited)
         brought = (f"brought in by updating upstream packages: {upgrade.get('CRITICAL', 0)} critical, "
                    f"{upgrade.get('HIGH', 0)} high, {upgrade.get('total', 0)} in all; " if upgrade else '')
-        lines.append(f"- **{data['arch']}**: added by this app: {app.get('CRITICAL', 0)} critical, "
+        lines.append(f"- {data['arch']}: added by this app: {app.get('CRITICAL', 0)} critical, "
                      f"{app.get('HIGH', 0)} high, {app.get('total', 0)} in all; {brought}inherited from upstream: "
                      f"{crit} critical, {high} high, {sum(c['total'] for c in inherited)} in all "
                      f"({sum(c['fixable'] for c in inherited)} with a fix available).")

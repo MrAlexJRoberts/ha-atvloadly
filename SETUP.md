@@ -32,11 +32,11 @@ gh api -X POST repos/OWNER/REPO/environments/release/deployment-branch-policies 
 
 ## 3. First publish, then make the images public
 
-Pushing to `main` starts CI and Publish. When Publish has finished, open **your profile → Packages** and set `atvloadly-haos-amd64` and `atvloadly-haos-aarch64` to public under **Package settings → Change visibility**. GitHub has no API for this.
+Pushing to `main` starts CI and Publish. When Publish has finished, open **Packages** on your profile and set `atvloadly-haos-amd64` and `atvloadly-haos-aarch64` to public under **Package settings > Change visibility**. GitHub has no API for this.
 
 ## 4. Protect main
 
-`.github/rulesets/main.json` only allows changes through a pull request that passes CI. Create it once a pull request has run CI, because a required check that never reports blocks every pull request:
+`.github/rulesets/main.json` only allows changes through a pull request that passes CI. Create it once a pull request has run CI, because a required check that never reports blocks every pull request. The upstream source check only needs a complete scan, whatever it finds:
 
 ```sh
 gh api -X POST repos/OWNER/REPO/rulesets --input .github/rulesets/main.json
@@ -49,7 +49,9 @@ gh api repos/OWNER/REPO/rulesets --jq '.[] | select(.name == "Protect main") | .
 gh api -X PUT repos/OWNER/REPO/rulesets/RULESET_ID --input .github/rulesets/main.json
 ```
 
-Leave CodeQL's default setup off, or GitHub refuses the results of `codeql.yml`. It isn't a required check because it doesn't run on the upstream workflow's pull requests.
+Leave CodeQL's default setup off, or GitHub refuses the results of `codeql.yml`. Both of its checks are required, so let it run on a pull request first too.
+
+A new CodeQL alert in the lines a pull request changes also blocks it, if it's an error or a security alert rated high or critical. That only covers this repository's Python and workflows, not what Trivy or the upstream source scan find.
 
 ## 5. Security settings
 

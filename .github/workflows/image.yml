@@ -169,7 +169,22 @@ jobs:
           PREVIOUS_IMAGE: ${{ steps.previous.outputs.image }}
           BROWSER_PYTHON: ${{ runner.temp }}/browser/bin/python
           BROWSER_SCREENSHOTS: ${{ runner.temp }}/browser-screenshots
+          PERFORMANCE: ${{ runner.temp }}/performance
         run: bash tests/integration/run-integration.sh "$REF"
+
+      # For information, until there's enough history to set a limit.
+      - name: Show the performance figures
+        if: always() && env.NATIVE == 'true'
+        run: cat "$RUNNER_TEMP/performance/performance.md" >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Keep the performance figures
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && env.NATIVE == 'true'
+        with:
+          name: performance-${{ inputs.arch }}
+          path: ${{ runner.temp }}/performance/
+          if-no-files-found: ignore
+          retention-days: 90
 
       - name: Keep the browser screenshots
         if: always() && env.NATIVE == 'true'

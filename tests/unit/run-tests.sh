@@ -3,11 +3,13 @@
 # SC2015: ok() always succeeds, so "test && ok || bad" is a safe if/else.
 # shellcheck disable=SC2016,SC2015
 # Usage: sudo tests/unit/run-tests.sh   (needs nginx, curl, shellcheck, PyYAML)
+# COVERAGE_PYTHON, a Python with coverage.py, also records what the Python tests cover.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 ADDON="$ROOT/atvloadly"
+FUNCTIONS="$ADDON/functions.sh"
 FIXTURES="$ROOT/tests/fixtures"
 WORK="$(mktemp -d)"
 PASS=0
@@ -29,7 +31,8 @@ check() { local desc="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$desc"; else
 C=(curl -s --noproxy '*' --max-time 5)
 
 echo "== Static checks"
-check "shellcheck run-haos.sh" shellcheck -s bash "$ADDON/run-haos.sh"
+check "shellcheck run-haos.sh" shellcheck -s bash -x -P "$ADDON" "$ADDON/run-haos.sh"
+check "shellcheck functions.sh" shellcheck -s bash "$FUNCTIONS"
 check "shellcheck healthcheck.sh" shellcheck -s bash "$ADDON/healthcheck.sh"
 check "shellcheck check-upstream-entrypoint.sh" shellcheck -s sh "$ADDON/check-upstream-entrypoint.sh"
 check "run-haos.sh clears atvloadly's environment overrides before the launch" grep -qx 'unset MCP_ENABLED MCP_TOKEN LISTEN_ADDR CONFIG_FILE' "$ADDON/run-haos.sh"
@@ -43,7 +46,7 @@ check "run-haos.sh starts no service without its own user" no_root_services
 check "shellcheck usbmuxd-service.sh" shellcheck -s bash "$ADDON/usbmuxd-service.sh"
 check "shellcheck usbmuxd-init.sh" shellcheck -s sh "$ADDON/usbmuxd-init.sh"
 check "nothing proxies to or probes a backend TCP port" \
-  bash -c "! grep -En 'BACKEND_PORT|backend-port|127\.0\.0\.1:\{\{|http://127\.0\.0\.1' '$ADDON'/run-haos.sh '$ADDON'/healthcheck.sh '$ADDON'/*.template '$ADDON'/*.py"
+  bash -c "! grep -En 'BACKEND_PORT|backend-port|127\.0\.0\.1:\{\{|http://127\.0\.0\.1' '$ADDON'/run-haos.sh '$FUNCTIONS' '$ADDON'/healthcheck.sh '$ADDON'/*.template '$ADDON'/*.py"
 check "shellcheck repository scripts" bash -c "shellcheck -s bash '$ROOT'/scripts/*.sh '$ROOT'/tests/unit/*.sh '$ROOT'/tests/integration/*.sh"
 check "config.yaml parses" python3 -I -c "import yaml,sys; yaml.safe_load(open(sys.argv[1]))" "$ADDON/config.yaml"
 check "translations parse" python3 -I -c "import yaml,sys; yaml.safe_load(open(sys.argv[1]))" "$ADDON/translations/en.yaml"
@@ -54,10 +57,20 @@ helpers_copied() {
   local name missing=0
   while IFS= read -r name; do
     grep -q "^COPY .*$name" "$ADDON/Dockerfile" && [[ -f "$ADDON/$name" ]] || { echo "not in the image: $name"; missing=1; }
-  done < <(grep -ohE '/usr/local/share/atvloadly/[A-Za-z0-9._-]+' "$ADDON/run-haos.sh" "$ADDON/healthcheck.sh" | xargs -n1 basename | sort -u)
+  done < <(grep -ohE '/usr/local/share/atvloadly/[A-Za-z0-9._-]+' "$ADDON/run-haos.sh" "$FUNCTIONS" "$ADDON/healthcheck.sh" | xargs -n1 basename | sort -u)
   return "$missing"
 }
 check "every helper the start script uses is copied into the image" helpers_copied
+functions_used() {
+  local name unused=0
+  while IFS= read -r name; do
+    # Not grep -q: it stops reading early, which pipefail counts as a failure.
+    [[ "$(cat "$ADDON/run-haos.sh" "$FUNCTIONS" | grep -vE "^(#|$name\(\))" | grep -cw "$name")" != 0 ]] \
+      || { echo "never called: $name"; unused=1; }
+  done < <(sed -nE 's/^([a-z_0-9]+)\(\) \{.*/\1/p' "$FUNCTIONS")
+  return "$unused"
+}
+check "run-haos.sh calls every check in functions.sh" functions_used
 templates_copied() {
   local name missing=0
   while IFS= read -r name; do
@@ -80,7 +93,9 @@ assert set(cfg["arch"]) == {"amd64", "aarch64"}, cfg["arch"]
 PY_OPTS
 
 echo "== Python unit tests"
-check "repo_tool, render-runtime-config and checkers (unittest)" python3 -I "$HERE/test_python.py"
+PY_TESTS=(python3 -I)
+[[ -z "${COVERAGE_PYTHON:-}" ]] || PY_TESTS=("$COVERAGE_PYTHON" -I -m coverage run "--rcfile=$HERE/coverage.ini")
+check "repo_tool, render-runtime-config and checkers (unittest)" "${PY_TESTS[@]}" -m unittest discover -s "$HERE"
 
 echo "== Integration test script"
 # CI runs that script as an ordinary user, who can't read /data once the app has
@@ -187,6 +202,8 @@ check "harden-data: a symlinked accounts.json stops it" \
   hd_refused PlumeImpactor/accounts.json elsewhere/accounts.json 'Sensitive file must not be a symlink'
 check "harden-data: a symlinked lockdown folder stops it" hd_refused lockdown elsewhere/pairing_files 'must not be a symlink'
 check "harden-data: a link inside a pairing folder is left alone, and so is its target" hd_link_inside_records
+check "harden-data: a link among the signing keys stops it" \
+  hd_refused keys/signing-identity.key elsewhere/accounts.json 'Symlink present in protected signing directory'
 hd_parent_link_only() {
   hd_setup
   mkdir -p "$HD/elsewhere/deep"; echo secret > "$HD/elsewhere/deep/accounts.json"; chmod 0644 "$HD/elsewhere/deep/accounts.json"
@@ -491,6 +508,54 @@ mux_service ''
 check "restart: gives up when nothing happens" bash -c "timeout 10 sh '$WORK/usbmuxd-init.sh' restart 2>&1 | grep -q 'not restarted within 2s'"
 check "anything else is refused" bash -c "timeout 10 sh '$WORK/usbmuxd-init.sh' stop; [[ \$? == 2 ]]"
 
+echo "== The usbmuxd service"
+# Stands in for usbmuxd: opens the socket as root, then runs as the user it is given.
+# Like usbmuxd, the command returns once that is done. While $MUX_RUN/stubborn exists,
+# a new one ignores SIGTERM. The service finds it by name, so the name is unique:
+# another run of these tests would stop it otherwise.
+MUX_RUN="$WORK/mux-run"; mkdir -p "$MUX_RUN"; chmod 0711 "$WORK"; chmod 0755 "$MUX_RUN"
+MUX_NAME="usbmuxd$$"
+cat > "$MUX_RUN/$MUX_NAME" <<PY
+#!/usr/bin/python3 -I
+import os, pwd, signal, socket, sys, time
+path = '$MUX_RUN/socket'
+if os.path.exists(path):
+    os.unlink(path)
+s = socket.socket(socket.AF_UNIX); s.bind(path); s.listen()
+if os.path.exists('$MUX_RUN/stubborn'):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+ready, done = os.pipe()
+if os.fork():
+    os.close(done); os.read(ready, 1); os._exit(0)
+user = pwd.getpwnam(sys.argv[sys.argv.index('--user') + 1])
+os.setgid(user.pw_gid); os.setuid(user.pw_uid)
+os.close(done)
+time.sleep(60)
+PY
+chmod 0755 "$MUX_RUN/$MUX_NAME"
+sed -e "s#^DIR=.*#DIR=$MUX_RUN/state-dir#" -e "s#^DAEMON=.*#DAEMON=$MUX_RUN/$MUX_NAME#" -e "s#^SOCKET=.*#SOCKET=$MUX_RUN/socket#" \
+  -e 's/^  stop_usbmuxd 10$/  stop_usbmuxd 1/' "$ADDON/usbmuxd-service.sh" > "$WORK/usbmuxd-service.sh"
+mux_pid() { pgrep -r S,R,D -u 10534 -x "$MUX_NAME"; }
+mux_state() {  # mux_state <what it should become>
+  for _ in $(seq 1 50); do [[ "$(cat "$MUX_RUN/state-dir/state" 2>/dev/null)" == "$1" ]] && return 0; sleep 0.1; done
+  return 1
+}
+mux_restart() {  # mux_restart <the state afterwards>: the old usbmuxd is gone and one new one runs
+  local old new
+  old="$(mux_pid)" && [[ "$old" != *$'\n'* ]] || return 1
+  echo restart > "$MUX_RUN/state-dir/request"
+  mux_state "$1" && new="$(mux_pid)" && [[ "$new" != *$'\n'* && "$new" != "$old" ]]
+}
+touch "$MUX_RUN/stubborn"
+with_accounts bash "$WORK/usbmuxd-service.sh" > "$WORK/mux.log" 2>&1 &
+check "usbmuxd service: starts usbmuxd, which drops to its own user" mux_state '1 ok'
+rm "$MUX_RUN/stubborn"
+check "usbmuxd service: one that ignores SIGTERM is killed and replaced" mux_restart '2 ok'
+check "usbmuxd service: an ordinary one is replaced too" mux_restart '3 ok'
+pkill -TERM -f "^bash $WORK/usbmuxd-service.sh"; wait "$!" 2>/dev/null
+mux_none() { ! mux_pid; }
+check "usbmuxd service: none is left when it stops" mux_none
+
 echo "== AppArmor profile"
 if command -v apparmor_parser >/dev/null 2>&1; then
   sed 's/^profile atvloadly /profile d37c76ea_atvloadly /' "$ADDON/apparmor.txt" > "$WORK/d37c76ea_atvloadly"
@@ -508,14 +573,33 @@ else
 fi
 check "no derived entrypoint is built or run" bash -c "! grep -rq 'entrypoint-haos-secure' '$ADDON'"
 
+echo "== What the AppArmor profile means for the start"
+confined() {  # confined own|atvloadly <require_apparmor> <profile it runs under> <what the log says>
+  local out
+  out="$(bash -c 'set -Eeuo pipefail; source "$0"; log() { echo "$*"; }; fail() { echo "STOP $*"; exit 1; }
+    REQUIRE_APPARMOR="$2" profile="$3" UPSTREAM_PID=1; confinement_of() { echo "$profile"; }
+    "check_$1_profile"; echo STARTED' "$FUNCTIONS" "$1" "$2" "$3")"
+  grep -qF -- "$4" <<<"$out"
+}
+for wrong in '' 'docker-default (enforce)' 'd37c76ea_atvloadly (complain)' 'd37c76ea_atvloadly//nginx (enforce)' 'x_atvloadly2 (enforce)'; do
+  check "require_apparmor: the start script refuses '${wrong:-no profile}'" confined own true "$wrong" "STOP require_apparmor is on, but this app's own"
+  check "without it, '${wrong:-no profile}' is no reason to stop" confined own false "$wrong" STARTED
+done
+check "require_apparmor: the start script accepts its own profile" confined own true 'd37c76ea_atvloadly (enforce)' STARTED
+for wrong in '' 'docker-default (enforce)' 'd37c76ea_atvloadly (enforce)' 'd37c76ea_atvloadly//entrypoint//server (complain)'; do
+  check "require_apparmor: atvloadly under '${wrong:-no profile}' stops the app" confined atvloadly true "$wrong" 'STOP require_apparmor is on, but atvloadly runs'
+  check "without it, that is a warning" confined atvloadly false "$wrong" WARNING
+done
+check "atvloadly under its own profile is logged as enforced" \
+  confined atvloadly true 'd37c76ea_atvloadly//entrypoint//server (enforce)' "this app's own profile is enforced"
+
 echo "== Avahi configuration edit"
-awk '/^grep -qx .\\\[server\\\]. "\$AVAHI_CONF"/{f=1;next} /^log "Avahi: interface/{f=0} f' "$ADDON/run-haos.sh" > "$WORK/avahi-block.sh"
-check "Avahi block extracted from run-haos.sh" grep -q 'disable-publishing' "$WORK/avahi-block.sh"
 for publish in false true; do
   cp "$FIXTURES/avahi-daemon.conf.sample" "$WORK/avahi.conf"
   for _ in 1 2; do
-    AVAHI_CONF="$WORK/avahi.conf" IFACE=enp1s0 USE_IPV4=true USE_IPV6=false PUBLISH=$publish \
-      bash -c 'set -Eeuo pipefail; source "$0"' "$WORK/avahi-block.sh" || bad "Avahi block runs (publish=$publish)"
+    IFACE=enp1s0 USE_IPV4=true USE_IPV6=false PUBLISH=$publish \
+      bash -c 'set -Eeuo pipefail; source "$0"; AVAHI_CONF="$1"; set_avahi_config' "$FUNCTIONS" "$WORK/avahi.conf" \
+      || bad "Avahi config is written (publish=$publish)"
   done
   if [[ $publish == false ]]; then want_dis=yes want_pub=no; else want_dis=no want_pub=yes; fi
   if [[ "$(grep -c '^disable-publishing=' "$WORK/avahi.conf")" == 1 \
@@ -530,10 +614,85 @@ for publish in false true; do
   fi
 done
 
+echo "== The isolation check while the app runs"
+sed -e 's/^ISOLATION_TIMEOUT=.*/ISOLATION_TIMEOUT=1/' -e "s#/usr/local/share/atvloadly/check-backend.py#$WORK/fake-check.py#" \
+  "$FUNCTIONS" > "$WORK/isolation.sh"
+# Each check takes the next answer: ok, bad, crash, hang or killed.
+cat > "$WORK/fake-check.py" <<'PY'
+import os, sys, time
+with open(os.environ['ANSWERS'], 'r+') as f:
+    answer, _, rest = f.read().partition(' ')
+    f.seek(0); f.truncate(); f.write(rest)
+if answer == 'bad':
+    print('listening on TCP', file=sys.stderr); sys.exit(3)
+if answer == 'crash':
+    raise RuntimeError('cannot look')
+if answer == 'hang':
+    time.sleep(30)
+if answer == 'killed':
+    os.kill(os.getpid(), 9)
+PY
+isolation_log() {  # isolation_log <answers>
+  printf '%s ' "$1" > "$WORK/answers"
+  ANSWERS="$WORK/answers" bash -c 'set -Eeuo pipefail; source "$0"
+    log() { echo "$*"; }; fail() { echo "STOP $*"; exit 1; }
+    UPSTREAM_PID=1 BACKEND_SOCKET=/sock
+    for _ in $1; do check_isolation; echo "next in $((ISOLATION_NEXT - SECONDS))"; done; echo RUNNING' "$WORK/isolation.sh" "$1" 2>&1
+}
+isolation() {  # isolation <answers> <what the log has>...
+  local want out
+  out="$(isolation_log "$1")" || true; shift
+  for want in "$@"; do grep -qF -- "$want" <<<"$out" || return 1; done
+}
+isolation_quiet() { [[ "$(isolation_log 'ok ok ok')" == $'next in 300\nnext in 300\nnext in 300\nRUNNING' ]]; }
+isolation_logged_twice() { [[ "$(isolation_log 'crash crash crash crash crash' | grep -c 'could not finish')" == 2 ]]; }
+check "isolation: checked every 300 s, with nothing in the log while it holds" isolation_quiet
+check "isolation: one problem is checked again on the next pass, and doesn't stop the app" \
+  isolation 'bad' 'checking again: listening on TCP' 'next in 0' RUNNING
+check "isolation: a second one does" isolation 'bad bad' 'STOP atvloadly is no longer isolated: listening on TCP'
+check "isolation: a problem that is gone the next time doesn't" isolation 'bad ok bad ok' 'Isolation check passing again' RUNNING
+check "isolation: a check that crashes doesn't stop the app, however often" \
+  isolation 'crash crash crash crash' 'trying again in 60s' 'cannot look' 'next in 60' RUNNING
+check "isolation: one that hangs is cut off, and doesn't either" isolation 'hang hang' 'no result within 1s' 'next in 60' RUNNING
+check "isolation: a killed check isn't reported as a slow one" isolation 'killed' 'killed before it finished' 'next in 60' RUNNING
+check "isolation: that is logged the first and third time only" isolation_logged_twice
+check "isolation: an unfinished check between two problems doesn't hide them" \
+  isolation 'bad crash bad' 'STOP atvloadly is no longer isolated'
+
+echo "== The HTTP check while the app runs"
+sed "s#/usr/local/share/atvloadly/http-health.py#$WORK/fake-http.py#" "$FUNCTIONS" > "$WORK/http.sh"
+# Each check takes the next exit status of http-health.py.
+cat > "$WORK/fake-http.py" <<'PY'
+import os, sys
+with open(os.environ['ANSWERS'], 'r+') as f:
+    answer, _, rest = f.read().partition(' ')
+    f.seek(0); f.truncate(); f.write(rest)
+print('answer', answer); sys.exit(int(answer))
+PY
+http_log() {  # http_log <exit statuses>
+  printf '%s ' "$1" > "$WORK/answers"
+  ANSWERS="$WORK/answers" bash -c 'set -Eeuo pipefail; source "$0"
+    log() { echo "$*"; }; fail() { echo "STOP $*"; exit 1; }; http_state() { echo "state $*"; }
+    AS_PROXY=(env) BACKEND_SOCKET=/sock
+    for _ in $1; do check_http; echo "next in $((HTTP_NEXT - SECONDS))"; done; echo RUNNING' "$WORK/http.sh" "$1" 2>&1
+}
+http_check() {  # http_check <exit statuses> <what the log has>...
+  local want out
+  out="$(http_log "$1")" || true; shift
+  for want in "$@"; do grep -qF -- "$want" <<<"$out" || return 1; done
+}
+http_logged_once() { [[ "$(http_log '3 3 3' | grep -c 'expired signatures')" == 1 ]]; }
+check "HTTP: checked every 300 s while atvloadly answers" http_check '0 0' 'state 300 healthy: answer 0' 'next in 300' RUNNING
+check "HTTP: a failure is tried again in 60 s" http_check '1' 'state 60 failing 1/3: answer 1' 'next in 60' RUNNING
+check "HTTP: three in a row stop the app" http_check '1 1 1' 'STOP atvloadly failed 3 HTTP checks in a row: answer 1'
+check "HTTP: an answer in between starts the count again" http_check '1 1 0 1 1' 'passing again after 2 failure(s)' RUNNING
+check "HTTP: expired apps don't stop it" http_check '3 3 3' 'state 300 expired: answer 3' RUNNING
+check "HTTP: that is logged once" http_logged_once
+check "HTTP: an unknown answer doesn't stop it either" http_check '4 4 4' '3 unexpected answers in a row' RUNNING
+
 echo "== Interface and address detection"
-awk '/^default_route_iface\(\) \{/{f=1} f{print} f && /^\}/{exit}' "$ADDON/run-haos.sh" > "$WORK/route.sh"
 # shellcheck source=/dev/null
-AUTO_IFACE="$(source "$WORK/route.sh"; default_route_iface 4)"
+AUTO_IFACE="$(source "$FUNCTIONS"; default_route_iface 4)"
 check "auto interface resolves to an existing interface (${AUTO_IFACE:-none})" test -n "$AUTO_IFACE" -a -e "/sys/class/net/$AUTO_IFACE"
 printf 'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\nend0\t0010A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n' > "$WORK/route-v6only"
 printf '00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200       lo\n' > "$WORK/ipv6-route"
@@ -541,42 +700,56 @@ printf 'fe800000000000000000000000000000 40 00000000000000000000000000000000 00 
 cp "$WORK/ipv6-route" "$WORK/ipv6-route-none"
 printf '00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000003 00000000 00450003     end0\n' >> "$WORK/ipv6-route"
 check "default route: no IPv4 default in an IPv6-only table" \
-  bash -c "source '$WORK/route.sh'; [[ -z \"\$(default_route_iface 4 '$WORK/route-v6only')\" ]]"
+  bash -c "source '$FUNCTIONS'; [[ -z \"\$(default_route_iface 4 '$WORK/route-v6only')\" ]]"
 check "default route: IPv6 ::/0 found, the kernel's lo entry skipped" \
-  bash -c "source '$WORK/route.sh'; [[ \"\$(default_route_iface 6 '$WORK/ipv6-route')\" == end0 ]]"
+  bash -c "source '$FUNCTIONS'; [[ \"\$(default_route_iface 6 '$WORK/ipv6-route')\" == end0 ]]"
 check "default route: nothing when neither family has one" \
-  bash -c "source '$WORK/route.sh'; [[ -z \"\$(default_route_iface 6 '$WORK/ipv6-route-none')\" && -z \"\$(default_route_iface 4 /nonexistent)\" ]]"
+  bash -c "source '$FUNCTIONS'; [[ -z \"\$(default_route_iface 6 '$WORK/ipv6-route-none')\" && -z \"\$(default_route_iface 4 /nonexistent)\" ]]"
 route_under_errexit() {  # the start script's loop, under set -e, with missing tables
-  bash -c "set -Eeuo pipefail; source '$WORK/route.sh'
+  bash -c "set -Eeuo pipefail; source '$FUNCTIONS'
     for family in 4 6; do IFACE=\"\$(default_route_iface \$family /nonexistent/\$family)\"; [[ -z \"\$IFACE\" ]] || break; done
     [[ -z \"\$IFACE\" ]] && echo reached-the-error-message"
 }
 check "default route: a missing table is no route, even under set -e" \
-  bash -c "$(declare -f route_under_errexit); WORK='$WORK' route_under_errexit | grep -qx reached-the-error-message"
+  bash -c "$(declare -f route_under_errexit); FUNCTIONS='$FUNCTIONS' route_under_errexit | grep -qx reached-the-error-message"
 check "default route: IPv6 found when the IPv4 table is missing, under set -e" \
-  bash -c "set -e; source '$WORK/route.sh'; [[ -z \"\$(default_route_iface 4 /nonexistent)\" ]]; [[ \"\$(default_route_iface 6 '$WORK/ipv6-route')\" == end0 ]]"
+  bash -c "set -e; source '$FUNCTIONS'; [[ -z \"\$(default_route_iface 4 /nonexistent)\" ]]; [[ \"\$(default_route_iface 6 '$WORK/ipv6-route')\" == end0 ]]"
 check "machine ID is written through mktemp, not a fixed path" \
   bash -c "grep -q 'mktemp /data/.machine-id.XXXXXX' '$ADDON/run-haos.sh' && ! grep -q '> /data/machine-id.new' '$ADDON/run-haos.sh'"
-awk '/^detect_ingress_host\(\) \{/{f=1} f{print} f && /^\}/{exit}' "$ADDON/run-haos.sh" > "$WORK/detect.sh"
-sed 's/b.hassio./b"lo"/' "$WORK/detect.sh" > "$WORK/detect-lo.sh"
+sed 's/b.hassio./b"lo"/' "$FUNCTIONS" > "$WORK/detect-lo.sh"
 check "bridge address detection reads an interface address (lo -> 127.0.0.1)" \
   bash -c "source '$WORK/detect-lo.sh'; [[ \"\$(detect_ingress_host)\" == 127.0.0.1 ]]"
-sed 's/b.hassio./b"nosuchif0"/' "$WORK/detect.sh" > "$WORK/detect-none.sh"
+sed 's/b.hassio./b"nosuchif0"/' "$FUNCTIONS" > "$WORK/detect-none.sh"
 check "bridge address detection fails cleanly for a missing interface" \
   bash -c "source '$WORK/detect-none.sh'; ! detect_ingress_host"
-awk '/^wait_for_ingress_host\(\) \{/{f=1} f{print} f && /^\}/{exit}' "$ADDON/run-haos.sh" > "$WORK/wait.sh"
 check "bridge wait returns the address as soon as it exists" \
-  bash -c "log() { :; }; INGRESS_WAIT_SECONDS=5; source '$WORK/detect-lo.sh'; source '$WORK/wait.sh'; [[ \"\$(wait_for_ingress_host)\" == 127.0.0.1 ]]"
+  bash -c "source '$WORK/detect-lo.sh'; INGRESS_WAIT_SECONDS=5; [[ \"\$(wait_for_ingress_host)\" == 127.0.0.1 ]]"
 check "bridge wait gives up after its deadline" \
-  bash -c "log() { :; }; INGRESS_WAIT_SECONDS=2; source '$WORK/detect-none.sh'; source '$WORK/wait.sh'; start=\$SECONDS; ! wait_for_ingress_host && (( SECONDS - start >= 2 && SECONDS - start <= 4 ))"
-awk '/^port_in_use\(\) \{/{f=1} f{print} f && /^\}/{exit}' "$ADDON/run-haos.sh" > "$WORK/port.sh"
+  bash -c "source '$WORK/detect-none.sh'; INGRESS_WAIT_SECONDS=2; start=\$SECONDS; ! wait_for_ingress_host && (( SECONDS - start >= 2 && SECONDS - start <= 4 ))"
 python3 -I -c 'import socket, time; s = socket.socket(); s.bind(("127.0.0.1", 18791)); s.listen(); time.sleep(20)' & PIDS+=($!)
 sleep 0.5
-check "port check: a listener counts as in use" bash -c "source '$WORK/port.sh'; port_in_use 127.0.0.1 18791"
-check "port check: a free port does not" bash -c "source '$WORK/port.sh'; port_in_use 127.0.0.1 18792; [[ \$? == 1 ]]"
-check "port check: an address it cannot bind is not reported as in use" bash -c "source '$WORK/port.sh'; port_in_use 203.0.113.9 18792; [[ \$? == 2 ]]"
+check "port check: a listener counts as in use" bash -c "source '$FUNCTIONS'; port_in_use 127.0.0.1 18791"
+check "port check: a free port does not" bash -c "source '$FUNCTIONS'; port_in_use 127.0.0.1 18792; [[ \$? == 1 ]]"
+check "port check: an address it cannot bind is not reported as in use" bash -c "source '$FUNCTIONS'; port_in_use 203.0.113.9 18792; [[ \$? == 2 ]]"
 check "no all-interfaces fallback for the Ingress listener" \
   bash -c "! grep -Eq 'INGRESS_LISTEN=[\"]?18099|listen 18099|0\\.0\\.0\\.0:18099' '$ADDON/run-haos.sh'"
+
+echo "== How a service ended"
+died() {  # died <name> <message> <what the service does>
+  local out
+  out="$(bash -c 'set -Eeuo pipefail; source "$0"; fail() { echo "$*"; exit 1; }
+    bash -c "$2" & pid=$!
+    while kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
+    service_died "$1:$pid" unexpectedly' "$FUNCTIONS" "$1" "$3" 2>/dev/null)"
+  [[ "$out" == "$2" ]]
+}
+check "an exit status is reported as it is" died Avahi 'Avahi exited unexpectedly (status 3)' 'exit 3'
+check "so is a clean exit" died Avahi 'Avahi exited unexpectedly (status 0)' 'exit 0'
+check "a killed service names the signal, and nothing about why" \
+  died atvloadly 'atvloadly exited unexpectedly (status 137, as after SIGKILL)' 'kill -KILL $$'
+check "a crash names its signal" died atvloadly 'atvloadly exited unexpectedly (status 139, as after SIGSEGV)' 'kill -SEGV $$'
+check "a high status that is no signal isn't called one" died usbmuxd 'usbmuxd exited unexpectedly (status 255)' 'exit 255'
+check "D-Bus has no status to give" died D-Bus 'D-Bus exited unexpectedly' 'exit 3'
 
 echo "== Nginx gateway"
 mkdir -p "$WORK/www/assets"

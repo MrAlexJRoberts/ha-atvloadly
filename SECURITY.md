@@ -2,11 +2,7 @@
 
 ## Reporting a vulnerability
 
-Please report security problems privately, through GitHub's private vulnerability reporting:
-
-**[Report a vulnerability](https://github.com/MrAlexJRoberts/ha-atvloadly/security/advisories/new)** (or the **Security** tab → **Report a vulnerability**).
-
-Do not open a public issue, pull request or discussion for a vulnerability until a fix has been released.
+Report vulnerabilities through [GitHub's private vulnerability reporting](https://github.com/MrAlexJRoberts/ha-atvloadly/security/advisories/new). Do not open a public issue, pull request or discussion until a fix has been released.
 
 Include the app version, what an attacker needs and can do, and steps to reproduce it. You should hear back within 7 days. When the fix is released I'll publish an advisory crediting you, unless you'd rather not be named.
 
@@ -34,7 +30,7 @@ Use `atvloadly-haos-aarch64` on 64-bit Arm, and the version you have installed. 
 
 ## Known vulnerabilities
 
-Each release comes with an SBOM and a scan report for both images, and the latest release is scanned again every day. Issues labelled `security-scan` track what needs doing.
+Each release comes with an SBOM and a scan report for both images, and the latest release is scanned again every day. Issues labelled `security-scan` track the findings to act on.
 
 A release is blocked by a critical or high vulnerability in a package this app adds or updates, if there's a fix for it. Most findings are inherited from upstream's image and don't block one. The important ones are assessed in `.github/inherited-assessments.json`.
 

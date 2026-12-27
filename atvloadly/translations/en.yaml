@@ -18,14 +18,17 @@ configuration:
     name: "Detailed Avahi diagnostics"
     description: "Enable extra discovery diagnostics."
   suppress_avahi_invalid_interface_logs:
-    name: "Hide invalid-interface warning spam"
-    description: "Suppress only the exact repetitive Avahi warning."
+    name: "Hide repeated invalid-interface warnings"
+    description: "Hides only Avahi's repeated \"Received packet from invalid interface.\" warning."
   avahi_startup_wait_seconds:
     name: "Avahi startup timeout (seconds)"
-    description: "Maximum time (1–15 seconds) to wait for Avahi to create its socket. Startup continues as soon as it appears."
+    description: "Maximum time to wait for Avahi to create its socket, from 1 to 15. Startup continues as soon as it appears."
   mcp_enabled:
     name: "Allow AI agent (MCP) access"
     description: "Serves atvloadly's MCP endpoint, whose tools can install and refresh apps, at /mcp on the MCP port of this machine's loopback; nothing else of atvloadly is reachable there. It is never reachable through Ingress. Needs an MCP token: without one, MCP stays off. Leave off unless an agent on this host needs it."
   mcp_token:
     name: "MCP token"
     description: "Token MCP clients must send as \"Authorization: Bearer <token>\". At least 16 characters with no spaces; for example, generate one with openssl rand -hex 24."
+  require_apparmor:
+    name: "Require AppArmor"
+    description: "Refuse to start unless this app's own AppArmor profile is enforced. Off by default: without the profile the app starts and logs a warning."

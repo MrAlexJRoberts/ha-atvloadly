@@ -6,7 +6,7 @@ upstream_source.py summary --tag vX.Y.Z [--commit SHA] [--image REF@DIGEST]
                            [--npm npm-audit.json] [--npm-prod npm-audit-prod.json]
                            [--govulncheck govulncheck.json] [--tools tools.json]
                            [--errors FILE] --markdown OUT.md --counts OUT.json
-upstream_source.py release-notes COUNTS.json
+upstream_source.py release-notes COUNTS.json [--sbom sbom-ARCH.cdx.json ...]
 
 Covers what the image scan can't see: the npm packages bundled into the web UI,
 and which Go advisories are in code that is called. Standard library advisories
@@ -25,6 +25,8 @@ LEVELS = ('called', 'imported', 'required')
 PLATFORMS = ('linux/amd64', 'linux/arm64')
 COMMIT_RE = re.compile(r'[0-9a-f]{40}')
 MIN_ABBREV = 12
+BINARY = 'usr/bin/atvloadly'
+MODULE = 'github.com/bitxeno/atvloadly'
 
 
 def npm_summary(path):
@@ -115,8 +117,68 @@ def govulncheck_summary(path):
             entry['level'] = level
     info = {'scanner_version': config.get('scanner_version', ''), 'db': config.get('db', ''),
             'db_last_modified': config.get('db_last_modified', ''), 'go_version': sboms[0].get('go_version', ''),
-            'modules': len(sboms[0]['modules'])}
+            'modules': len(sboms[0]['modules']),
+            'module_versions': {m['path']: m.get('version', '') for m in sboms[0]['modules'] if m.get('path')}}
     return sorted(found.values(), key=lambda e: (LEVELS.index(e['level']), e['id'])), info
+
+
+def binary_modules(sbom):
+    """{module: version} that Go recorded in the image's atvloadly binary."""
+    components = {c.get('bom-ref'): c for c in sbom.get('components') or []}
+    links = {d.get('ref'): d.get('dependsOn') or [] for d in sbom.get('dependencies') or []}
+    binary = [ref for ref, c in components.items() if c.get('type') == 'application' and c.get('name') == BINARY]
+    if len(binary) != 1:
+        raise ValueError(f'the SBOM has {len(binary)} entries for /{BINARY}')
+    seen, todo = set(), [binary[0]]
+    while todo:
+        for ref in links.get(todo.pop(), []):
+            if ref not in seen:
+                seen.add(ref)
+                todo.append(ref)
+    modules = {components[r]['name']: components[r].get('version', '') for r in seen
+               if str(components.get(r, {}).get('purl', '')).startswith('pkg:golang/')}
+    if MODULE not in modules:
+        raise ValueError(f'the SBOM lists no Go modules for /{BINARY}')
+    return modules
+
+
+def module_problems(tag, scanned, shipped):
+    """How the shipped modules differ from the scanned ones. The commit isn't needed."""
+    problems = []
+    # Go adds "+dirty" if the checkout had changes, which upstream's release builds have.
+    if shipped[MODULE].removesuffix('+dirty') != tag:
+        problems.append(f'it is {shipped[MODULE]}, not {tag}')
+    for name, version in sorted(shipped.items()):
+        if name not in (MODULE, 'stdlib') and scanned.get(name) != version:
+            problems.append(f"{name} {version} (scanned: {scanned.get(name) or 'not there'})")
+    return problems
+
+
+def module_notes(data, sboms):
+    scanned = (data.get('go_scan') or {}).get('module_versions')
+    lines = []
+    for path in sboms:
+        name = os.path.basename(path).removeprefix('sbom-').removesuffix('.cdx.json')
+        try:
+            if not scanned:
+                raise ValueError('the scan lists no modules')
+            with open(path, encoding='utf-8') as f:
+                shipped = binary_modules(json.load(f))
+        except (OSError, ValueError, AttributeError, KeyError, TypeError) as err:
+            lines.append(f'- Go modules in the {name} binary: could not be compared with the scanned source: {err}')
+            continue
+        problems = module_problems(data.get('tag'), scanned, shipped)
+        built = f"{len(shipped) - ('stdlib' in shipped)} modules, built with Go {shipped.get('stdlib', '?').lstrip('v')}"
+        if problems:
+            more = f' and {len(problems) - 10} more' if len(problems) > 10 else ''
+            lines.append(f"- **Go modules in the {name} binary differ from the scanned source** ({built}): "
+                         + ', '.join(problems[:10]) + more)
+        else:
+            lines.append(f'- Go modules in the {name} binary: the same versions as in the scanned source ({built}).')
+    if sboms:
+        lines.append('- Those are the versions Go recorded in the binary. They are not provenance: upstream built it, and does not '
+                     'attest its builds.')
+    return lines
 
 
 def image_labels(config):
@@ -258,7 +320,7 @@ def summary(args):
                   f"not called, {len(by_level['required'])} required only.")
         if go:
             md += ['', '| Advisory | Module | Version | Fixed in | Level |', '|---|---|---|---|---|']
-            md += [f"| {e['id']} | {e['module']} | {e['version']} | {e['fixed'] or '—'} | {e['level']} |" for e in go]
+            md += [f"| {e['id']} | {e['module']} | {e['version']} | {e['fixed'] or 'none yet'} | {e['level']} |" for e in go]
         md.append('')
     md.append("These are upstream's dependencies: reported here, fixed upstream, and not a reason to block a release.")
     with open(args.markdown, 'w', encoding='utf-8') as f:
@@ -271,7 +333,7 @@ def summary(args):
     return 0
 
 
-def release_notes(path):
+def release_notes(path, sboms=()):
     try:
         with open(path, encoding='utf-8') as f:
             data = json.load(f)
@@ -302,7 +364,8 @@ def release_notes(path):
                      + (f" ({', '.join(called)})" if called else '')
                      + f", {sum(e['level'] == 'imported' for e in go)} imported but not called, "
                      f"{sum(e['level'] == 'required' for e in go)} required only. Standard library: see the image scan.")
-    lines.append('- The raw reports are attached. These are reported to upstream and do not block a release.')
+    lines += module_notes(data, sboms)
+    lines.append("- The raw reports are attached. Findings in upstream's dependencies do not block a release.")
     print('\n'.join(lines))
     return 0
 
@@ -325,8 +388,9 @@ def main(argv=None):
     s.add_argument('--counts', required=True)
     r = sub.add_parser('release-notes')
     r.add_argument('counts')
+    r.add_argument('--sbom', action='append', default=[], help="an image's SBOM, to compare its Go modules")
     args = parser.parse_args(argv)
-    return summary(args) if args.cmd == 'summary' else release_notes(args.counts)
+    return summary(args) if args.cmd == 'summary' else release_notes(args.counts, args.sbom)
 
 
 if __name__ == '__main__':

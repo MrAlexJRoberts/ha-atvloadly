@@ -11,6 +11,8 @@
 #   REQUIRE_CONFINEMENT=1  fail instead of skipping when confinement_check.py
 #                          can't run (it needs root and a C compiler)
 #   PREVIOUS_IMAGE         also update from this release and go back to it
+#   PERFORMANCE            also measure this image, and PREVIOUS_IMAGE the same way,
+#                          and write a table and JSON files to this folder
 #   BROWSER_PYTHON         also load the web UI, with this Python's Playwright
 #                          (BROWSER_EXECUTABLE, BROWSER_SCREENSHOTS)
 set -euo pipefail
@@ -44,11 +46,11 @@ cleanup() {
     log "App log (last 200 lines)"
     docker logs --tail 200 "$APP" 2>&1 || true
   fi
-  docker rm -f "$APP" "$APP-nobridge" "$APP-neighbour" "$APP-supervisor" >/dev/null 2>&1 || true
+  docker rm -f "$APP" "$APP-refused" "$APP-neighbour" "$APP-supervisor" >/dev/null 2>&1 || true
   rm -f "$SV_CONF"
   docker network rm "$NET" >/dev/null 2>&1 || true
-  # The app has taken ownership of /data.
-  docker run --rm -v "$DATA:/data" --entrypoint chown "$IMAGE" -R "$(id -u):$(id -g)" /data >/dev/null 2>&1 || true
+  # The app has taken ownership of its data folders.
+  docker run --rm -v "$DATA:/data" -v "$WORK:/work" --entrypoint chown "$IMAGE" -R "$(id -u):$(id -g)" /data /work >/dev/null 2>&1 || true
   rm -rf "$DATA" "$WORK" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -97,6 +99,41 @@ start_app() {
     sleep 2
   done
   if [[ "$ready" == true ]]; then pass "app reached READY"; else fail "app did not reach READY within 240 s"; exit 1; fi
+}
+
+# stops_the_app <case> <its error> <seconds> <shell command in the app>
+stops_the_app() {
+  local start elapsed state
+  start=$(date +%s)
+  docker exec "$APP" sh -c "$4"
+  for _ in $(seq 1 "$3"); do
+    [[ "$(docker inspect --format '{{.State.Running}}' "$APP")" == false ]] && break
+    sleep 1
+  done
+  elapsed=$(( $(date +%s) - start ))
+  state="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$APP")"
+  if [[ "$state" == "false "[1-9]* ]] && app_log_has "ERROR: $2"; then
+    pass "$1 stopped the app within ${elapsed}s, and the log says so (running/exit: $state)"
+  else
+    fail "$1 (running/exit: $state, ${elapsed}s)"
+  fi
+  docker rm -f "$APP" >/dev/null
+}
+
+# start_checking <interval>=<seconds>...: with the start script checking more often
+start_checking() {
+  local args=() interval functions=/usr/local/share/atvloadly/functions.sh
+  for interval in "$@"; do args+=(-e "s/^${interval%=*}=[0-9]*\$/$interval/"); done
+  docker rm -f "$APP" >/dev/null 2>&1 || true
+  docker run --rm --entrypoint sed "$IMAGE" 's/^  sleep 15 &$/  sleep 1 \&/' /run-haos.sh > "$WORK/fast.sh"
+  docker run --rm --entrypoint sed "$IMAGE" "${args[@]}" "$functions" > "$WORK/fast-functions.sh"
+  chmod 0755 "$WORK/fast.sh"
+  chmod 0644 "$WORK/fast-functions.sh"
+  local fast=(-v "$WORK/fast.sh:/run-haos.sh:ro" -v "$WORK/fast-functions.sh:$functions:ro")
+  [[ "$(docker run --rm -v "$WORK:/fast:ro" --entrypoint sh "$IMAGE" -c \
+       "diff /run-haos.sh /fast/fast.sh; diff $functions /fast/fast-functions.sh" | grep -c '^>')" == $(($# + 1)) ]] \
+    || fail "the start script's intervals are not where this test expects them"
+  start_app "${fast[@]}"
 }
 
 stop_app() {
@@ -154,22 +191,67 @@ confinement_check() {
 kernel_log() { "${HOST_ROOT[@]}" dmesg; }
 [[ -z "$CONFINE" || -z "${APPARMOR_PROFILE:-}" ]] || kernel_log > "$WORK/kernel-before"
 
-log "Start without the hassio bridge"
-docker run -d --name "$APP-nobridge" --network "$NET" --ip 172.30.32.11 -v "$DATA:/data" "${SUPERVISOR_OPTS[@]}" "$IMAGE" >/dev/null
-for _ in $(seq 1 60); do
-  [[ "$(docker inspect --format '{{.State.Running}}' "$APP-nobridge")" == false ]] && break
-  sleep 1
+log "What the app refuses to start with"
+ON_BRIDGE=(--network "name=$NET,ip=172.30.32.11,driver-opt=com.docker.network.endpoint.ifname=hassio")
+# refuses_to_start <case> <its error> <what it must not have got to> [docker run args...]
+refuses_to_start() {
+  local what="$1" error="$2" too_far="$3" text state
+  shift 3
+  docker run -d --name "$APP-refused" -v "${START_DATA:-$DATA}:/data" "$@" "$IMAGE" >/dev/null
+  for _ in $(seq 1 120); do
+    [[ "$(docker inspect --format '{{.State.Running}}' "$APP-refused")" == false ]] && break
+    sleep 1
+  done
+  text="$(docker logs "$APP-refused" 2>&1)"
+  state="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$APP-refused")"
+  docker rm -f "$APP-refused" >/dev/null
+  if [[ "$state" == "false "[1-9]* ]] && grep -qF -- "ERROR: $error" <<<"$text" && ! grep -qF -- "$too_far" <<<"$text"; then
+    pass "$what (running/exit: $state)"
+  else
+    fail "$what (running/exit: $state)"
+    tail -20 <<<"$text"
+  fi
+}
+# Docker's own profile, or none if this machine has no AppArmor.
+mkdir -p "$WORK/strict"
+printf '{"require_apparmor": true}' > "$WORK/strict/options.json"
+START_DATA="$WORK/strict" refuses_to_start "require_apparmor without the app's profile" \
+  "require_apparmor is on, but this app's own AppArmor profile isn't enforced" 'Setting the owners and permissions of /data' \
+  --security-opt seccomp=unconfined "${ON_BRIDGE[@]}"
+[[ "$(ls -A "$WORK/strict")" == options.json ]] && pass "require_apparmor: /data was left alone" || fail "require_apparmor: /data was changed"
+
+refuses_to_start "no hassio bridge" 'No IPv4 address on the hassio bridge' 'Starting Ingress proxy' \
+  "${SUPERVISOR_OPTS[@]}" --network "$NET" --ip 172.30.32.11
+
+mkdir -p "$WORK/linked"
+printf '{}' > "$WORK/linked/options.json"
+ln -s /etc "$WORK/linked/PlumeImpactor"
+START_DATA="$WORK/linked" refuses_to_start "a symlink where the account sessions belong" \
+  'The data folder could not be locked down' 'Starting private D-Bus' "${SUPERVISOR_OPTS[@]}" "${ON_BRIDGE[@]}"
+
+docker run -d --name "$APP-neighbour" "${ON_BRIDGE[@]}" --entrypoint python3 "$IMAGE" -I -c '
+import socket, time
+s = socket.create_server(("0.0.0.0", 18099))
+time.sleep(300)' >/dev/null
+refuses_to_start "another app on the Ingress port" 'Port 18099 on 172.30.32.11 is already in use' 'Starting Ingress proxy' \
+  "${SUPERVISOR_OPTS[@]}" --network "container:$APP-neighbour"
+docker rm -f "$APP-neighbour" >/dev/null
+
+# Ready, but without having opened the socket.
+printf '#!/bin/sh\nwhile :; do :; done\n' > "$WORK/entrypoint.sh"
+printf 'print("vX")\n' > "$WORK/ready.py"
+chmod 0755 "$WORK/entrypoint.sh"
+refuses_to_start "a backend socket it can't take over" 'Cannot take over the backend socket' 'READY:' \
+  "${SUPERVISOR_OPTS[@]}" "${ON_BRIDGE[@]}" -v "$WORK/entrypoint.sh:/entrypoint.sh:ro" \
+  -v "$WORK/ready.py:/usr/local/share/atvloadly/http-health.py:ro"
+
+for code in 3 1; do
+  printf 'import sys\nprint("made up", file=sys.stderr)\nsys.exit(%s)\n' "$code" > "$WORK/check-$code.py"
 done
-nobridge_log="$(docker logs "$APP-nobridge" 2>&1)"
-nobridge_code="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$APP-nobridge")"
-docker rm -f "$APP-nobridge" >/dev/null
-if [[ "$nobridge_code" == "false "[1-9]* ]] && grep -q 'No IPv4 address on the hassio bridge' <<<"$nobridge_log" \
-   && ! grep -q 'Starting Ingress proxy' <<<"$nobridge_log"; then
-  pass "without a hassio bridge the app refuses to start (running/exit: $nobridge_code)"
-else
-  fail "without a hassio bridge (running/exit: $nobridge_code)"
-  printf '%s\n' "$nobridge_log" | tail -20
-fi
+refuses_to_start "atvloadly not isolated" 'atvloadly is not isolated as expected: made up' 'READY:' \
+  "${SUPERVISOR_OPTS[@]}" "${ON_BRIDGE[@]}" -v "$WORK/check-3.py:/usr/local/share/atvloadly/check-backend.py:ro"
+refuses_to_start "an isolation check that can't finish at startup" 'atvloadly is not isolated as expected: made up' 'READY:' \
+  "${SUPERVISOR_OPTS[@]}" "${ON_BRIDGE[@]}" -v "$WORK/check-1.py:/usr/local/share/atvloadly/check-backend.py:ro"
 
 log "Saved config and environment that try to open a port"
 docker run --rm -v "$DATA:/data" --entrypoint python3 "$IMAGE" -I -c '
@@ -360,11 +442,12 @@ import json, sys
 path = "/data/options.json"
 with open(path) as f:
     options = json.load(f)
-options.update(mcp_enabled=True, mcp_token=sys.argv[1])
+options.update(mcp_enabled=True, mcp_token=sys.argv[1], require_apparmor=bool(sys.argv[2]))
 with open(path, "w") as f:
     json.dump(options, f, indent=2)
-' "$MCP_TOKEN"
+' "$MCP_TOKEN" "${APPARMOR_PROFILE:-}"
 start_app
+[[ -z "${APPARMOR_PROFILE:-}" ]] || pass "require_apparmor: the app starts under its own profile"
 docker exec -e TOKEN="$MCP_TOKEN" "$APP" python3 -I -c '
 import os, yaml
 cfg = yaml.safe_load(open("/run/atvloadly-secure-config.yaml"))
@@ -427,20 +510,22 @@ fi
 docker rm -f "$APP" >/dev/null
 start_app
 
+log "HTTP checks that fail while the app runs"
+start_checking HTTP_INTERVAL=2 HTTP_RETRY=1 HTTP_TIMEOUT=2
+stops_the_app "an atvloadly that stopped answering" 'atvloadly failed 3 HTTP checks in a row' 60 'pkill -STOP -x atvloadly'
+start_app
+
 log "A service that dies stops the app"
-start=$(date +%s)
-docker exec "$APP" sh -c 'kill "$(cat /run/avahi-daemon/pid)"'
-for _ in $(seq 1 40); do
-  [[ "$(docker inspect --format '{{.State.Running}}' "$APP")" == false ]] && break
-  sleep 1
-done
-elapsed=$(( $(date +%s) - start ))
-code="$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$APP")"
-if [[ "$code" == "false "[1-9]* ]] && app_log_has 'ERROR: Avahi exited unexpectedly'; then
-  pass "killing Avahi stopped the app within ${elapsed}s and named it (running/exit: $code)"
-else
-  fail "after killing Avahi (running/exit: $code, ${elapsed}s)"
-fi
+stops_the_app "a killed Avahi" 'Avahi exited unexpectedly (status ' 40 'pkill -x avahi-daemon'
+start_app
+stops_the_app "a killed atvloadly" 'atvloadly exited unexpectedly (status 137, as after SIGKILL)' 40 'pkill -KILL -x atvloadly'
+
+log "The repeated isolation check"
+start_checking ISOLATION_INTERVAL=2 ISOLATION_RETRY=2
+sleep 10
+! app_log_has 'Isolation check' && pass "repeated isolation checks find nothing on a healthy app" || fail "isolation check on a healthy app"
+# A socket mode the check doesn't allow, set the way only root could.
+stops_the_app "a backend socket open to others" 'atvloadly is no longer isolated: ' 30 "chmod 0666 $SOCK"
 
 if [[ -n "${PREVIOUS_IMAGE:-}" ]]; then
   log "Update from the previous release ($PREVIOUS_IMAGE)"
@@ -493,6 +578,43 @@ assert cfg["mcp"]["enabled"] is False, cfg.get("mcp")
   rm -rf "$UPGRADE_DATA" 2>/dev/null || true
 else
   echo "SKIP  update from the previous release (set PREVIOUS_IMAGE)"
+fi
+
+if [[ -n "${PERFORMANCE:-}" ]]; then
+  # Only the upload can fail. What's normal for the figures isn't known yet.
+  log "A 1 GiB upload, and performance"
+  mkdir -p "$PERFORMANCE"
+  measured=()
+  measure() {  # measure <name>: of the app that start_app started
+    local rc=0
+    sleep 15
+    python3 -I "$HERE/performance.py" measure --container "$APP" --out "$PERFORMANCE/$1.json" -- \
+      docker run --rm --network "$NET" --ip 172.30.32.2 -v "$HERE:/checks:ro" --entrypoint python3 "$IMAGE" -I \
+      /checks/ingress_check.py --base "http://$APP_IP:18099" --ingress-path "$INGRESS_PATH" --upload 1024 || rc=$?
+    case "$rc" in
+      0) pass "a 1 GiB upload gets through the Ingress proxy ($1)"; measured+=("$PERFORMANCE/$1.json") ;;
+      3) echo "SKIP  performance ($1): it could not be measured" ;;
+      *) fail "a 1 GiB upload ($1)" ;;
+    esac
+  }
+  for name in previous this; do
+    [[ "$name" == this || -n "${PREVIOUS_IMAGE:-}" ]] || continue
+    docker rm -f "$APP" >/dev/null 2>&1 || true
+    mkdir -p "$WORK/performance-$name"
+    printf '{}' > "$WORK/performance-$name/options.json"
+    if [[ "$name" == previous ]]; then
+      START_DATA="$WORK/performance-$name" START_IMAGE="$PREVIOUS_IMAGE" start_app
+    else
+      START_DATA="$WORK/performance-$name" start_app
+    fi
+    measure "$name"
+    left="$(docker run --rm -v "$WORK/performance-$name:/data" --entrypoint find "$IMAGE" /data/tmp -type f -size +1M)"
+    [[ -z "$left" ]] && pass "nothing of the upload is left behind ($name)" || fail "left behind after the upload: $left"
+  done
+  docker rm -f "$APP" >/dev/null 2>&1 || true
+  if (( ${#measured[@]} )); then
+    python3 -I "$HERE/performance.py" table "${measured[@]}" | tee "$PERFORMANCE/performance.md" || true
+  fi
 fi
 
 if [[ -n "$CONFINE" && -n "${APPARMOR_PROFILE:-}" ]]; then

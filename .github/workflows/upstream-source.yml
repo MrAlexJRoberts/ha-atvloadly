@@ -1,7 +1,7 @@
 name: Upstream source
 
-# Upstream's findings never fail this, but an incomplete scan does. Publish doesn't
-# wait for it.
+# Required to merge. Upstream's findings never fail this, but an incomplete scan
+# does. Publish doesn't wait for it.
 
 on:
   workflow_call:

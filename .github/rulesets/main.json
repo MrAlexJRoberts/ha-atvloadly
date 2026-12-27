@@ -13,6 +13,14 @@
     { "type": "deletion" },
     { "type": "non_fast_forward" },
     {
+      "type": "code_scanning",
+      "parameters": {
+        "code_scanning_tools": [
+          { "tool": "CodeQL", "security_alerts_threshold": "high_or_higher", "alerts_threshold": "errors" }
+        ]
+      }
+    },
+    {
       "type": "pull_request",
       "parameters": {
         "required_approving_review_count": 0,
@@ -28,6 +36,7 @@
         "strict_required_status_checks_policy": true,
         "required_status_checks": [
           { "context": "Unit / Lint and unit tests", "integration_id": 15368 },
+          { "context": "Upstream source / Dependency report", "integration_id": 15368 },
           { "context": "Image (amd64) / Build, test and scan", "integration_id": 15368 },
           { "context": "Image (aarch64) / Build, test and scan", "integration_id": 15368 },
           { "context": "Blueprint / Home Assistant (refuses it)", "integration_id": 15368 },
@@ -35,6 +44,8 @@
           { "context": "Blueprint / Home Assistant (recent)", "integration_id": 15368 },
           { "context": "Blueprint / Setup guide", "integration_id": 15368 },
           { "context": "Security lint / Bandit", "integration_id": 15368 },
+          { "context": "Analyse (python)", "integration_id": 15368 },
+          { "context": "Analyse (actions)", "integration_id": 15368 },
           { "context": "Security lint / Gitleaks", "integration_id": 15368 }
         ]
       }

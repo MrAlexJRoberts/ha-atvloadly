@@ -350,9 +350,7 @@ jobs:
               provenance+=("- $arch: built before images were attested, so there is no attestation.")
             fi
           done
-          provenance+=('' 'To check an image yourself, with the GitHub CLI:' '' '```' \
-            "gh attestation verify oci://${IMAGE_TEMPLATE//\{arch\}/amd64}:$VERSION --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/build.yml" \
-            '```')
+          provenance+=('' "See [Verifying an image](https://github.com/$GITHUB_REPOSITORY/blob/main/SECURITY.md#verifying-an-image).")
           {
             python3 -I scripts/repo_tool.py changelog-section "$VERSION"
             echo
@@ -362,7 +360,8 @@ jobs:
             echo
             python3 -I scripts/trivy_report.py release-notes scan/scan-*.json
             echo
-            python3 -I scripts/upstream_source.py release-notes upstream-source/upstream-source.json
+            python3 -I scripts/upstream_source.py release-notes upstream-source/upstream-source.json \
+              --sbom scan/sbom-amd64.cdx.json --sbom scan/sbom-aarch64.cdx.json
           } > notes.md
           assets=()
           for arch in amd64 aarch64; do

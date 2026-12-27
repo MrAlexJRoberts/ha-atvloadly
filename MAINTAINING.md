@@ -4,6 +4,8 @@
 
 `main` only takes pull requests whose CI checks pass.
 
+A new CodeQL alert of high or critical severity blocks merging as well. In `tests/`, CodeQL reports file modes that the tests need. Dismiss those alerts as used in tests. Some of its suggested fixes break the tests.
+
 A change to anything under `atvloadly/`, except the docs and images, needs a new version and a changelog entry:
 
 ```sh
@@ -26,14 +28,20 @@ Home Assistant can offer the update a few minutes before the images are ready. I
 
 A daily workflow opens a pull request for each new atvloadly release. Closing it stops that image from being proposed again, unless its branch is deleted too.
 
+GitHub holds the pull request's checks until you approve them there. If there's nothing to approve, close it and reopen it yourself. CI started by hand doesn't count towards the required checks.
+
 If CI fails on one:
 
-- **`check-upstream-entrypoint.sh`**: upstream changed how its container starts. `run-haos.sh` runs the entrypoint unchanged and depends on it taking its config from `CONFIG_FILE`. `usbmuxd-service.sh` has to match upstream's init script.
-- **"root-absolute URL"** or **"doubled"**: the web UI no longer keeps its URLs relative to the page, which it has to for Ingress. Rewriting them in the proxy would double the path on API calls.
-- **"the profile refused something the app did"**: the new version opens or runs something that isn't in `apparmor.txt`.
-- **"atvloadly is not isolated as expected"**: it has a different listener, user or socket permissions than it should.
+- `check-upstream-entrypoint.sh`: upstream changed how its container starts. `run-haos.sh` runs the entrypoint unchanged and depends on it taking its config from `CONFIG_FILE`. `usbmuxd-service.sh` has to match upstream's init script.
+- "root-absolute URL" or "doubled": the web UI no longer keeps its URLs relative to the page, which it has to for Ingress. Rewriting them in the proxy would double the path on API calls.
+- "the profile refused something the app did": the new version opens or runs something that isn't in `apparmor.txt`.
+- "atvloadly is not isolated as expected": it has a different listener, user or socket permissions than it should.
 
-`tests/device-checklist.md` lists what needs a real Apple TV.
+CI runs the app on amd64 and ARM64, but without an Apple TV, an Apple ID or the Supervisor. Test changes to how atvloadly, usbmuxd or plumesign run on a real host, and record the result in an issue made from the [device test form](.github/ISSUE_TEMPLATE/device-test.yml). What CI can't show at all is pairing, signing in with two-factor, installing and restoring a backup.
+
+## Coverage
+
+The unit test job's summary shows how much of the Python code the tests reach. It's only a report. The shell scripts aren't in it: the integration test covers them.
 
 ## Containment
 
@@ -51,7 +59,7 @@ plumesign and atvloadly share a user, so only `apparmor.txt` separates them. CI 
 
 The image build installs Ubuntu's updates, except for upstream's own builds of usbmuxd2 and libimobiledevice (`atvloadly/upstream-own-builds.txt`).
 
-A release is blocked by a critical or high finding with a fix, in a package this app adds or updates, and by a scan that didn't complete. Findings inherited from upstream never block one. An exception goes in `.github/scan-exceptions.json`, with an optional `arch` and `target`:
+A release is blocked by a critical or high finding with a fix, in a package this app adds or updates, and by a scan that didn't complete. Findings inherited from upstream never block one. The same goes for merging: the upstream source scan has to complete, but its findings don't count. An exception goes in `.github/scan-exceptions.json`, with an optional `arch` and `target`:
 
 ```json
 [{"id": "CVE-2026-12345", "package": "curl", "expires": "2027-01-31", "reason": "no fixed package in jammy-updates yet"}]

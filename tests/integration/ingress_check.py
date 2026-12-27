@@ -4,6 +4,7 @@
 ingress_check.py --base http://172.30.32.10:18099 --ingress-path /api/hassio_ingress/CItoken
 ingress_check.py --base http://172.30.32.10:18099 --expect-denied
 ingress_check.py --base http://172.30.32.10:18099 --stress
+ingress_check.py --base http://172.30.32.10:18099 --upload MIB
 ingress_check.py --scan FILE --ingress-path /api/hassio_ingress/CItoken
 
 Run it from 172.30.32.2, except --expect-denied (any other address) and --scan
@@ -59,19 +60,19 @@ def find_problems(text, ingress_path, name):
             # The client still resolves it against "./", so the path would double.
             if axios_url:
                 problems.append(f'{name}: axios URL {m.group(2)!r} already carries the Ingress path; '
-                                f'with baseURL "./" it is requested with the path doubled: …{context(m.start())}…')
+                                f'with baseURL "./" it is requested with the path doubled: {context(m.start())}')
             continue
         if axios_url and m.group(2).startswith('/api/'):
             continue
-        problems.append(f'{name}: root-absolute URL {m.group(2)!r}: …{context(m.start())}…')
+        problems.append(f'{name}: root-absolute URL {m.group(2)!r}: {context(m.start())}')
     for m in LOCATION_HOST.finditer(text):
         window = text[m.end():m.end() + 80]
         if '/ws/' in window and ingress_path not in window:
-            problems.append(f'{name}: WebSocket URL built from location.host without the Ingress path: …{context(m.start())}…')
+            problems.append(f'{name}: WebSocket URL built from location.host without the Ingress path: {context(m.start())}')
     for m in PRELOAD_BASE.finditer(text):
-        problems.append(f'{name}: Vite preload base "/" not rewritten: …{context(m.start())}…')
+        problems.append(f'{name}: Vite preload base "/" not rewritten: {context(m.start())}')
     for m in ROOT_LINK.finditer(text):
-        problems.append(f'{name}: link to the server root: …{context(m.start())}…')
+        problems.append(f'{name}: link to the server root: {context(m.start())}')
     return problems
 
 
@@ -188,6 +189,26 @@ def stress(client, idle=200):
     return failures
 
 
+def upload(client, mib):
+    """Sends a file of zeros, which atvloadly takes and then refuses as not an IPA."""
+    boundary = 'atvcheck'
+    head = (f'--{boundary}\r\nContent-Disposition: form-data; name="files"; filename="large.ipa"\r\n'
+            'Content-Type: application/octet-stream\r\n\r\n').encode()
+    tail = f'\r\n--{boundary}--\r\n'.encode()
+    chunk = bytes(1 << 20)
+    conn = http.client.HTTPConnection(client.host, client.port, timeout=300)
+    conn.putrequest('POST', '/api/upload')
+    conn.putheader('X-Ingress-Path', client.ingress_path)
+    conn.putheader('Content-Type', f'multipart/form-data; boundary={boundary}')
+    conn.putheader('Content-Length', str(len(head) + mib * len(chunk) + len(tail)))
+    conn.endheaders(head)
+    for _ in range(mib):
+        conn.send(chunk)
+    conn.send(tail)
+    response = conn.getresponse()
+    return response.status, response.read().decode('utf-8', errors='replace')
+
+
 def check_app(client, skip_api=False, skip_ws=False):
     failures, notes = [], []
 
@@ -265,6 +286,7 @@ def main():
     parser.add_argument('--skip-api', action='store_true')
     parser.add_argument('--skip-ws', action='store_true')
     parser.add_argument('--stress', action='store_true')
+    parser.add_argument('--upload', type=int, metavar='MIB')
     args = parser.parse_args()
 
     if args.scan:
@@ -296,6 +318,11 @@ def main():
         if not failures:
             print('PASS requests, a WebSocket upgrade and forged forwarding headers from a non-Supervisor address were denied (403)')
         return 1 if failures else 0
+
+    if args.upload:
+        status, body = upload(client, args.upload)
+        print(f'{status} {body}')
+        return 0 if status == 200 and 'No file uploaded' not in body else 1
 
     if args.stress:
         failures = stress(client)

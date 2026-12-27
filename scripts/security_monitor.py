@@ -50,6 +50,7 @@ ACCESS_CONTROLS = (
     'atvloadly/config.yaml',                  # ingress, panel_admin, host_network, no ports
     'atvloadly/Dockerfile',                   # what starts, and the entrypoint check at build
     'atvloadly/run-haos.sh',                  # where the proxy listens; the environment atvloadly starts with
+    'atvloadly/functions.sh',                 # finds the address the proxy listens on
     'atvloadly/ingress-nginx.conf.template',  # admits only the Supervisor
     'atvloadly/mcp-nginx.conf.template',      # passes only /mcp
     'atvloadly/render-runtime-config.py',     # private socket; MCP only with a token
@@ -267,8 +268,8 @@ def reopen_reason(a, item, ctx):
     if ctx.get('upstream') and a['upstream'] != ctx['upstream']:
         return f"assessed for upstream {a['upstream']}, the release has {ctx['upstream']}"
     if ctx.get('upstream_digest') and a['upstream_digest'] != ctx['upstream_digest']:
-        return (f"assessed for upstream image {a['upstream_digest'][:19]}…, the release pins "
-                f"{ctx['upstream_digest'][:19]}…")
+        return (f"assessed for upstream image {a['upstream_digest'][:19]}, the release pins "
+                f"{ctx['upstream_digest'][:19]}")
     versions = item.get('versions') or []
     if not versions:
         return 'the installed version is not known, so the assessment cannot be matched to it'
@@ -599,9 +600,9 @@ def finding_rows(rows):
     for f in rows[:LIST_LIMIT]:
         where = f" ({', '.join(f['arches'])})" if f.get('arches') else ''
         lines.append(f"| {severity_text(f)} | {f['id']} | {f['package']}{where} | {f['installed']} | "
-                     f"{f['fixed'] or '—'} |")
+                     f"{f['fixed'] or 'none yet'} |")
     if len(rows) > LIST_LIMIT:
-        lines.append(f'\n…and {len(rows) - LIST_LIMIT} more in the workflow artifact.')
+        lines.append(f'\nAnd {len(rows) - LIST_LIMIT} more in the workflow artifact.')
     return '\n'.join(lines)
 
 
@@ -611,7 +612,7 @@ def item_rows(rows):
         lines.append(f"| {a['source']} | {a['id']} | {a['pkg']} | {a['severity']} | {a['detail'][:120]} | "
                      f"{a.get('reason', '')[:160]} |")
     if len(rows) > LIST_LIMIT:
-        lines.append(f'\n…and {len(rows) - LIST_LIMIT} more in the workflow artifact.')
+        lines.append(f'\nAnd {len(rows) - LIST_LIMIT} more in the workflow artifact.')
     return '\n'.join(lines)
 
 
@@ -675,7 +676,7 @@ def wrapper_rows(rows):
         lines.append(f"| {severity_text(f)} | {f['id']} | {f['package']}{where} | {f['installed']} | {fix} | "
                      f"{origin.get(f.get('origin'), f.get('origin', ''))} | {since} |")
     if len(rows) > LIST_LIMIT:
-        lines.append(f'\n…and {len(rows) - LIST_LIMIT} more in the workflow artifact.')
+        lines.append(f'\nAnd {len(rows) - LIST_LIMIT} more in the workflow artifact.')
     return '\n'.join(lines)
 
 
@@ -831,7 +832,7 @@ def plan_issues(m, existing):
         wanted['scan'] = (
             f'Daily security scan of {release} is incomplete',
             '\n'.join([
-                'Part of the daily scan did not complete, so its results are not a clean bill of health. Issues '
+                'Part of the daily scan did not complete, so a finding it does not list may still be there. Issues '
                 'about findings are left open, with their earlier findings, until the part that found them '
                 'completes again:', '',
                 *[f'- {e}' for e in m['errors']], '',
