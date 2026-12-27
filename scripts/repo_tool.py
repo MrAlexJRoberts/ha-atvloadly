@@ -444,7 +444,7 @@ def plan_upstream_update(tag, digest, current_tag, current_digest, branch_pin, p
         if branch_pin is None:
             raise ToolError(f'pull request #{open_prs[0]["number"]} is open but {branch} is gone; check it by hand')
         return 'none', f'pull request #{open_prs[0]["number"]} is open for {branch}'
-    if prs:
+    if prs and branch_pin is not None:
         p = prs[0]
         return 'skip', (f'pull request #{p["number"]} for {branch} was {str(p.get("state", "")).lower()}; '
                         f'delete the branch to have it proposed again')

@@ -323,6 +323,8 @@ class TestRegistryAndRelease(unittest.TestCase):
         self.assertEqual(action, 'skip')
         self.assertIn('#7', message)
         self.assertEqual(self.plan(*new, branch_pin=pin, prs=[{'number': 7, 'state': 'MERGED'}])[0], 'skip')
+        # GitHub still lists the pull request of a deleted branch.
+        self.assertEqual(self.plan(*new, prs=[{'number': 7, 'state': 'CLOSED'}])[0], 'create')
         with self.assertRaises(repo_tool.ToolError):
             self.plan(*new, branch_pin='unreadable')
         self.assertEqual(self.plan('v0.9.2', self.D1)[0], 'skip')
