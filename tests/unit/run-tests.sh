@@ -510,9 +510,12 @@ check "anything else is refused" bash -c "timeout 10 sh '$WORK/usbmuxd-init.sh' 
 
 echo "== The usbmuxd service"
 # Stands in for usbmuxd: opens the socket as root, then runs as the user it is given.
-# While $MUX_RUN/stubborn exists, a new one ignores SIGTERM.
+# Like usbmuxd, the command returns once that is done. While $MUX_RUN/stubborn exists,
+# a new one ignores SIGTERM. The service finds it by name, so the name is unique:
+# another run of these tests would stop it otherwise.
 MUX_RUN="$WORK/mux-run"; mkdir -p "$MUX_RUN"; chmod 0711 "$WORK"; chmod 0755 "$MUX_RUN"
-cat > "$MUX_RUN/usbmuxd" <<PY
+MUX_NAME="usbmuxd$$"
+cat > "$MUX_RUN/$MUX_NAME" <<PY
 #!/usr/bin/python3 -I
 import os, pwd, signal, socket, sys, time
 path = '$MUX_RUN/socket'
@@ -521,16 +524,18 @@ if os.path.exists(path):
 s = socket.socket(socket.AF_UNIX); s.bind(path); s.listen()
 if os.path.exists('$MUX_RUN/stubborn'):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+ready, done = os.pipe()
 if os.fork():
-    os._exit(0)
+    os.close(done); os.read(ready, 1); os._exit(0)
 user = pwd.getpwnam(sys.argv[sys.argv.index('--user') + 1])
 os.setgid(user.pw_gid); os.setuid(user.pw_uid)
+os.close(done)
 time.sleep(60)
 PY
-chmod 0755 "$MUX_RUN/usbmuxd"
-sed -e "s#^DIR=.*#DIR=$MUX_RUN/state-dir#" -e "s#^DAEMON=.*#DAEMON=$MUX_RUN/usbmuxd#" -e "s#^SOCKET=.*#SOCKET=$MUX_RUN/socket#" \
+chmod 0755 "$MUX_RUN/$MUX_NAME"
+sed -e "s#^DIR=.*#DIR=$MUX_RUN/state-dir#" -e "s#^DAEMON=.*#DAEMON=$MUX_RUN/$MUX_NAME#" -e "s#^SOCKET=.*#SOCKET=$MUX_RUN/socket#" \
   -e 's/^  stop_usbmuxd 10$/  stop_usbmuxd 1/' "$ADDON/usbmuxd-service.sh" > "$WORK/usbmuxd-service.sh"
-mux_pid() { pgrep -r S,R,D -u 10534 -x usbmuxd; }
+mux_pid() { pgrep -r S,R,D -u 10534 -x "$MUX_NAME"; }
 mux_state() {  # mux_state <what it should become>
   for _ in $(seq 1 50); do [[ "$(cat "$MUX_RUN/state-dir/state" 2>/dev/null)" == "$1" ]] && return 0; sleep 0.1; done
   return 1
@@ -541,19 +546,15 @@ mux_restart() {  # mux_restart <the state afterwards>: the old usbmuxd is gone a
   echo restart > "$MUX_RUN/state-dir/request"
   mux_state "$1" && new="$(mux_pid)" && [[ "$new" != *$'\n'* && "$new" != "$old" ]]
 }
-if mux_pid >/dev/null; then
-  bad "a usbmuxd already runs as this test's user"
-else
-  touch "$MUX_RUN/stubborn"
-  with_accounts bash "$WORK/usbmuxd-service.sh" > "$WORK/mux.log" 2>&1 &
-  check "usbmuxd service: starts usbmuxd, which drops to its own user" mux_state '1 ok'
-  rm "$MUX_RUN/stubborn"
-  check "usbmuxd service: one that ignores SIGTERM is killed and replaced" mux_restart '2 ok'
-  check "usbmuxd service: an ordinary one is replaced too" mux_restart '3 ok'
-  pkill -TERM -f "^bash $WORK/usbmuxd-service.sh"; wait "$!" 2>/dev/null
-  mux_none() { ! mux_pid; }
-  check "usbmuxd service: none is left when it stops" mux_none
-fi
+touch "$MUX_RUN/stubborn"
+with_accounts bash "$WORK/usbmuxd-service.sh" > "$WORK/mux.log" 2>&1 &
+check "usbmuxd service: starts usbmuxd, which drops to its own user" mux_state '1 ok'
+rm "$MUX_RUN/stubborn"
+check "usbmuxd service: one that ignores SIGTERM is killed and replaced" mux_restart '2 ok'
+check "usbmuxd service: an ordinary one is replaced too" mux_restart '3 ok'
+pkill -TERM -f "^bash $WORK/usbmuxd-service.sh"; wait "$!" 2>/dev/null
+mux_none() { ! mux_pid; }
+check "usbmuxd service: none is left when it stops" mux_none
 
 echo "== AppArmor profile"
 if command -v apparmor_parser >/dev/null 2>&1; then
