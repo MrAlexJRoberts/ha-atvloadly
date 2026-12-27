@@ -4,6 +4,8 @@
 
 `main` only takes pull requests whose CI checks pass.
 
+A new CodeQL alert of high or critical severity blocks merging as well. In `tests/`, CodeQL reports file modes that the tests need. Dismiss those alerts as used in tests. Some of its suggested fixes break the tests.
+
 A change to anything under `atvloadly/`, except the docs and images, needs a new version and a changelog entry:
 
 ```sh
