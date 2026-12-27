@@ -1,5 +1,5 @@
 # .github/workflows/upstream.yml proposes updates to this line.
-FROM ghcr.io/bitxeno/atvloadly:v0.9.5@sha256:598cd3262e5c6dfe3d72e9e01b8664793f33268f4f1f1e037785b01c88e7447b
+FROM ghcr.io/bitxeno/atvloadly:v0.9.6@sha256:df7932549f7318a7a86ad13ef5f766844c5bc0ee124ace261fd079be9b0c6a63
 
 ARG BUILD_VERSION=dev
 ARG BUILD_ARCH=""

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.5 (2026-12-27)
+
+- Upstream atvloadly v0.9.6 ([release notes](https://github.com/bitxeno/atvloadly/releases/tag/v0.9.6)), pinned by digest `sha256:df7932549f73`. Previously v0.9.5.
+
 ## 0.7.4 (2026-12-27)
 
 - The app checks every 5 minutes that atvloadly is still isolated, not only at startup. If two checks in a row find a problem, the app stops and the log says why.
