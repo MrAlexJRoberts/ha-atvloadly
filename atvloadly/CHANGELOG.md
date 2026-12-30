@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.6 (2026-12-30)
+
+- Upstream atvloadly v0.10.0 ([release notes](https://github.com/bitxeno/atvloadly/releases/tag/v0.10.0)), pinned by digest `sha256:f7bf0efcfb4e`. Previously v0.9.6.
+
 ## 0.7.5 (2026-12-27)
 
 - Upstream atvloadly v0.9.6 ([release notes](https://github.com/bitxeno/atvloadly/releases/tag/v0.9.6)), pinned by digest `sha256:df7932549f73`. Previously v0.9.5.
