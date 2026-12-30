@@ -3,7 +3,6 @@
 #
 # Sets who owns what under /data, before any service starts:
 #   root       options.json, config.yaml, machine-id
-#   usbmux     lockdown (atvloadly is in its group)
 #   atvloadly  everything else
 #
 # It runs as root on files the services can change, so it stops at a symlink on
@@ -43,7 +42,6 @@ harden_dir() {  # harden_dir <path> <owner:group> <mode>
   [[ ! -e "$dir" ]] || { [[ -d "$dir" ]] || fail "Sensitive path is not directory: $dir"; chown "$2" "$dir"; chmod "$3" "$dir"; }
 }
 ATV=atvloadly:atvloadly
-MUX=usbmux:usbmux
 
 chown root:atvloadly "$ROOT"
 chmod 1771 "$ROOT"
@@ -75,14 +73,13 @@ harden_records() {  # harden_records <folder> <owner:group> <folder mode> <file 
     < <(find "$dir" -maxdepth 1 -type f -print0)
 }
 harden_records PlumeImpactor/pairing_files "$ATV" 0700 0600
-[[ -e "$ROOT/lockdown" || -L "$ROOT/lockdown" ]] || mkdir -m 0770 "$ROOT/lockdown"
-harden_records lockdown "$MUX" 0770 0640
+harden_records lockdown "$ATV" 0700 0600
 
 # Files are still root's after a restore, or an update from before 0.7.2.
 find -P "$ROOT" -xdev -mindepth 1 \
-  \( -path "$ROOT/lockdown" -o -path "$ROOT/options.json" -o -path "$ROOT/config.yaml" -o -path "$ROOT/machine-id" \) -prune -o \
+  \( -path "$ROOT/options.json" -o -path "$ROOT/config.yaml" -o -path "$ROOT/machine-id" \) -prune -o \
   \( ! -user atvloadly -o ! -group atvloadly \) -exec chown -h "$ATV" {} +
-find -P "$ROOT" -xdev -mindepth 1 -maxdepth 1 ! -type l ! -path "$ROOT/lockdown" -perm /077 -exec chmod go-rwx {} +
+find -P "$ROOT" -xdev -mindepth 1 -maxdepth 1 ! -type l -perm /077 -exec chmod go-rwx {} +
 
 # Last, because the pass above follows a hard link to one of these.
 for private in options.json config.yaml machine-id; do

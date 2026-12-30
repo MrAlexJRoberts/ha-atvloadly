@@ -18,7 +18,7 @@ import sys
 
 SERVER = '/usr/bin/atvloadly'
 ACCOUNT = 'atvloadly'
-GROUPS = ('atvloadly', 'usbmux', 'atvbus')
+GROUPS = ('atvloadly', 'atvbus')
 CAP_SETS = ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')
 RUNTIME_CONFIG = '/run/atvloadly-secure-config.yaml'
 TCP_LISTEN = '0A'

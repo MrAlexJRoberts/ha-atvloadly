@@ -1,9 +1,0 @@
-# Installed by upstream from its own .deb files (bitxeno/usbmuxd2), not Ubuntu's.
-libusb
-libgeneral
-libplist
-libtatsu
-libimobiledevice-glue
-libusbmuxd
-libimobiledevice
-usbmuxd2

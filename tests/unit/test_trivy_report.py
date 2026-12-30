@@ -204,13 +204,13 @@ class TestTrivyReport(unittest.TestCase):
         self.assertFalse(data['complete'])
 
     def test_held_packages_are_listed(self):
-        held = "usbmuxd2\t1.0.0-1\tlisted as upstream's own build\n"
-        data, md = self.summarise(packages='usbmuxd2\t1.0.0-1\n', held=held)
-        self.assertEqual(data['held'], [['usbmuxd2', '1.0.0-1', "listed as upstream's own build"]])
-        self.assertIn("Held at upstream's version by the build's upgrade (1): usbmuxd2 1.0.0-1", md)
-        data, _ = self.summarise(packages='usbmuxd2\t1.0.0-1\n', held='usbmuxd2\t1.0.0-1\n')
+        held = 'vendor-tool\t0.1\tno apt source offers a package of this name\n'
+        data, md = self.summarise(packages='vendor-tool\t0.1\n', held=held)
+        self.assertEqual(data['held'], [['vendor-tool', '0.1', 'no apt source offers a package of this name']])
+        self.assertIn("Held at upstream's version by the build's upgrade (1): vendor-tool 0.1", md)
+        data, _ = self.summarise(packages='vendor-tool\t0.1\n', held='vendor-tool\t0.1\n')
         self.assertFalse(data['complete'])
-        data, _ = self.summarise(packages='usbmuxd2\t1.0.0-1\n')
+        data, _ = self.summarise(packages='vendor-tool\t0.1\n')
         self.assertIsNone(data['held'])
 
     def test_unusable_package_list_is_a_scan_problem(self):

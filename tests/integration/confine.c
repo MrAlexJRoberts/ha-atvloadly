@@ -94,22 +94,6 @@ static int do_exec(const char *path) {
     return err;
 }
 
-static int do_run(const char *arg) {
-    char path[256], *option;
-    int status, pid, null;
-    snprintf(path, sizeof path, "%s", arg);
-    if (!(option = strrchr(path, ':'))) return EINVAL;
-    *option++ = 0;
-    if (!(pid = fork())) {
-        char *argv[] = {path, option, NULL}, *envp[] = {"PATH=/usr/bin:/bin", NULL};
-        if ((null = open("/dev/null", O_RDWR)) >= 0) { dup2(null, 0); dup2(null, 1); }
-        execve(path, argv, envp);
-        _exit(127);
-    }
-    if (pid < 0 || waitpid(pid, &status, 0) < 0) return errno;
-    return WIFEXITED(status) && !WEXITSTATUS(status) ? 0 : ECHILD;
-}
-
 static int do_connect(const char *path) {
     struct sockaddr_un a = {.sun_family = AF_UNIX};
     int rc, s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -162,7 +146,6 @@ static int attempt(const char *op) {
         return 0;
     }
     if (IS("exec")) return do_exec(arg);
-    if (IS("run")) return do_run(arg);
     if (IS("connect")) return do_connect(arg);
     if (IS("socket")) return do_socket(arg);
     if (IS("signal")) { int pid = by_name(arg); return !pid ? ESRCH : kill(pid, SIGCONT) ? errno : 0; }

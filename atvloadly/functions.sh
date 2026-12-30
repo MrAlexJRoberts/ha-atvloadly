@@ -175,25 +175,6 @@ check_isolation() {
   esac
 }
 
-# Reported, not fatal: atvloadly has it restarted when an install needs it.
-USBMUXD_STATE=running
-usbmuxd_running() {
-  local comm
-  for comm in /proc/[0-9]*/comm; do
-    [[ "$(cat "$comm" 2>/dev/null)" == usbmuxd ]] && return 0
-  done
-  return 1
-}
-check_usbmuxd() {
-  if usbmuxd_running; then
-    [[ "$USBMUXD_STATE" == running ]] || log 'usbmuxd is running again'
-    USBMUXD_STATE=running
-  elif [[ "$USBMUXD_STATE" == running ]]; then
-    log 'usbmuxd is not running. atvloadly restarts it when it next installs or refreshes an app; the app keeps running.'
-    USBMUXD_STATE=stopped
-  fi
-}
-
 # Failures are only counted here. The Docker health check reads the state file
 # and fails if it's overdue.
 HTTP_INTERVAL=300
