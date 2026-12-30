@@ -5,7 +5,7 @@ umask 077
 source /usr/local/share/atvloadly/functions.sh
 
 # Set before anything starts, so a failure at any point stops what's running.
-DBUS_PID='' AVAHI_PID='' NGINX_PID='' USBMUXD_PID='' UPSTREAM_PID=''
+DBUS_PID='' AVAHI_PID='' NGINX_PID='' UPSTREAM_PID=''
 STOP_REQUESTED=false
 CLEANED_UP=false
 shutdown() {
@@ -19,19 +19,19 @@ cleanup() {
   [[ "$CLEANED_UP" == false ]] || return "$code"
   CLEANED_UP=true
   local i pid alive svc
-  for pid in "$UPSTREAM_PID" "$USBMUXD_PID" "$NGINX_PID" "$AVAHI_PID"; do
+  for pid in "$UPSTREAM_PID" "$NGINX_PID" "$AVAHI_PID"; do
     [[ -z "$pid" ]] || kill -TERM "$pid" 2>/dev/null || true
   done
   # The Supervisor kills the container after 60 s.
   for ((i = 0; i < 20; i++)); do
     alive=0
-    for pid in "$UPSTREAM_PID" "$USBMUXD_PID" "$NGINX_PID" "$AVAHI_PID"; do
+    for pid in "$UPSTREAM_PID" "$NGINX_PID" "$AVAHI_PID"; do
       [[ -z "$pid" ]] || { kill -0 "$pid" 2>/dev/null && alive=1 || true; }
     done
     (( alive == 0 )) && break
     sleep 1
   done
-  for svc in "atvloadly:$UPSTREAM_PID" "usbmuxd's service:$USBMUXD_PID" "Ingress proxy (Nginx):$NGINX_PID" "Avahi:$AVAHI_PID"; do
+  for svc in "atvloadly:$UPSTREAM_PID" "Ingress proxy (Nginx):$NGINX_PID" "Avahi:$AVAHI_PID"; do
     pid="${svc##*:}"
     if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
       log "${svc%:*} did not stop within 20s of SIGTERM; killing it"
@@ -42,7 +42,7 @@ cleanup() {
   wait 2>/dev/null || true
   if [[ "$STOP_REQUESTED" == true ]]; then
     log 'Shutdown completed after Supervisor stop request'
-  elif [[ -n "$DBUS_PID$AVAHI_PID$NGINX_PID$USBMUXD_PID$UPSTREAM_PID" ]]; then
+  elif [[ -n "$DBUS_PID$AVAHI_PID$NGINX_PID$UPSTREAM_PID" ]]; then
     log "Stopped child services; exiting (code $code)"
   fi
   return "$code"
@@ -229,18 +229,6 @@ while :; do
 done
 [[ "$NGINX_READY" == true ]] || fail "Ingress proxy not accepting connections on $INGRESS_HOST:18099 after 5s"
 
-# usbmuxd itself failing to start isn't fatal: atvloadly asks for it again when
-# it needs it.
-log 'Starting usbmuxd as its own user'
-bash /usr/local/share/atvloadly/usbmuxd-service.sh &
-USBMUXD_PID=$!
-deadline=$(( $(now_ms) + 20000 ))
-until [[ -s /run/atvloadly-usbmuxd/state ]]; do
-  kill -0 "$USBMUXD_PID" 2>/dev/null || service_died "usbmuxd's service:$USBMUXD_PID" 'during startup'
-  (( $(now_ms) < deadline )) || fail "usbmuxd's service did not come up within 20s"
-  sleep 0.2
-done
-
 log "Starting upstream atvloadly on its private socket $BACKEND_SOCKET (no TCP listener)"
 # MCP_ENABLED and MCP_TOKEN would override the runtime config. SERVICE_PORT has
 # to be positive: with a negative one atvloadly opens a random TCP port. /keep is
@@ -261,7 +249,7 @@ READY=false
 why='no answer yet'
 deadline=$(( $(now_ms) + READY_TIMEOUT * 1000 ))
 while :; do
-  for svc in "D-Bus:$DBUS_PID" "Avahi:$AVAHI_PID" "Ingress proxy (Nginx):$NGINX_PID" "usbmuxd's service:$USBMUXD_PID" "atvloadly:$UPSTREAM_PID"; do
+  for svc in "D-Bus:$DBUS_PID" "Avahi:$AVAHI_PID" "Ingress proxy (Nginx):$NGINX_PID" "atvloadly:$UPSTREAM_PID"; do
     kill -0 "${svc##*:}" 2>/dev/null || service_died "$svc" 'during startup'
   done
   left=$(( deadline - $(now_ms) ))
@@ -292,7 +280,7 @@ while :; do
   wait $! || true
   [[ "$STOP_REQUESTED" != true ]] || exit 0
   # D-Bus first: Avahi exits with it, and the log should name the cause.
-  for svc in "D-Bus:$DBUS_PID" "Avahi:$AVAHI_PID" "Ingress proxy (Nginx):$NGINX_PID" "usbmuxd's service:$USBMUXD_PID" "atvloadly:$UPSTREAM_PID"; do
+  for svc in "D-Bus:$DBUS_PID" "Avahi:$AVAHI_PID" "Ingress proxy (Nginx):$NGINX_PID" "atvloadly:$UPSTREAM_PID"; do
     kill -0 "${svc##*:}" 2>/dev/null || service_died "$svc" unexpectedly
   done
   if reason="$(/usr/local/bin/atv-healthcheck --sockets-only 2>&1)"; then
@@ -306,7 +294,6 @@ while :; do
 
   (( SECONDS < ISOLATION_NEXT )) || check_isolation
   if (( SECONDS >= HTTP_NEXT )); then
-    check_usbmuxd
     check_http
   fi
 done

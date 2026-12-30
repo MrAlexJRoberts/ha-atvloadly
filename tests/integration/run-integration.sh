@@ -101,6 +101,12 @@ start_app() {
   if [[ "$ready" == true ]]; then pass "app reached READY"; else fail "app did not reach READY within 240 s"; exit 1; fi
 }
 
+# signal_to <signal> <process name>: a shell command, as the profile has no pkill
+signal_to() {
+  # shellcheck disable=SC2016
+  printf 'for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" != %s ] || kill -%s "${p#/proc/}"; done' "$2" "$1"
+}
+
 # stops_the_app <case> <its error> <seconds> <shell command in the app>
 stops_the_app() {
   local start elapsed state
@@ -281,8 +287,6 @@ sys.exit(1)
 ' && pass "Ingress proxy is not listening on other addresses (loopback refused)" || fail "Ingress proxy also listens on loopback"
 app_log_has 'network_interface auto: using default-route interface' \
   && pass "network_interface auto resolved an interface" || fail "network_interface auto did not resolve"
-docker exec "$APP" sh -c 'grep -qx usbmuxd /proc/[0-9]*/comm' \
-  && pass "usbmuxd is running under the name the start script looks for" || fail "no process named usbmuxd"
 docker exec "$APP" python3 -I -c '
 import yaml, sys
 cfg = yaml.safe_load(open("/run/atvloadly-secure-config.yaml"))
@@ -512,13 +516,13 @@ start_app
 
 log "HTTP checks that fail while the app runs"
 start_checking HTTP_INTERVAL=2 HTTP_RETRY=1 HTTP_TIMEOUT=2
-stops_the_app "an atvloadly that stopped answering" 'atvloadly failed 3 HTTP checks in a row' 60 'pkill -STOP -x atvloadly'
+stops_the_app "an atvloadly that stopped answering" 'atvloadly failed 3 HTTP checks in a row' 60 "$(signal_to STOP atvloadly)"
 start_app
 
 log "A service that dies stops the app"
-stops_the_app "a killed Avahi" 'Avahi exited unexpectedly (status ' 40 'pkill -x avahi-daemon'
+stops_the_app "a killed Avahi" 'Avahi exited unexpectedly (status ' 40 "$(signal_to TERM avahi-daemon)"
 start_app
-stops_the_app "a killed atvloadly" 'atvloadly exited unexpectedly (status 137, as after SIGKILL)' 40 'pkill -KILL -x atvloadly'
+stops_the_app "a killed atvloadly" 'atvloadly exited unexpectedly (status 137, as after SIGKILL)' 40 "$(signal_to KILL atvloadly)"
 
 log "The repeated isolation check"
 start_checking ISOLATION_INTERVAL=2 ISOLATION_RETRY=2

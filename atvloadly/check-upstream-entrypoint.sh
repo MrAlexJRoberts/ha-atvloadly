@@ -1,12 +1,11 @@
 #!/bin/sh
-# Usage: check-upstream-entrypoint.sh <upstream entrypoint> [<upstream usbmuxd init script>]
+# Usage: check-upstream-entrypoint.sh <upstream entrypoint>
 #
-# Fails the build if upstream's container no longer starts the way run-haos.sh and
-# usbmuxd-service.sh rely on.
+# Fails the build if upstream's container no longer starts the way run-haos.sh
+# relies on.
 set -eu
 
-src=${1:?usage: check-upstream-entrypoint.sh <upstream entrypoint> [<upstream usbmuxd init script>]}
-init=${2:-}
+src=${1:?usage: check-upstream-entrypoint.sh <upstream entrypoint>}
 # shellcheck disable=SC2016
 config_arg='-c "${CONFIG_FILE:-/data/config.yaml}"'
 
@@ -36,15 +35,3 @@ others=$(grep -Fv -- "$config_arg" "$src" | grep -Ev '^[[:space:]]*#' | grep -En
 [ -z "$others" ] || fail "sets or reads CONFIG_FILE, LISTEN_ADDR, MCP_ENABLED or MCP_TOKEN outside the server line: $others"
 [ "$(printf '%s\n' "$line" | grep -Eo 'CONFIG_FILE|LISTEN_ADDR|MCP_ENABLED|MCP_TOKEN' | wc -l)" -eq 1 ] \
     || fail "the server line uses CONFIG_FILE, LISTEN_ADDR, MCP_ENABLED or MCP_TOKEN other than in $config_arg"
-
-[ -n "$init" ] || exit 0
-[ -f "$init" ] || fail "no usbmuxd init script at $init"
-starts=$(grep -E 'usbmuxd' "$src" | grep -Ev '^[[:space:]]*#' || true)
-[ "$starts" = '/etc/init.d/usbmuxd start' ] || fail "starts usbmuxd another way than '/etc/init.d/usbmuxd start': $starts"
-src=$init
-# shellcheck disable=SC2016
-for want in 'DAEMON=/usr/sbin/usbmuxd' 'DAEMON_OPTS="--nousb"' '$DAEMON --daemonize $DAEMON_OPTS'; do
-    [ "$(sed 's/^[[:space:]]*//' "$init" | grep -Fxc -- "$want")" -eq 1 ] \
-        || fail "does not have the line '$want' once: check how upstream starts usbmuxd now"
-done
-[ "$(grep -Ec '^[[:space:]]*(DAEMON|DAEMON_OPTS)=' "$init")" -eq 2 ] || fail "sets DAEMON or DAEMON_OPTS more than once"

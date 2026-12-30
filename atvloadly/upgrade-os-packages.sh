@@ -1,20 +1,18 @@
 #!/bin/sh
-# Usage: upgrade-os-packages.sh <state-dir> <own-builds-file> <package>...
+# Usage: upgrade-os-packages.sh <state-dir> <package>...
 #
-# Upgrades upstream's Ubuntu packages, then installs this app's. Upstream's own
-# builds are held: the ones in <own-builds-file>, and any package no apt source has.
+# Upgrades upstream's Ubuntu packages, then installs this app's. A package that no
+# apt source has is upstream's own build, and is held.
 # <state-dir> gets the lists the vulnerability scan reads.
 set -eu
 
-STATE="${1:?usage: upgrade-os-packages.sh <state-dir> <own-builds-file> <package>...}"
-OWN_LIST="${2:?usage: upgrade-os-packages.sh <state-dir> <own-builds-file> <package>...}"
-shift 2
+STATE="${1:?usage: upgrade-os-packages.sh <state-dir> <package>...}"
+shift
 TAB="$(printf '\t')"
 mkdir -p "$STATE"
 BEFORE="$STATE/upstream-packages.tsv"
 HELD="$STATE/held-packages.tsv"
 KEPT="$STATE/kept-back.tsv"
-OWN="$STATE/own-builds.txt"
 APT_LISTS="${APT_LISTS:-/var/lib/apt/lists}"
 
 installed() {
@@ -28,10 +26,6 @@ candidate() {
   apt-cache policy "$1" 2>/dev/null | awk '$1 == "Candidate:" { print $2; exit }'
 }
 
-[ -r "$OWN_LIST" ] || { echo "can't read the list of upstream's own builds: $OWN_LIST" >&2; exit 1; }
-sed -e 's/#.*//' -e 's/[[:space:]]//g' "$OWN_LIST" | grep -v '^$' | LC_ALL=C sort -u > "$OWN" || true
-[ -s "$OWN" ] || { echo "the list of upstream's own builds is empty: $OWN_LIST" >&2; exit 1; }
-
 installed > "$BEFORE"
 [ -s "$BEFORE" ] || { echo "no installed packages found" >&2; exit 1; }
 
@@ -39,19 +33,9 @@ apt-get update
 
 : > "$HELD"
 while IFS="$TAB" read -r pkg ver; do
-  if grep -qxF "$pkg" "$OWN"; then
-    why="listed as upstream's own build"
-  elif ! offered "$pkg"; then
-    why="no apt source offers a package of this name"
-  else
-    continue
-  fi
-  printf '%s\t%s\t%s\n' "$pkg" "$ver" "$why" >> "$HELD"
+  offered "$pkg" \
+    || printf '%s\t%s\t%s\n' "$pkg" "$ver" "no apt source offers a package of this name" >> "$HELD"
 done < "$BEFORE"
-while read -r pkg; do
-  cut -f1 "$BEFORE" | grep -qxF "$pkg" \
-    || echo "note: $pkg is listed as upstream's own build but isn't installed; check $OWN_LIST" >&2
-done < "$OWN"
 if [ -s "$HELD" ]; then
   cut -f1 "$HELD" | xargs apt-mark hold > /dev/null
 fi

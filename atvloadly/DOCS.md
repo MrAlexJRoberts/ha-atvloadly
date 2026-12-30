@@ -46,7 +46,7 @@ Changed defaults only apply if you have never saved this app's configuration; ot
 
 - With MCP on, Home Assistant Core and other host-network apps can reach `/mcp`, and only the token protects it. With it off, nothing of atvloadly's is reachable outside Ingress.
 - The app needs host networking to find Apple TVs, so its services can connect to anything the host can.
-- Each service runs as its own user under its own AppArmor profile. A flaw in Nginx, Avahi, D-Bus or usbmuxd doesn't reach your Apple Account or signing keys. A flaw in atvloadly does, because it manages them.
+- Each service runs as its own user under its own AppArmor profile. A flaw in Nginx, Avahi or D-Bus doesn't reach your Apple Account or signing keys. A flaw in atvloadly does, because it manages them.
 - Your Home Assistant backups contain the Apple Account sessions and signing keys, so protect them like the account itself.
 
 Releases from 0.7.1 on are signed. See [Verifying an image](https://github.com/MrAlexJRoberts/ha-atvloadly/blob/main/SECURITY.md#verifying-an-image).
@@ -106,7 +106,6 @@ Set atvloadly up the same way as for the blueprint. If you switch to the bluepri
 - `READY`: startup completed.
 - `AppArmor: this app's own profile is enforced`: normal. A `WARNING` here means Home Assistant didn't load the profile; the app still works, with less to contain it. Turn on `require_apparmor` to have it refuse to start instead.
 - `ERROR: require_apparmor is on, but`: the profile isn't enforced. Check that the host supports AppArmor, or turn the option off.
-- `atvloadly asked for usbmuxd to be restarted`: an install couldn't reach the Apple TV and is being tried again. This is normal occasionally.
 - `HTTP check: atvloadly reports apps with expired signatures`: refresh them in the web UI.
 - `Health check failed (1/3)` or `HTTP check failed (1/3)`: a service isn't answering. The app stops after three in a row.
 - `ERROR: Avahi exited unexpectedly (status 1)` (or another service): that service stopped, so the app stopped. A status above 128 is usually 128 plus the signal that ended it, such as 137 for SIGKILL. The app can't tell who sent the signal: if you suspect the host ran out of memory, look for `oom-kill` in the host's log.

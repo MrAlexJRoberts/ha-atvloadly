@@ -155,8 +155,9 @@ jobs:
           sed 's/^profile atvloadly /profile ci_atvloadly /' atvloadly/apparmor.txt > "$RUNNER_TEMP/ci_atvloadly"
           sudo apparmor_parser --base "$rules/profiles/apparmor.d" --skip-cache --replace "$RUNNER_TEMP/ci_atvloadly"
           sudo grep '^ci_atvloadly' /sys/kernel/security/apparmor/profiles
-          [[ "$(sudo grep -c '^ci_atvloadly.*(enforce)$' /sys/kernel/security/apparmor/profiles)" == 9 ]] \
-            || { echo "::error::the app's nine AppArmor profiles are not all loaded and enforcing"; exit 1; }
+          expected="$(grep -cE '^ *profile ' atvloadly/apparmor.txt)"
+          [[ "$(sudo grep -c '^ci_atvloadly.*(enforce)$' /sys/kernel/security/apparmor/profiles)" == "$expected" ]] \
+            || { echo "::error::the app's $expected AppArmor profiles are not all loaded and enforcing"; exit 1; }
           # Don't drop refusals from the kernel log, which the test reads.
           sudo sysctl -q -w kernel.printk_ratelimit=0
 

@@ -138,13 +138,10 @@ FIXED = (
     ('/data/options.json', 0o600, 'root:root'),
     ('/data/config.yaml', 0o600, 'root:root'),
     ('/data/machine-id', 0o600, 'root:root'),
-    ('/data/lockdown', 0o770, 'usbmux:usbmux'),
     ('/run/atvloadly-secure-config.yaml', 0o640, 'root:atvloadly'),
     ('/run/atvloadly-backend', 0o2750, 'root:www-data'),
     ('/run/atvloadly-backend/atvloadly.sock', 0o660, 'root:www-data'),
-    ('/run/atvloadly-usbmuxd/request', 0o620, 'root:atvloadly'),
     ('/run/dbus/system_bus_socket', 0o660, 'messagebus:atvbus'),
-    ('/run/usbmuxd', 0o660, 'root:atvloadly'),
 )
 
 
@@ -159,18 +156,15 @@ def permissions(args):
     for root, dirs, files in os.walk('/data', followlinks=False):
         for name in dirs + files:
             path = os.path.join(root, name)
-            if path in ROOT_ONLY or path == '/data/lockdown':
+            if path in ROOT_ONLY:
                 continue
             st = os.lstat(path)
             checked += 1
             owner = f'{_user(st.st_uid)}:{_group(st.st_gid)}'
-            records = root == '/data/lockdown'
-            want = 'usbmux:usbmux' if records else 'atvloadly:atvloadly'
-            if owner != want:
-                failures.append(f'{path} is owned by {owner}, not {want}')
-            elif not stat.S_ISLNK(st.st_mode) and stat.S_IMODE(st.st_mode) & (0o037 if records else 0o077):
-                failures.append(f'{path} is {stat.S_IMODE(st.st_mode):04o}: open to '
-                                + ('others, or writable by its group' if records else 'group or others'))
+            if owner != 'atvloadly:atvloadly':
+                failures.append(f'{path} is owned by {owner}, not atvloadly:atvloadly')
+            elif not stat.S_ISLNK(st.st_mode) and stat.S_IMODE(st.st_mode) & 0o077:
+                failures.append(f'{path} is {stat.S_IMODE(st.st_mode):04o}: open to group or others')
     for f in failures[:40]:
         print(f'FAIL  {f}')
     if len(failures) > 40:

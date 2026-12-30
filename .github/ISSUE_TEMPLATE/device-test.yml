@@ -55,7 +55,6 @@ body:
         - label: Installing an IPA
         - label: Refreshing an app by hand
         - label: Refreshing an app automatically
-        - label: Restarting usbmuxd, for an Apple TV paired through it
         - label: MCP on and off
         - label: The app starts with require_apparmor on
         - label: Running for a day without a failed isolation check in the log

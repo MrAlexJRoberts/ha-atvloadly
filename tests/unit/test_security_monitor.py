@@ -164,7 +164,7 @@ class TestControlFingerprints(RepoCopy):
         for path, old, new in (
                 ('atvloadly/Dockerfile', '"--", "/run-haos.sh"]', '"--", "/entrypoint.sh"]'),
                 ('atvloadly/Dockerfile', ' && sh /usr/local/share/atvloadly/check-upstream-entrypoint.sh '
-                 '/entrypoint.sh /etc/init.d/usbmuxd \\\n', ''),
+                 '/entrypoint.sh \\\n', ''),
                 ('atvloadly/run-haos.sh', 'INGRESS_LISTEN="$INGRESS_HOST:18099"', 'INGRESS_LISTEN="0.0.0.0:18099"'),
                 ('atvloadly/run-haos.sh', 'unset MCP_ENABLED MCP_TOKEN LISTEN_ADDR CONFIG_FILE\n', ''),
                 ('atvloadly/run-haos.sh', 'LISTEN_ADDR="unix:$BACKEND_SOCKET"', 'LISTEN_ADDR="0.0.0.0:80"'),

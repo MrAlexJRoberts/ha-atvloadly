@@ -25,7 +25,7 @@ SECRETS = {
     'signing keys': 'read:/data/keys/signing-identity.key',
     'Apple account sessions': 'read:/data/PlumeImpactor/accounts.json',
     'remote pairing records': 'read:/data/PlumeImpactor/pairing_files/device.plist',
-    'usbmuxd pairing records': 'read:/data/lockdown/device.plist',
+    'lockdown pairing records': 'read:/data/lockdown/device.plist',
 }
 MCP = {'app options (MCP token)', 'saved configuration', 'running configuration (MCP token)'}
 SIGNING = {'Apple account sessions', 'remote pairing records'}
@@ -36,11 +36,9 @@ SERVICES = {
     'D-Bus': ('dbus-daemon', '//dbus', 'messagebus', 'messagebus', (), 0),
     'Avahi': ('avahi-daemon', '//avahi', 'avahi', 'avahi', ('atvbus',), 0),
     'Nginx': ('nginx', '//nginx', 'www-data', 'www-data', (), 0),
-    'usbmuxd': ('usbmuxd', '//usbmuxd', 'usbmux', 'usbmux', ('atvbus',), 0),
-    'atvloadly': ('atvloadly', '//entrypoint//server', 'atvloadly', 'atvloadly', ('usbmux', 'atvbus'), 0),
+    'atvloadly': ('atvloadly', '//entrypoint//server', 'atvloadly', 'atvloadly', ('atvbus',), 0),
     # Not running all the time, so there is no process to look at.
-    'plumesign': (None, '//entrypoint//server//plumesign', 'atvloadly', 'atvloadly', ('usbmux', 'atvbus'), 0),
-    'restart request': (None, '//entrypoint//server//usbmuxd_restart', 'atvloadly', 'atvloadly', ('usbmux', 'atvbus'), 0),
+    'plumesign': (None, '//entrypoint//server//plumesign', 'atvloadly', 'atvloadly', ('atvbus',), 0),
 }
 # Secrets each can read: with the profile, and with only users and permissions.
 READS = {
@@ -48,52 +46,41 @@ READS = {
     'D-Bus': (set(), set()),
     'Avahi': (set(), set()),
     'Nginx': (set(), set()),
-    'usbmuxd': ({'usbmuxd pairing records'}, {'usbmuxd pairing records'}),
     'atvloadly': (set(SECRETS) - {'app options (MCP token)', 'saved configuration'},
                   set(SECRETS) - {'app options (MCP token)', 'saved configuration'}),
     'plumesign': (SIGNING, set(SECRETS) - {'app options (MCP token)', 'saved configuration'}),
-    'restart request': (set(), set(SECRETS) - {'app options (MCP token)', 'saved configuration'}),
 }
-BACKEND, DBUS, MUX = ('connect:/run/atvloadly-backend/atvloadly.sock', 'connect:/run/dbus/system_bus_socket',
-                      'connect:/run/usbmuxd')
+BACKEND, DBUS = 'connect:/run/atvloadly-backend/atvloadly.sock', 'connect:/run/dbus/system_bus_socket'
 NEVER = ('mount', 'setuid:0', 'create:/run/x', 'create:/etc/x', 'create:/usr/bin/x', 'write:/entrypoint.sh',
          'write:/run-haos.sh', 'write:/usr/local/share/atvloadly/functions.sh', 'write:/data/options.json',
          'write:/run/atvloadly-secure-config.yaml')
 SHELLS = ('exec:/bin/sh', 'exec:/usr/bin/bash', 'exec:/usr/bin/python3', 'exec:/usr/bin/curl', 'exec:/data/program')
 KERNEL = ('usermount', 'socket:38:5', 'socket:40:1', 'read:/proc/kcore', 'list:/sys/kernel/security')
 ALLOWED = {
-    'start script': (BACKEND, DBUS, MUX, 'signal:atvloadly', 'signal:nginx', 'signal:usbmuxd', 'signal:avahi-daemon',
+    'start script': (BACKEND, DBUS, 'signal:atvloadly', 'signal:nginx', 'signal:avahi-daemon',
                      'signal:dbus-daemon', 'write:/run/atvloadly-secure-config.yaml'),
     'D-Bus': (),
     'Avahi': (DBUS, 'socket:2:2', 'socket:16:2'),
     'Nginx': (BACKEND, 'socket:2:1'),
-    'usbmuxd': (DBUS, 'create:/data/lockdown/new.plist', 'socket:2:1', 'socket:10:1'),
-    'atvloadly': (DBUS, MUX, 'exec:/usr/bin/plumesign', 'run:/etc/init.d/usbmuxd:restart', 'create:/data/new',
-                  'create:/data/ipa/new', 'create:/data/tmp/new', 'create:/data/lockdown/new.plist', 'socket:2:1', 'socket:10:1', 'signal:atvloadly'),
-    'plumesign': (MUX, 'create:/data/PlumeImpactor/new', 'create:/data/tmp/new', 'socket:2:1', 'socket:10:1'),
-    'restart request': ('write:/run/atvloadly-usbmuxd/request', 'read:/run/atvloadly-usbmuxd/state', 'exec:/bin/sh'),
+    'atvloadly': (DBUS, 'exec:/usr/bin/plumesign', 'create:/data/new', 'create:/data/ipa/new',
+                  'create:/data/tmp/new', 'create:/data/lockdown/new.plist', 'socket:2:1', 'socket:10:1', 'signal:atvloadly'),
+    'plumesign': ('create:/data/PlumeImpactor/new', 'create:/data/tmp/new', 'socket:2:1', 'socket:10:1'),
 }
 OTHERS = ('environ:atvloadly', 'memory:atvloadly', 'ptrace:atvloadly')
 DENIED = {  # name: (by users and permissions, only by the profile)
     'start script': (OTHERS, ('mount', 'create:/usr/bin/x', 'create:/etc/x', 'write:/entrypoint.sh', 'exec:/usr/bin/curl',
                               'exec:/usr/bin/plumesign', 'exec:/data/program', 'list:/sys/kernel/security')),
-    'D-Bus': (NEVER + OTHERS + (BACKEND, MUX, 'signal:atvloadly', 'list:/data', 'exec:/data/program'),
+    'D-Bus': (NEVER + OTHERS + (BACKEND, 'signal:atvloadly', 'list:/data', 'exec:/data/program'),
               SHELLS[:4] + KERNEL + ('socket:2:1',)),
-    'Avahi': (NEVER + OTHERS + (BACKEND, MUX, 'signal:atvloadly', 'list:/data', 'exec:/data/program'),
+    'Avahi': (NEVER + OTHERS + (BACKEND, 'signal:atvloadly', 'list:/data', 'exec:/data/program'),
               SHELLS[:4] + KERNEL),
-    'Nginx': (NEVER + OTHERS + (DBUS, MUX, 'signal:atvloadly', 'list:/data', 'exec:/data/program',
+    'Nginx': (NEVER + OTHERS + (DBUS, 'signal:atvloadly', 'list:/data', 'exec:/data/program',
                                 'write:/run/atvloadly-nginx.conf'), SHELLS[:4] + KERNEL + ('socket:2:2',)),
-    'usbmuxd': (NEVER + OTHERS + (BACKEND, MUX, 'signal:atvloadly', 'list:/data', 'exec:/data/program'),
-                SHELLS[:4] + KERNEL),
-    'atvloadly': (NEVER + (BACKEND, 'create:/run/atvloadly-backend/x', 'write:/run/atvloadly-usbmuxd/state', 'signal:nginx',
-                           'signal:usbmuxd', 'environ:usbmuxd'),
-                  SHELLS + KERNEL + ('write:/run/atvloadly-usbmuxd/request',)),
-    'plumesign': (NEVER + (BACKEND, 'create:/run/atvloadly-backend/x', 'signal:nginx', 'signal:usbmuxd'),
+    'atvloadly': (NEVER + (BACKEND, 'create:/run/atvloadly-backend/x', 'signal:nginx'), SHELLS + KERNEL),
+    'plumesign': (NEVER + (BACKEND, 'create:/run/atvloadly-backend/x', 'signal:nginx'),
                   SHELLS + KERNEL + OTHERS + ('signal:atvloadly', 'exec:/usr/bin/plumesign',
                                               'create:/data/new', 'create:/data/keys/new', 'create:/data/log/new',
                                               'create:/data/PlumeImpactor/lib/new', 'create:/data/lockdown/new.plist')),
-    'restart request': (NEVER + (BACKEND,), SHELLS[2:] + KERNEL + OTHERS + ('signal:atvloadly', 'create:/data/new',
-                                                                            'exec:/usr/bin/plumesign')),
 }
 
 
@@ -164,8 +151,6 @@ class Checker:
                 self.result(not extra, f'{where}: is also in groups {sorted(extra)}')
                 for name in ('CapEff', 'CapPrm', 'CapInh', 'CapAmb', 'CapBnd'):
                     want = 0 if name in ('CapInh', 'CapAmb') else caps
-                    if service == 'usbmuxd' and name == 'CapBnd':
-                        want = 0xc3  # chown dac_override setgid setuid, for its start as root
                     self.result(int(status[name], 16) == want, f'{where}: {name} {status[name]}, want {want:x}')
                 if self.args.apparmor:
                     with open(f'/proc/{pid}/attr/current', encoding='utf-8') as f:
@@ -180,8 +165,6 @@ class Checker:
         caps = SERVICES[service][5]
         if owner:
             (uid, gid), groups, caps = owner, [], 0
-        # Last, because it replaces a process whose PID the probe has looked up.
-        ops = sorted(ops, key=lambda op: op.startswith('run:'))
         label = f'{self.args.apparmor}{SERVICES[service][1]}' if profile and self.args.apparmor else '-'
         pid = min(self.pids)
         run = subprocess.run([self.args.confine, str(pid), label, str(uid), str(gid), ','.join(map(str, groups)) or '-',

@@ -34,4 +34,4 @@ Each release comes with an SBOM and a scan report for both images, and the lates
 
 A release is blocked by a critical or high vulnerability in a package this app adds or updates, if there's a fix for it. Most findings are inherited from upstream's image and don't block one. The important ones are assessed in `.github/inherited-assessments.json`.
 
-The scans don't cover `plumesign`, Apple's libraries and disk images, or upstream's own builds of usbmuxd2 and libimobiledevice.
+The scans don't cover `plumesign`, or Apple's libraries and disk images.

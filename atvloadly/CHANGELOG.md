@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.6 (2026-12-30)
+
+- Upstream atvloadly v0.10.0 ([release notes](https://github.com/bitxeno/atvloadly/releases/tag/v0.10.0)), pinned by digest `sha256:f7bf0efcfb4e`. Previously v0.9.6.
+- usbmuxd is no longer part of the app, because atvloadly doesn't use it any more.
+- atvloadly no longer supports devices paired over Lockdown, the older protocol. This app has never paired a device that way, so it only matters if you brought data over from another atvloadly install. The web UI shows `Lockdown` next to such a device: pair it again, which needs tvOS 17.4 or later.
+
 ## 0.7.5 (2026-12-27)
 
 - Upstream atvloadly v0.9.6 ([release notes](https://github.com/bitxeno/atvloadly/releases/tag/v0.9.6)), pinned by digest `sha256:df7932549f73`. Previously v0.9.5.

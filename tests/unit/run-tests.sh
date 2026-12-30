@@ -43,8 +43,6 @@ no_root_services() {
   ! grep -nE '(^|[^-/[:alnum:]_])(nginx (-c|-t)|avahi-daemon "|dbus-daemon --|/entrypoint\.sh &)' "$ADDON/run-haos.sh" | grep -vE '"\$\{AS_(DBUS|AVAHI|PROXY|ATVLOADLY)\[@\]\}"'
 }
 check "run-haos.sh starts no service without its own user" no_root_services
-check "shellcheck usbmuxd-service.sh" shellcheck -s bash "$ADDON/usbmuxd-service.sh"
-check "shellcheck usbmuxd-init.sh" shellcheck -s sh "$ADDON/usbmuxd-init.sh"
 check "nothing proxies to or probes a backend TCP port" \
   bash -c "! grep -En 'BACKEND_PORT|backend-port|127\.0\.0\.1:\{\{|http://127\.0\.0\.1' '$ADDON'/run-haos.sh '$FUNCTIONS' '$ADDON'/healthcheck.sh '$ADDON'/*.template '$ADDON'/*.py"
 check "shellcheck repository scripts" bash -c "shellcheck -s bash '$ROOT'/scripts/*.sh '$ROOT'/tests/unit/*.sh '$ROOT'/tests/integration/*.sh"
@@ -112,15 +110,15 @@ check "run-haos.sh restricts the data folder with harden-data.sh before anything
   grep -qx "bash /usr/local/share/atvloadly/harden-data.sh /data || fail 'The data folder could not be locked down (see above)'" "$ADDON/run-haos.sh"
 # The image's accounts, without adding them to this machine.
 cp /etc/passwd "$WORK/passwd"; cp /etc/group "$WORK/group"
-printf 'atvloadly:x:10533:10533::/:/bin/false\nusbmux:x:10534:10534::/:/bin/false\n' >> "$WORK/passwd"
-printf 'atvloadly:x:10533:\nusbmux:x:10534:atvloadly\n' >> "$WORK/group"
+printf 'atvloadly:x:10533:10533::/:/bin/false\n' >> "$WORK/passwd"
+printf 'atvloadly:x:10533:\n' >> "$WORK/group"
 with_accounts() {
   unshare --mount bash -c 'mount --bind "$1" /etc/passwd && mount --bind "$2" /etc/group && shift 2 && exec "$@"' \
     bash "$WORK/passwd" "$WORK/group" "$@"
 }
 hd_run() { with_accounts bash "$ADDON/harden-data.sh" "$HD/data" > "$WORK/hd.out" 2>&1; }
-check "the accounts have the same numbers in the image" bash -c "grep -q -- '--uid 10533 --gid atvloadly' '$ADDON/Dockerfile' \
-  && grep -q -- '--uid 10534 --gid usbmux' '$ADDON/Dockerfile' && grep -q -- '--gid 10533 atvloadly' '$ADDON/Dockerfile' && grep -q -- '--gid 10534 usbmux' '$ADDON/Dockerfile'"
+check "the account has the same numbers in the image" bash -c "grep -q -- '--uid 10533 --gid atvloadly' '$ADDON/Dockerfile' \
+  && grep -q -- '--gid 10533 atvloadly' '$ADDON/Dockerfile'"
 hd_setup() {
   HD="$WORK/hd"; rm -rf "$HD"; mkdir -p "$HD/data/PlumeImpactor/pairing_files" "$HD/data/lockdown" "$HD/data/keys" "$HD/elsewhere/pairing_files"
   mkdir -p "$HD/data/ipa/app1"
@@ -138,7 +136,7 @@ hd_ok() {
   chmod 0777 "$HD/data/ipa"
   hd_run || return 1
   [[ "$(hd_state . options.json config.yaml machine-id)" == '. 0:10533 1771 options.json 0:0 600 config.yaml 0:0 600 machine-id 0:0 600 ' ]] &&
-  [[ "$(hd_state lockdown lockdown/tv.plist)" == 'lockdown 10534:10534 770 lockdown/tv.plist 10534:10534 640 ' ]] &&
+  [[ "$(hd_state lockdown lockdown/tv.plist)" == 'lockdown 10533:10533 700 lockdown/tv.plist 10533:10533 600 ' ]] &&
   [[ "$(hd_state PlumeImpactor PlumeImpactor/accounts.json PlumeImpactor/pairing_files PlumeImpactor/pairing_files/tv.plist)" \
      == 'PlumeImpactor 10533:10533 700 PlumeImpactor/accounts.json 10533:10533 600 PlumeImpactor/pairing_files 10533:10533 700 PlumeImpactor/pairing_files/tv.plist 10533:10533 600 ' ]] &&
   [[ "$(hd_state keys keys/signing-identity.key app.db settings.json)" \
@@ -152,7 +150,12 @@ hd_again() {  # a second start changes nothing
 }
 hd_new_install() {
   HD="$WORK/hd"; rm -rf "$HD"; mkdir -p "$HD/data"; echo '{}' > "$HD/data/options.json"
-  hd_run && [[ "$(hd_state . lockdown options.json)" == '. 0:10533 1771 lockdown 10534:10534 770 options.json 0:0 600 ' ]]
+  hd_run && [[ "$(hd_state . options.json)" == '. 0:10533 1771 options.json 0:0 600 ' ]]
+}
+hd_old_owner() {
+  hd_setup
+  chown -R 10534:10534 "$HD/data/lockdown"; chmod 0770 "$HD/data/lockdown"; chmod 0640 "$HD/data/lockdown/tv.plist"
+  hd_run && [[ "$(hd_state lockdown lockdown/tv.plist)" == 'lockdown 10533:10533 700 lockdown/tv.plist 10533:10533 600 ' ]]
 }
 hd_other_links() {  # links elsewhere under /data change hands, their targets don't
   hd_setup
@@ -189,9 +192,9 @@ check "harden-data: everything gets its owner and permissions" hd_ok
 check "harden-data: a second start changes nothing" hd_again
 check "harden-data: atvloadly can read its data, not the options, saved config or machine ID" hd_readers atvloadly app.db settings.json \
   keys/signing-identity.key PlumeImpactor/accounts.json PlumeImpactor/pairing_files/tv.plist lockdown/tv.plist ipa/app1/a.ipa
-check "harden-data: usbmuxd's account can read its own pairing records and nothing else" hd_readers usbmux lockdown/tv.plist
 check "harden-data: another service's account can read nothing" hd_readers www-data
-check "harden-data: a new install gets a folder for usbmuxd's records" hd_new_install
+check "harden-data: a new install" hd_new_install
+check "harden-data: atvloadly gets the records that belonged to usbmuxd's account up to 0.7.5" hd_old_owner
 check "harden-data: links elsewhere are never followed" hd_other_links
 check "harden-data: a hard link to the options doesn't give them away" hd_hard_link
 check "harden-data: a symlinked PlumeImpactor folder stops it before accounts.json is touched" \
@@ -219,7 +222,7 @@ check "shellcheck upgrade-os-packages.sh" shellcheck -s sh "$ADDON/upgrade-os-pa
 #   archive    name<TAB>version, only what is still published
 #   held       names apt-mark has held
 #   keepback   names apt-get upgrade leaves alone
-# IGNORE_HOLDS=1 upgrades held packages anyway.
+# IGNORE_HOLDS=1 removes held packages.
 mkdir -p "$WORK/upg/bin" "$WORK/upg/lists"
 cat > "$WORK/upg/bin/dpkg-query" <<'STUB'
 #!/usr/bin/env bash
@@ -254,7 +257,10 @@ if [[ "$args" == *" upgrade "* ]]; then
   while IFS=$'\t' read -r st name ver; do
     newest="$(awk -F '\t' -v p="$name" '$1 == p { v = $2 } END { print v }' "$UPG/archive")"
     held=false
-    grep -qxF "$name" "$UPG/held" && [[ "${IGNORE_HOLDS:-}" != 1 ]] && held=true
+    if grep -qxF "$name" "$UPG/held"; then
+      [[ "${IGNORE_HOLDS:-}" != 1 ]] || continue
+      held=true
+    fi
     grep -qxF "$name" "$UPG/keepback" && held=true
     if [[ "$st" == ii && -n "$newest" && "$held" == false ]]; then
       ver="$newest"
@@ -268,22 +274,19 @@ STUB
 chmod +x "$WORK/upg/bin/"*
 upg_setup() {
   rm -rf "$WORK/upg/state" "$WORK/upg/held"; : > "$WORK/upg/held"; : > "$WORK/upg/keepback"
-  # libc6 3.8 is no longer in the archive, libusb is an upstream build with the same
-  # name as an Ubuntu package, and vendor-tool is in no apt source.
-  printf 'ii\tlibc6\t2.35-0ubuntu3.8\nii\tdpkg\t1.21.1ubuntu2.6\nii\tlibusb\t1.0.26-1\nii\tusbmuxd2\t1.0.0-1\nii\tvendor-tool\t0.1\nrc\told-pkg\t1.0\n' > "$WORK/upg/installed"
-  printf 'libc6\t2.35-0ubuntu3\nlibc6\t2.35-0ubuntu3.9\ndpkg\t1.21.1ubuntu2.6\ndpkg\t1.21.1ubuntu2.7\nlibusb\t1.0.27-1\n' > "$WORK/upg/archive"
-  printf '# comment\nlibusb\n  usbmuxd2  # trailing comment\nlibplist\n' > "$WORK/upg/own"
+  # libc6 3.8 is no longer in the archive, and vendor-tool is in no apt source.
+  printf 'ii\tlibc6\t2.35-0ubuntu3.8\nii\tdpkg\t1.21.1ubuntu2.6\nii\tvendor-tool\t0.1\nrc\told-pkg\t1.0\n' > "$WORK/upg/installed"
+  printf 'libc6\t2.35-0ubuntu3\nlibc6\t2.35-0ubuntu3.9\ndpkg\t1.21.1ubuntu2.6\ndpkg\t1.21.1ubuntu2.7\n' > "$WORK/upg/archive"
   touch "$WORK/upg/lists/partial"
 }
-upg() { PATH="$WORK/upg/bin:$PATH" UPG="$WORK/upg" APT_LISTS="$WORK/upg/lists" sh "$ADDON/upgrade-os-packages.sh" "$WORK/upg/state" "${UPG_OWN:-$WORK/upg/own}" nginx jq; }
+upg() { PATH="$WORK/upg/bin:$PATH" UPG="$WORK/upg" APT_LISTS="$WORK/upg/lists" sh "$ADDON/upgrade-os-packages.sh" "$WORK/upg/state" nginx jq; }
 upg_ok() {
   upg_setup
   upg > "$WORK/upg/out" 2>&1 || return 1
-  [[ "$(cat "$WORK/upg/state/upstream-packages.tsv")" == $'dpkg\t1.21.1ubuntu2.6\nlibc6\t2.35-0ubuntu3.8\nlibusb\t1.0.26-1\nusbmuxd2\t1.0.0-1\nvendor-tool\t0.1' ]] || return 1
-  [[ "$(cat "$WORK/upg/state/held-packages.tsv")" == $'libusb\t1.0.26-1\tlisted as upstream\'s own build\nusbmuxd2\t1.0.0-1\tlisted as upstream\'s own build\nvendor-tool\t0.1\tno apt source offers a package of this name' ]] || return 1
+  [[ "$(cat "$WORK/upg/state/upstream-packages.tsv")" == $'dpkg\t1.21.1ubuntu2.6\nlibc6\t2.35-0ubuntu3.8\nvendor-tool\t0.1' ]] || return 1
+  [[ "$(cat "$WORK/upg/state/held-packages.tsv")" == $'vendor-tool\t0.1\tno apt source offers a package of this name' ]] || return 1
   [[ ! -s "$WORK/upg/state/kept-back.tsv" ]] || return 1
-  grep -q $'dpkg\t1.21.1ubuntu2.7' "$WORK/upg/installed" && grep -q $'libusb\t1.0.26-1' "$WORK/upg/installed" \
-    && grep -q "note: libplist is listed as upstream's own build but isn't installed" "$WORK/upg/out" \
+  grep -q $'dpkg\t1.21.1ubuntu2.7' "$WORK/upg/installed" && grep -q $'vendor-tool\t0.1' "$WORK/upg/installed" \
     && grep -q "held vendor-tool 0.1: no apt source offers a package of this name" "$WORK/upg/out" \
     && [[ ! -e "$WORK/upg/lists/partial" ]] && [[ ! -s "$WORK/upg/held" ]]
 }
@@ -301,21 +304,19 @@ upg_kept_back() {
 }
 upg_hold_broken() {
   upg_setup
-  ! IGNORE_HOLDS=1 upg > "$WORK/upg/out" 2>&1 && grep -q "upstream's own build of libusb changed from 1.0.26-1 to 1.0.27-1" "$WORK/upg/out"
+  ! IGNORE_HOLDS=1 upg > "$WORK/upg/out" 2>&1 && grep -q "upstream's own build of vendor-tool changed from 0.1 to (removed)" "$WORK/upg/out"
 }
-upg_no_list() {
+upg_nothing_held() {
   upg_setup
-  ! UPG_OWN="$WORK/upg/missing" upg > "$WORK/upg/out" 2>&1 && grep -q "can't read the list of upstream's own builds" "$WORK/upg/out" || return 1
-  printf '# nothing\n' > "$WORK/upg/empty"
-  ! UPG_OWN="$WORK/upg/empty" upg > "$WORK/upg/out" 2>&1 && grep -q "is empty" "$WORK/upg/out"
+  sed -i '/vendor-tool/d' "$WORK/upg/installed"
+  upg > "$WORK/upg/out" 2>&1 && [[ -f "$WORK/upg/state/held-packages.tsv" && ! -s "$WORK/upg/state/held-packages.tsv" ]] \
+    && grep -q $'libc6\t2.35-0ubuntu3.9' "$WORK/upg/installed"
 }
-check "upgrade: Ubuntu packages are updated, upstream's own and unoffered builds are held, the old list is kept" upg_ok
+check "upgrade: Ubuntu packages are updated, upstream's own builds are held, the old list is kept" upg_ok
 check "upgrade: a superseded Ubuntu version (no longer in the archive) is upgraded, not held" upg_superseded
 check "upgrade: a package apt keeps back is reported with its candidate" upg_kept_back
 check "upgrade: the build fails if one of upstream's own builds changes anyway" upg_hold_broken
-check "upgrade: a missing or empty list of upstream's own builds fails the build" upg_no_list
-check "upgrade: the repo's list names upstream's usbmuxd2 packages" \
-  bash -c "for p in libusb libgeneral libplist libtatsu libimobiledevice-glue libusbmuxd libimobiledevice usbmuxd2; do grep -qx \"\$p\" '$ADDON/upstream-own-builds.txt' || exit 1; done"
+check "upgrade: an image with nothing to hold" upg_nothing_held
 
 echo "== Migration script (stub docker)"
 # With a docker that runs the helper locally.
@@ -447,16 +448,16 @@ check "scan: an SBOM of another image is reported" scan_other_sbom
 
 echo "== Upstream entrypoint contract"
 EP_CHECK="$ADDON/check-upstream-entrypoint.sh"
-check "entrypoint (upstream v0.9.3) meets the contract" sh "$EP_CHECK" "$FIXTURES/entrypoint-upstream-v0.9.3.sh"
+check "entrypoint (upstream v0.10.0) meets the contract" sh "$EP_CHECK" "$FIXTURES/entrypoint-upstream-v0.10.0.sh"
 check "entrypoint (upstream v0.9.1, no CONFIG_FILE) fails the build" bash -c "! sh '$EP_CHECK' '$FIXTURES/entrypoint-upstream-v0.9.1.sh' 2>/dev/null"
 ep_variant() {  # ep_variant <name> <sed expression or "prepend:<line>" or "append:<line>">
   local out="$WORK/ep-$1.sh"
   case "$2" in
-    prepend:*) { printf '%s\n' "${2#prepend:}"; cat "$FIXTURES/entrypoint-upstream-v0.9.3.sh"; } > "$out" ;;
-    append:*) { cat "$FIXTURES/entrypoint-upstream-v0.9.3.sh"; printf '%s\n' "${2#append:}"; } > "$out" ;;
-    *) sed -e "$2" "$FIXTURES/entrypoint-upstream-v0.9.3.sh" > "$out" ;;
+    prepend:*) { printf '%s\n' "${2#prepend:}"; cat "$FIXTURES/entrypoint-upstream-v0.10.0.sh"; } > "$out" ;;
+    append:*) { cat "$FIXTURES/entrypoint-upstream-v0.10.0.sh"; printf '%s\n' "${2#append:}"; } > "$out" ;;
+    *) sed -e "$2" "$FIXTURES/entrypoint-upstream-v0.10.0.sh" > "$out" ;;
   esac
-  cmp -s "$out" "$FIXTURES/entrypoint-upstream-v0.9.3.sh" && { echo "variant $1 did not change the fixture"; return 1; }
+  cmp -s "$out" "$FIXTURES/entrypoint-upstream-v0.10.0.sh" && { echo "variant $1 did not change the fixture"; return 1; }
   ! sh "$EP_CHECK" "$out" 2>/dev/null
 }
 check "entrypoint without exec fails the build" ep_variant noexec 's#^exec /usr/bin/atvloadly#/usr/bin/atvloadly#'
@@ -470,100 +471,15 @@ check "entrypoint that exports LISTEN_ADDR fails the build" ep_variant setlisten
 check "entrypoint that defaults MCP_TOKEN fails the build" ep_variant setmcp 'prepend:: "${MCP_TOKEN:=x}"'
 check "entrypoint with two server lines fails the build" ep_variant twoservers 'append:/usr/bin/atvloadly server -c /data/config.yaml'
 check "Dockerfile checks the upstream entrypoint" grep -q 'check-upstream-entrypoint.sh /entrypoint.sh' "$ADDON/Dockerfile"
-EP="$FIXTURES/entrypoint-upstream-v0.9.3.sh" MUX_INIT="$FIXTURES/usbmuxd-init-upstream-v0.9.3.sh"
-check "usbmuxd init script (upstream v0.9.3) is the one replaced" sh "$EP_CHECK" "$EP" "$MUX_INIT"
-mux_variant() {  # mux_variant <name> <sed expression>
-  sed -e "$2" "$MUX_INIT" > "$WORK/mux-$1.sh"
-  ! cmp -s "$WORK/mux-$1.sh" "$MUX_INIT" && ! sh "$EP_CHECK" "$EP" "$WORK/mux-$1.sh" 2>/dev/null
-}
-check "usbmuxd init script with another option fails the build" mux_variant option 's/--nousb/--nousb --debug/'
-check "usbmuxd init script with another program fails the build" mux_variant program 's#/usr/sbin/usbmuxd#/usr/sbin/netmuxd#'
-check "usbmuxd init script that starts it another way fails the build" mux_variant start 's/--daemonize/--daemonize --user root/'
-check "usbmuxd init script that adds options later fails the build" mux_variant later '$a DAEMON_OPTS="$DAEMON_OPTS --debug"'
-check "a missing usbmuxd init script fails the build" bash -c "! sh '$EP_CHECK' '$EP' '$WORK/none' 2>/dev/null"
-sed 's#^/etc/init.d/usbmuxd start#/usr/sbin/usbmuxd --daemonize#' "$EP" > "$WORK/ep-mux.sh"
-check "an entrypoint that starts usbmuxd itself fails the build" bash -c "! cmp -s '$WORK/ep-mux.sh' '$EP' && ! sh '$EP_CHECK' '$WORK/ep-mux.sh' '$MUX_INIT' 2>/dev/null"
-check "Dockerfile checks upstream's usbmuxd init script before replacing it" \
-  bash -c "grep -A1 'check-upstream-entrypoint.sh /entrypoint.sh /etc/init.d/usbmuxd' '$ADDON/Dockerfile' | grep -q 'install -m 0755 /usr/local/share/atvloadly/usbmuxd-init.sh /etc/init.d/usbmuxd'"
-check "usbmuxd-service.sh starts it with upstream's options" grep -q '"$DAEMON" --daemonize --nousb --user "$USER_NAME"' "$ADDON/usbmuxd-service.sh"
-
-echo "== The usbmuxd request script"
-MUX="$WORK/mux"; mkdir -p "$MUX"; mkfifo "$MUX/request"
-sed "s#^DIR=.*#DIR=$MUX#; s#^WAIT_SECONDS=.*#WAIT_SECONDS=2#" "$ADDON/usbmuxd-init.sh" > "$WORK/usbmuxd-init.sh"
-mux_client() { timeout 10 sh "$WORK/usbmuxd-init.sh" "$@"; }
-mux_service() {  # mux_service <state afterwards>: takes one request, as usbmuxd-service.sh would
-  ( IFS= read -r line < "$MUX/request"; printf '%s\n' "$line" > "$MUX/seen"; [[ -z "$1" ]] || echo "$1" > "$MUX/state" ) &
-  PIDS+=($!)
-}
-echo '1 ok' > "$MUX/state"
-check "start: succeeds when usbmuxd is up" mux_client start
-echo '1 failed' > "$MUX/state"
-check "start: fails when it isn't" bash -c "! timeout 10 sh '$WORK/usbmuxd-init.sh' start"
-echo '1 ok' > "$MUX/state"; mux_service '2 ok'
-check "restart: asks once and waits for the new start" mux_client restart
-check "restart: the request is one word" grep -qx restart "$MUX/seen"
-mux_service '3 failed'
-check "restart: reports a start that failed" bash -c "! timeout 10 sh '$WORK/usbmuxd-init.sh' restart"
-mux_service ''
-check "restart: gives up when nothing happens" bash -c "timeout 10 sh '$WORK/usbmuxd-init.sh' restart 2>&1 | grep -q 'not restarted within 2s'"
-check "anything else is refused" bash -c "timeout 10 sh '$WORK/usbmuxd-init.sh' stop; [[ \$? == 2 ]]"
-
-echo "== The usbmuxd service"
-# Stands in for usbmuxd: opens the socket as root, then runs as the user it is given.
-# Like usbmuxd, the command returns once that is done. While $MUX_RUN/stubborn exists,
-# a new one ignores SIGTERM. The service finds it by name, so the name is unique:
-# another run of these tests would stop it otherwise.
-MUX_RUN="$WORK/mux-run"; mkdir -p "$MUX_RUN"; chmod 0711 "$WORK"; chmod 0755 "$MUX_RUN"
-MUX_NAME="usbmuxd$$"
-cat > "$MUX_RUN/$MUX_NAME" <<PY
-#!/usr/bin/python3 -I
-import os, pwd, signal, socket, sys, time
-path = '$MUX_RUN/socket'
-if os.path.exists(path):
-    os.unlink(path)
-s = socket.socket(socket.AF_UNIX); s.bind(path); s.listen()
-if os.path.exists('$MUX_RUN/stubborn'):
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-ready, done = os.pipe()
-if os.fork():
-    os.close(done); os.read(ready, 1); os._exit(0)
-user = pwd.getpwnam(sys.argv[sys.argv.index('--user') + 1])
-os.setgid(user.pw_gid); os.setuid(user.pw_uid)
-os.close(done)
-time.sleep(60)
-PY
-chmod 0755 "$MUX_RUN/$MUX_NAME"
-sed -e "s#^DIR=.*#DIR=$MUX_RUN/state-dir#" -e "s#^DAEMON=.*#DAEMON=$MUX_RUN/$MUX_NAME#" -e "s#^SOCKET=.*#SOCKET=$MUX_RUN/socket#" \
-  -e 's/^  stop_usbmuxd 10$/  stop_usbmuxd 1/' "$ADDON/usbmuxd-service.sh" > "$WORK/usbmuxd-service.sh"
-mux_pid() { pgrep -r S,R,D -u 10534 -x "$MUX_NAME"; }
-mux_state() {  # mux_state <what it should become>
-  for _ in $(seq 1 50); do [[ "$(cat "$MUX_RUN/state-dir/state" 2>/dev/null)" == "$1" ]] && return 0; sleep 0.1; done
-  return 1
-}
-mux_restart() {  # mux_restart <the state afterwards>: the old usbmuxd is gone and one new one runs
-  local old new
-  old="$(mux_pid)" && [[ "$old" != *$'\n'* ]] || return 1
-  echo restart > "$MUX_RUN/state-dir/request"
-  mux_state "$1" && new="$(mux_pid)" && [[ "$new" != *$'\n'* && "$new" != "$old" ]]
-}
-touch "$MUX_RUN/stubborn"
-with_accounts bash "$WORK/usbmuxd-service.sh" > "$WORK/mux.log" 2>&1 &
-check "usbmuxd service: starts usbmuxd, which drops to its own user" mux_state '1 ok'
-rm "$MUX_RUN/stubborn"
-check "usbmuxd service: one that ignores SIGTERM is killed and replaced" mux_restart '2 ok'
-check "usbmuxd service: an ordinary one is replaced too" mux_restart '3 ok'
-pkill -TERM -f "^bash $WORK/usbmuxd-service.sh"; wait "$!" 2>/dev/null
-mux_none() { ! mux_pid; }
-check "usbmuxd service: none is left when it stops" mux_none
 
 echo "== AppArmor profile"
 if command -v apparmor_parser >/dev/null 2>&1; then
   sed 's/^profile atvloadly /profile d37c76ea_atvloadly /' "$ADDON/apparmor.txt" > "$WORK/d37c76ea_atvloadly"
   check "apparmor.txt compiles once renamed to the slug" apparmor_parser -Q -K -T "$WORK/d37c76ea_atvloadly"
   # os-agent refuses any other name.
-  check "it holds the slug's profile and the eight under it" \
+  check "it holds the slug's profile and the six under it" \
     bash -c "[[ \"\$(apparmor_parser -Q -K -T -N '$WORK/d37c76ea_atvloadly' 2>/dev/null | sort | sed 's/^d37c76ea_atvloadly//' | tr '\n' ' ')\" \
-      == ' //avahi //dbus //entrypoint //entrypoint//server //entrypoint//server//plumesign //entrypoint//server//usbmuxd_restart //nginx //usbmuxd ' ]]"
+      == ' //avahi //dbus //entrypoint //entrypoint//server //entrypoint//server//plumesign //nginx ' ]]"
   # Home Assistant OS allows 10 s, on slower hardware.
   check "it compiles in under 2 s" timeout 2 apparmor_parser -Q -K -T "$WORK/d37c76ea_atvloadly"
 elif [[ "${REQUIRE_APPARMOR:-}" == 1 ]]; then
@@ -748,7 +664,7 @@ check "so is a clean exit" died Avahi 'Avahi exited unexpectedly (status 0)' 'ex
 check "a killed service names the signal, and nothing about why" \
   died atvloadly 'atvloadly exited unexpectedly (status 137, as after SIGKILL)' 'kill -KILL $$'
 check "a crash names its signal" died atvloadly 'atvloadly exited unexpectedly (status 139, as after SIGSEGV)' 'kill -SEGV $$'
-check "a high status that is no signal isn't called one" died usbmuxd 'usbmuxd exited unexpectedly (status 255)' 'exit 255'
+check "a high status that is no signal isn't called one" died Avahi 'Avahi exited unexpectedly (status 255)' 'exit 255'
 check "D-Bus has no status to give" died D-Bus 'D-Bus exited unexpectedly' 'exit 3'
 
 echo "== Nginx gateway"

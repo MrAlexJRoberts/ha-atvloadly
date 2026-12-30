@@ -5,8 +5,7 @@ from support import ROOT
 
 
 class TestAppArmorProfile(unittest.TestCase):
-    CHILDREN = ('dbus', 'avahi', 'nginx', 'usbmuxd', 'entrypoint', 'entrypoint//server', 'entrypoint//server//plumesign',
-                'entrypoint//server//usbmuxd_restart')
+    CHILDREN = ('dbus', 'avahi', 'nginx', 'entrypoint', 'entrypoint//server', 'entrypoint//server//plumesign')
     FLAGS = 'flags=(attach_disconnected,mediate_deleted)'
 
     @classmethod
@@ -67,15 +66,14 @@ class TestAppArmorProfile(unittest.TestCase):
 
     def test_the_services_can_run_only_what_they_need(self):
         runs = {name: sorted(r for r in rules if re.search(r' (r?m?r?i|[cC])x', r)) for name, rules in self.rules.items()}
-        for name in ('dbus', 'avahi', 'nginx', 'usbmuxd', 'entrypoint//server//plumesign'):
+        for name in ('dbus', 'avahi', 'nginx', 'entrypoint//server//plumesign'):
             self.assertEqual(runs[name], [], name)
-        self.assertEqual(runs['entrypoint//server'], ['/etc/init.d/usbmuxd cx,', '/usr/bin/plumesign cx,'])
-        self.assertNotIn('python', ' '.join(runs['entrypoint'] + runs['entrypoint//server//usbmuxd_restart']))
+        self.assertEqual(runs['entrypoint//server'], ['/usr/bin/plumesign cx,'])
+        self.assertNotIn('python', ' '.join(runs['entrypoint']))
 
     def test_each_nested_step_is_entered_by_its_program(self):
         for parent, child, program in (('entrypoint', 'entrypoint//server', '/usr/bin/atvloadly'),
-                                       ('entrypoint//server', 'entrypoint//server//plumesign', '/usr/bin/plumesign'),
-                                       ('entrypoint//server', 'entrypoint//server//usbmuxd_restart', '/etc/init.d/usbmuxd')):
+                                       ('entrypoint//server', 'entrypoint//server//plumesign', '/usr/bin/plumesign')):
             self.assertIn(f'{program} cx,', self.rules[parent])
             self.assertEqual(self.headers[child][1], f'{program} {self.FLAGS}')
         # "cx -> name" inside a nested profile looks for it in the wrong place.
@@ -85,11 +83,8 @@ class TestAppArmorProfile(unittest.TestCase):
     def test_capabilities_are_the_ones_the_app_starts_with(self):
         have = {name: {r.split()[1].rstrip(',') for r in rules if r.startswith('capability ')} for name, rules in self.rules.items()}
         dockerfile = (ROOT / 'atvloadly' / 'Dockerfile').read_text()
-        service = (ROOT / 'atvloadly' / 'usbmuxd-service.sh').read_text()
         start = re.search(r'^ENTRYPOINT .*"--bounding-set=-all,([^"]+)"', dockerfile, re.M).group(1)
         self.assertEqual(have.pop('atvloadly'), {c.lstrip('+') for c in start.split(',')})
-        usbmuxd = re.search(r'--bounding-set=-all,(\S+) --', service).group(1)
-        self.assertEqual(have.pop('usbmuxd'), {c.lstrip('+') for c in usbmuxd.split(',')})
         for name, caps in have.items():
             self.assertEqual(caps, set(), name)
 
@@ -98,9 +93,8 @@ class TestAppArmorProfile(unittest.TestCase):
         for secret in ('app.db', 'accounts.json', 'pairing_files', 'keys', 'lockdown', 'settings'):
             self.assertNotIn(secret, outer)
         self.assertIn('/data/** w,', self.rules['atvloadly'])
-        for name in ('dbus', 'avahi', 'nginx', 'entrypoint//server//usbmuxd_restart'):
+        for name in ('dbus', 'avahi', 'nginx'):
             self.assertFalse([r for r in self.rules[name] if r.startswith('/data')], name)
-        self.assertEqual([r.split()[0] for r in self.rules['usbmuxd'] if r.startswith('/data')], ['/data/lockdown/', '/data/lockdown/*'])
         plumesign = [r.split()[0] for r in self.rules['entrypoint//server//plumesign'] if r.startswith('/data')]
         self.assertEqual(plumesign, ['/data/', '/data/PlumeImpactor/{,**}', '/data/PlumeImpactor/lib/**', '/data/{ipa,tmp}/{,**}',
                                      '/data/DeveloperDiskImages/{,**}'])
